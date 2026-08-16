@@ -109,10 +109,18 @@ frontend/src/
 │   │   ├── router.tsx
 │   │   └── providers/
 │   │       └── StyleProvider.tsx
-│   ├── pages/
-│   │   ├── auth/
+│   ├── views/
+│   │   ├── startup/
+│   │   ├── register/
+│   │   ├── login/
 │   │   ├── library/
-│   │   ├── tasks/
+│   │   ├── library-detail/
+│   │   ├── task-list/
+│   │   ├── task-create/
+│   │   ├── task-progress/
+│   │   ├── task-resolve/
+│   │   ├── task-review/
+│   │   ├── task-result/
 │   │   └── settings/
 │   ├── features/
 │   │   ├── file-import/
@@ -143,25 +151,43 @@ frontend/src/
 
 ## 5. 关键模块区别
 
-### 5.1 `preload/api`
+### 5.1 `renderer/src/views`
+
+所有可被 Router 直接访问的界面必须放在 `renderer/src/views/` 下，并按“一个界面一个目录”组织。目录名使用 kebab-case，与界面职责保持一致，例如 `views/login/`、`views/library-detail/`、`views/task-progress/`。
+
+每个界面目录必须使用 `index.ts` 作为唯一对外入口。React JSX 实现放在同目录的 `PascalCase` 文件中；只被该界面使用的组件放在其 `components/` 子目录。推荐结构：
+
+```text
+views/login/
+├── index.ts                  # 只负责导出 LoginView
+├── LoginView.tsx             # 登录界面的 JSX、交互和页面级样式
+├── LoginView.test.tsx        # 登录界面测试
+└── components/
+    ├── LoginForm.tsx         # 仅登录界面使用的组件
+    └── SessionNotice.tsx
+```
+
+路由只能从目录入口导入，例如 `import { LoginView } from '@renderer/views/login'`，不得跨目录引用其他界面的内部文件。两个或更多界面复用的通用展示组件提升到 `renderer/src/components/`；可复用业务逻辑放到 `features/`，不得复制到多个界面目录。`index.ts` 只负责导出，不放 JSX、请求调用或业务状态。
+
+### 5.2 `preload/api`
 
 定义 Renderer 能调用什么，例如 `window.easyfill.tasks.create()`。它只做参数转发和最小错误归一化，不处理业务状态、不拼 HTTP 请求。
 
-### 5.2 `main/services/backend-client`
+### 5.3 `main/services/backend-client`
 
 运行在 Main Process，负责 Flask URL、JWT Header、超时、请求 DTO、错误码和任务轮询。Renderer 不得直接调用 Flask。
 
-### 5.3 Provider 与 AppShell
+### 5.4 Provider 与 AppShell
 
 - React Provider 提供会话、主题、路由数据和任务通知等跨页面状态。
 - AppShell 提供登录后的侧栏、顶栏、后端状态、全局错误和页面 Outlet。
 - AI Provider 属于后端模型适配概念，不应与 React Provider 混淆。
 
-### 5.4 `shared`
+### 5.5 `shared`
 
 只保存跨 Main、Preload、Renderer 使用的纯类型、DTO、错误码和 Channel 常量。不得放数据库连接、Node API、React Hook 或业务单例。TypeScript 类型不能替代运行时校验，IPC 和 HTTP 边界仍需 Schema 校验。
 
-### 5.5 `styled-components` 与主题
+### 5.6 `styled-components` 与主题
 
 `styled-components` 只属于 Renderer。Main、Preload 和 `shared` 不得导入 `styled-components`，以免把浏览器样式运行时带入 Node 进程或跨进程契约。
 

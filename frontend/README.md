@@ -16,6 +16,8 @@ Renderer 使用 `styled-components` v6 实现主题和组件样式。该版本�
 npm install
 ```
 
+安装依赖时会自动将 Git Hooks 路径配置为仓库根目录的 `.githooks/`。提交包含 `frontend/` 改动时，`pre-commit` Hook 会执行 `npm run lint`；检查失败则阻止提交。也可运行 `npm run hooks:install` 手动重新启用 Hook。
+
 ## 开发
 
 ```bash

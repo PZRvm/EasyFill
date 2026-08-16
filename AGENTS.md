@@ -4,11 +4,13 @@
 
 EasyFill 是一个 Electron 桌面应用，后续将接入 Flask 后端。需求和架构文档位于 `docs/`；修改功能范围或进程边界前，先阅读 `docs/steps/` 和 `docs/architecture/`。
 
+本文件同时作为开发规范索引：进行前端开发前必须阅读并遵循 [`docs/architecture/frontend-structure.md`](docs/architecture/frontend-structure.md)，进行后端开发前必须阅读并遵循 [`docs/architecture/backend-structure.md`](docs/architecture/backend-structure.md)。如果实现方式与骨架文档冲突，应先更新并确认对应骨架文档，不能在代码中自行建立另一套结构。
+
 前端源码位于 `frontend/src/`：
 
 - `main/`：Electron 生命周期、窗口、IPC 和高权限本地服务。
 - `preload/`：类型化 IPC 白名单桥接，对 Renderer 暴露为 `window.easyfill`。
-- `renderer/`：React 页面、组件、功能模块和样式。
+- `renderer/`：React 界面、组件、功能模块和样式；路由界面按 `views/[界面名称]/index.ts` 组织。
 - `shared/`：可序列化 DTO、常量和跨进程共享类型。
 
 测试文件与被测源码放在一起，命名为 `*.test.ts` 或 `*.test.tsx`。打包资源放在 `frontend/build/`，运行时资源放在 `frontend/resources/`。
@@ -24,6 +26,7 @@ EasyFill 是一个 Electron 桌面应用，后续将接入 Flask 后端。需求
 - `npm test`：运行一次 Vitest；开发时使用 `npm run test:watch`。
 - `npm run build`：执行类型检查并生成 `frontend/out/` 生产构建。
 - `npm run build:mac` / `npm run build:win`：生成对应平台安装包。
+- `npm run hooks:install`：重新启用仓库 `.githooks/` 下的 Git Hooks。
 
 ## 编码风格与命名约定
 
@@ -44,6 +47,8 @@ npm run typecheck && npm run lint && npm test && npm run build
 ## 提交与 Pull Request 规范
 
 当前历史使用简短中文提交标题，例如 `初始化智填通项目结构`，尚未采用 Conventional Commits。每个提交只处理一个明确目标。Pull Request 必须说明变更范围、列出验证命令、关联需求或 Issue；可见 UI 改动需附截图，DTO、IPC、安全策略和依赖变更需单独说明。
+
+提交包含 `frontend/` 改动时，`pre-commit` Hook 必须先通过 `npm run lint`。禁止使用 `--no-verify` 绕过检查；Hook 异常时先运行 `npm run hooks:install` 修复配置。
 
 ## 安全与配置
 
