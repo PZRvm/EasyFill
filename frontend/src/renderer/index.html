@@ -1,9 +1,10 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <title>Electron</title>
-    <!-- https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EasyFill</title>
+    <!-- CSP 默认只允许加载应用自身资源；styled-components 需要运行时注入内联样式。 -->
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
@@ -11,7 +12,9 @@
   </head>
 
   <body>
+    <!-- React Renderer 的唯一挂载节点。 -->
     <div id="root"></div>
+    <!-- Vite 从该模块入口启动 Renderer，打包时会自动替换为构建产物。 -->
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

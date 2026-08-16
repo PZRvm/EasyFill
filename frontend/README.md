@@ -10,6 +10,8 @@ Renderer 使用 `styled-components` v6 实现主题和组件样式。该版本�
 
 ## 环境准备
 
+需要 Node.js 22.12 或更高版本。
+
 ```bash
 npm install
 ```
@@ -25,6 +27,7 @@ npm run dev
 ```bash
 npm run typecheck
 npm run lint
+npm test
 npm run build
 ```
 
@@ -37,4 +40,8 @@ npm run build:mac
 
 平台安装包需要分别在 Windows 和 macOS 执行核心链路冒烟测试。不得将百炼 Key、JWT Secret 或其他服务端秘密放入 `VITE_` 环境变量。
 
-当前 `build:mac` 和 `build:linux` 脚本不会自动执行类型检查；脚本修正前，运行这两个命令之前必须先执行 `npm run typecheck`。
+`build:win`、`build:mac` 和 `build:linux` 均先复用 `npm run build`，因此平台构建不会绕过类型检查。
+
+## Electron 安全边界
+
+Renderer 启用 `contextIsolation` 和 sandbox，并关闭 Node 集成、WebView 与默认权限请求。Preload 只暴露类型化的 `window.easyfill`；当前阶段该对象采用空白、默认拒绝的形状，后续按 Shared DTO 和 IPC 白名单逐项增加能力。新窗口和页面导航默认拒绝，外部链接只有加入 HTTPS 主机白名单后才可由系统浏览器打开。

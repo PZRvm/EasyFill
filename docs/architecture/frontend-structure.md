@@ -10,14 +10,14 @@
 
 ## 2. 当前脚手架
 
-`frontend/` 使用 electron-vite 5、Electron、React、TypeScript 和 styled-components，已有 Main、Preload、Renderer 入口与开发、构建、Lint、类型检查脚本。后续开发必须在现有脚手架上演进，不另建第二套前端工程。
+`frontend/` 使用 Node.js 22.12+、electron-vite 5、Electron、React、TypeScript 和 styled-components，已有 Main、Preload、Renderer 入口与开发、构建、Lint、类型检查脚本。后续开发必须在现有脚手架上演进，不另建第二套前端工程。
 
 当前关键依赖基线：
 
 | 依赖 | 当前版本 | 用途 |
 |---|---|---|
 | `electron-vite` | `5.x` | Electron 三入口开发和构建 |
-| `Electron` | `39.x` | 桌面运行时 |
+| `Electron` | `43.x` | 桌面运行时 |
 | `React` / `react-dom` | `19.x` | Renderer UI |
 | `TypeScript` | `5.9.x` | 全工程类型检查 |
 | `styled-components` | `6.5.3` | Renderer 组件样式、主题和全局样式 |
@@ -35,7 +35,7 @@ npm run build
 
 提交前至少执行 `typecheck`、`lint` 和 `build`。平台打包必须分别在 Windows 和 macOS 验证。
 
-当前脚本缺口：`build` 和 `build:win` 会先执行类型检查，但现有 `build:mac`、`build:linux` 直接调用 `electron-vite build`。阶段 1 必须将平台脚本统一改为先执行 `npm run build`；在代码完成该修改前，macOS/Linux 打包必须人工先运行 `npm run typecheck`。
+阶段 1 已将 `build:win`、`build:mac`、`build:linux` 统一为先执行 `npm run build`，平台构建不会绕过类型检查。
 
 ## 3. 三进程职责
 

@@ -1,35 +1,12 @@
-import Versions from './components/Versions'
-import electronLogo from './assets/electron.svg'
-
+// 当前页面仅用于确认 Renderer 能在安全沙箱中正常启动，业务界面将在后续步骤实现。
 function App(): React.JSX.Element {
-  const ipcHandle = (): void => window.electron.ipcRenderer.send('ping')
-
   return (
-    <>
-      <img alt="logo" className="logo" src={electronLogo} />
-      <div className="creator">Powered by electron-vite</div>
-      <div className="text">
-        Build an Electron app with <span className="react">React</span>
-        &nbsp;and <span className="ts">TypeScript</span>
-      </div>
-      <p className="tip">
-        Please try pressing <code>F12</code> to open the devTool
-      </p>
-      <div className="actions">
-        <div className="action">
-          <a href="https://electron-vite.org/" target="_blank" rel="noreferrer">
-            Documentation
-          </a>
-        </div>
-        <div className="action">
-          <a target="_blank" rel="noreferrer" onClick={ipcHandle}>
-            Send IPC
-          </a>
-        </div>
-      </div>
-      <Versions></Versions>
-    </>
+    <main>
+      <h1>EasyFill</h1>
+      <p>前端安全基础设施已就绪。</p>
+    </main>
   )
 }
 
+// 导出根组件，由 Renderer 入口挂载到页面根节点。
 export default App
