@@ -1,7 +1,8 @@
 # EasyFill 前端风格指南
 
-> 版本：1.1  
-> 更新日期：2026-08-16  
+> 版本：1.3
+>
+> 更新日期：2026-08-17
 > 适用范围：EasyFill Electron Renderer 页面、组件和状态反馈  
 > 视觉基准：项目风格指南图片
 
@@ -16,6 +17,13 @@ EasyFill 的界面应体现“可靠、本地、可追溯”的桌面生产力�
 3. 警告、冲突、缺失和危险操作必须同时使用文字或图标，不能只依赖颜色。
 4. 同一个操作区域只允许一个 Primary Button。
 5. Renderer 的颜色实现应集中在全局 Token 文件，业务组件只引用语义 Token。
+
+### 1.1 中文字体
+
+- 所有中文统一使用 `HarmonyOS Sans SC`、`MiSans`、`PingFang SC`、`Microsoft YaHei`、`sans-serif` 无衬线字体栈。
+- 标题、品牌名、正文、表单、按钮和提示文字必须使用同一字体栈，只通过字号和字重建立层级。
+- 禁止引入 `Source Han Serif SC`、`Songti SC`、`STSong` 或其他宋体、楷体、仿宋等中文衬线字体。
+- 纯英文状态编号和机器错误码可使用等宽字体，中文标签不得包含在等宽字体范围内。
 
 ## 2. 核心色板
 
@@ -53,6 +61,17 @@ EasyFill 的界面应体现“可靠、本地、可追溯”的桌面生产力�
 | `danger-surface` | `#FFEBE6` | 危险操作弱背景、错误行背景 |
 
 `brand-tertiary` 表示“需要注意但仍可继续”，`danger-default` 表示“冲突、失败或不可逆”。两者不得互换。
+
+### 2.3 文件解析状态色
+
+资料列表的“已解析”和“解析中”需要与字段审核状态分开，统一使用以下语义 Token：
+
+| Token | 色值 | 用途 |
+|---|---|---|
+| `status-success` | `#1F845A` | 资料已解析、本地服务正常 |
+| `status-success-surface` | `#DCFFF1` | 已解析弱背景 |
+| `status-processing` | `#007D95` | 正在解析或索引 |
+| `status-processing-surface` | `#E6FCFF` | 正在处理弱背景 |
 
 ## 3. 推荐 CSS Token
 

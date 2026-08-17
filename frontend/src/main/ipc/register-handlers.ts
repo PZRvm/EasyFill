@@ -1,0 +1,200 @@
+import { clipboard, ipcMain } from 'electron'
+import { z, type ZodType } from 'zod'
+import { loginInputSchema, registerInputSchema, sessionSchema } from '@shared/contracts/auth'
+import {
+  entityIdInputSchema,
+  fileDetailSchema,
+  importFileResultSchema,
+  importFilesInputSchema,
+  libraryListInputSchema,
+  localFileSchema
+} from '@shared/contracts/library'
+import { providerDescriptorSchema } from '@shared/contracts/provider'
+import { appSettingsSchema } from '@shared/contracts/settings'
+import { startupCheckResultSchema } from '@shared/contracts/startup'
+import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
+import {
+  createTaskInputSchema,
+  fillTaskStateSchema,
+  submitReviewInputSchema,
+  taskIdInputSchema,
+  writebackTaskInputSchema
+} from '@shared/contracts/task'
+import { normalizeEasyFillError } from '@shared/errors'
+import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
+import { createIpcFailure, createIpcSuccess, type IpcResult } from '@shared/ipc-result'
+import type { MockEasyFillService } from '../mocks/mock-easyfill-service'
+
+type IpcAction<TInput, TOutput> = (input: TInput) => TOutput | Promise<TOutput>
+
+// 所有 Handler 共用同一套输入、输出和错误校验流程，避免不同领域出现边界行为差异。
+function registerValidatedHandler<TInput, TOutput>(
+  channel: IpcChannel,
+  inputSchema: ZodType<TInput>,
+  outputSchema: ZodType<TOutput>,
+  action: IpcAction<TInput, TOutput>
+): void {
+  ipcMain.removeHandler(channel)
+  ipcMain.handle(channel, async (_event, rawInput?: unknown): Promise<IpcResult<TOutput>> => {
+    try {
+      const input = inputSchema.parse(rawInput)
+      const output = await action(input)
+      return createIpcSuccess(outputSchema.parse(output))
+    } catch (error) {
+      return createIpcFailure(normalizeEasyFillError(error))
+    }
+  })
+}
+
+// 集中注册所有白名单 Channel，并返回清理函数供热重载和应用退出时使用。
+export function registerIpcHandlers(service: MockEasyFillService): () => void {
+  const voidSchema = z.undefined()
+  const optionalSessionSchema = sessionSchema.nullable()
+
+  registerValidatedHandler(
+    IPC_CHANNELS.system.checkStartup,
+    voidSchema,
+    startupCheckResultSchema,
+    () => service.checkStartup()
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.system.getDiagnostics,
+    voidSchema,
+    systemDiagnosticsSchema,
+    () => service.getDiagnostics()
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.system.exportDiagnostics,
+    voidSchema,
+    z.string().min(1),
+    () => service.exportDiagnostics()
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.system.copyText,
+    copyTextInputSchema,
+    voidSchema,
+    ({ text }) => {
+      // Electron 剪贴板不依赖网页权限，仍只允许复制 Renderer 明确传入的短文本。
+      clipboard.writeText(text)
+    }
+  )
+
+  registerValidatedHandler(
+    IPC_CHANNELS.auth.register,
+    registerInputSchema,
+    sessionSchema,
+    (input) => service.register(input)
+  )
+  registerValidatedHandler(IPC_CHANNELS.auth.login, loginInputSchema, sessionSchema, (input) =>
+    service.login(input)
+  )
+  registerValidatedHandler(IPC_CHANNELS.auth.logout, voidSchema, voidSchema, () => service.logout())
+  registerValidatedHandler(IPC_CHANNELS.auth.getSession, voidSchema, optionalSessionSchema, () =>
+    service.getSession()
+  )
+  registerValidatedHandler(IPC_CHANNELS.auth.clearSession, voidSchema, voidSchema, () =>
+    service.clearSession()
+  )
+
+  registerValidatedHandler(
+    IPC_CHANNELS.library.importFiles,
+    importFilesInputSchema,
+    z.array(importFileResultSchema),
+    (input) => service.importFiles(input)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.listFiles,
+    libraryListInputSchema,
+    z.array(localFileSchema),
+    (input) => service.listFiles(input)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.getFileDetail,
+    entityIdInputSchema,
+    fileDetailSchema,
+    ({ id }) => service.getFileDetail(id)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.deleteFile,
+    entityIdInputSchema,
+    voidSchema,
+    ({ id }) => service.deleteFile(id)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.reparseFile,
+    entityIdInputSchema,
+    voidSchema,
+    ({ id }) => service.reparseFile(id)
+  )
+
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.create,
+    createTaskInputSchema,
+    fillTaskStateSchema,
+    (input) => service.createTask(input)
+  )
+  registerValidatedHandler(IPC_CHANNELS.tasks.list, voidSchema, z.array(fillTaskStateSchema), () =>
+    service.listTasks()
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.get,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.getTask(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.retry,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.retryTask(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.submitReview,
+    submitReviewInputSchema,
+    fillTaskStateSchema,
+    ({ taskId, review }) => service.submitReview(taskId, review)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.confirm,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.confirmTask(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.reopenReview,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.reopenTaskReview(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.writeback,
+    writebackTaskInputSchema,
+    fillTaskStateSchema,
+    ({ taskId, fieldIds }) => service.writebackTask(taskId, fieldIds)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.export,
+    taskIdInputSchema,
+    z.string().min(1),
+    ({ taskId }) => service.exportTask(taskId)
+  )
+
+  registerValidatedHandler(IPC_CHANNELS.settings.get, voidSchema, appSettingsSchema, () =>
+    service.getSettings()
+  )
+  registerValidatedHandler(IPC_CHANNELS.settings.update, appSettingsSchema, voidSchema, (input) =>
+    service.updateSettings(input)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.provider.getStatus,
+    voidSchema,
+    providerDescriptorSchema,
+    () => service.getProviderStatus()
+  )
+
+  return () => {
+    for (const domain of Object.values(IPC_CHANNELS)) {
+      for (const channel of Object.values(domain)) ipcMain.removeHandler(channel)
+    }
+  }
+}

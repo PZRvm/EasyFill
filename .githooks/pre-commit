@@ -1,0 +1,31 @@
+#!/bin/sh
+
+# 任意命令失败都立即终止 Hook，确保 ESLint 失败时无法继续提交。
+set -eu
+
+# 解析仓库根目录，避免从子目录执行 git commit 时找不到前端工程。
+repository_root=$(git rev-parse --show-toplevel)
+
+# 只有暂存区包含 frontend 变更时才执行前端检查，纯文档提交无需重复运行 ESLint。
+if git diff --cached --quiet -- frontend; then
+  exit 0
+fi
+
+# 如果同一前端文件暂存后又被修改，工作区内容可能与实际提交内容不同，因此先阻止提交。
+staged_frontend_files=$(git diff --cached --name-only --diff-filter=ACMR -- frontend)
+unstaged_frontend_files=$(git diff --name-only --diff-filter=ACMR -- frontend)
+
+if [ -n "$staged_frontend_files" ] && [ -n "$unstaged_frontend_files" ]; then
+  overlapping_files=$(printf '%s\n%s\n' "$staged_frontend_files" "$unstaged_frontend_files" | sort | uniq -d)
+
+  if [ -n "$overlapping_files" ]; then
+    echo "提交已阻止：以下前端文件暂存后仍有未暂存修改，请重新暂存后再提交："
+    printf '%s\n' "$overlapping_files"
+    exit 1
+  fi
+fi
+
+# 在前端目录运行仓库统一的 ESLint 脚本；依赖缺失或检查失败都会返回非零状态并阻止提交。
+echo "正在执行前端 ESLint 提交检查..."
+cd "$repository_root/frontend"
+npm run lint
