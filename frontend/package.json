@@ -1,13 +1,12 @@
 {
-  "name": "frontend",
+  "name": "easyfill-desktop",
   "version": "1.0.0",
-  "description": "An Electron application with React and TypeScript",
+  "description": "易填通本地可信智能填表桌面应用",
   "main": "./out/main/index.js",
   "engines": {
     "node": ">=22.12.0"
   },
-  "author": "example.com",
-  "homepage": "https://electron-vite.org",
+  "author": "EasyFill Team",
   "scripts": {
     "format": "prettier --write .",
     "lint": "eslint --cache .",
@@ -16,11 +15,13 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "npm run build && playwright test",
     "hooks:install": "git config core.hooksPath .githooks",
     "prepare": "npm run hooks:install",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",
-    "build": "npm run typecheck && electron-vite build",
+    "build": "npm run typecheck && electron-vite build && npm run verify:preload",
+    "verify:preload": "node scripts/verify-preload-bundle.mjs",
     "postinstall": "electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win",
@@ -30,13 +31,16 @@
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",
     "electron-updater": "^6.3.9",
+    "lucide-react": "^1.31.0",
     "react-router-dom": "^7.18.2",
-    "styled-components": "^6.5.3"
+    "styled-components": "^6.5.3",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@electron-toolkit/eslint-config-prettier": "^3.0.0",
     "@electron-toolkit/eslint-config-ts": "^3.1.0",
     "@electron-toolkit/tsconfig": "^2.0.0",
+    "@playwright/test": "^1.62.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.4",

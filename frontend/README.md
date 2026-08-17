@@ -30,8 +30,11 @@ npm run dev
 npm run typecheck
 npm run lint
 npm test
+npm run test:e2e
 npm run build
 ```
+
+`npm run test:e2e` 会先生成生产构建，再使用 Playwright 启动真实 Electron 窗口，验证完整 Mock 填表闭环和 AI 离线禁用。
 
 ## 平台构建
 
@@ -46,4 +49,4 @@ npm run build:mac
 
 ## Electron 安全边界
 
-Renderer 启用 `contextIsolation` 和 sandbox，并关闭 Node 集成、WebView 与默认权限请求。Preload 只暴露类型化的 `window.easyfill`；当前阶段该对象采用空白、默认拒绝的形状，后续按 Shared DTO 和 IPC 白名单逐项增加能力。新窗口和页面导航默认拒绝，外部链接只有加入 HTTPS 主机白名单后才可由系统浏览器打开。
+Renderer 启用 `contextIsolation` 和 sandbox，并关闭 Node 集成、WebView 与默认权限请求。Preload 只暴露类型化的 `window.easyfill`，各方法绑定固定 IPC Channel；Shared Zod Schema 会在 Main 校验输入和输出。新窗口和页面导航默认拒绝，外部链接只有加入 HTTPS 主机白名单后才可由系统浏览器打开。

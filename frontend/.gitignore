@@ -3,4 +3,6 @@ dist
 out
 .DS_Store
 .eslintcache
+test-results
+playwright-report
 *.log*

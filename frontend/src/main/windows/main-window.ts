@@ -2,7 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { is } from '@electron-toolkit/utils'
 import { join } from 'path'
 import { pathToFileURL } from 'url'
-import icon from '../../../resources/icon.png?asset'
+import { APPLICATION_NAME, appIcon } from '../app-brand'
 import {
   createSecureWebPreferences,
   isAllowedAppNavigation,
@@ -19,7 +19,7 @@ function getRendererEntryUrl(): string {
   return pathToFileURL(join(__dirname, '../renderer/index.html')).toString()
 }
 
-// 创建 EasyFill 唯一的主窗口，并集中安装导航、外链和权限安全策略。
+// 创建易填通唯一的主窗口，并集中安装导航、外链和权限安全策略。
 export function createMainWindow(): BrowserWindow {
   const appEntryUrl = getRendererEntryUrl()
 
@@ -30,8 +30,10 @@ export function createMainWindow(): BrowserWindow {
     minWidth: 900,
     minHeight: 670,
     show: false,
+    title: APPLICATION_NAME,
     autoHideMenuBar: true,
-    ...(process.platform === 'linux' ? { icon } : {}),
+    // Windows 和 Linux 的任务栏图标直接取自主窗口；macOS 由 app.dock 单独设置。
+    ...(process.platform === 'darwin' ? {} : { icon: appIcon }),
     webPreferences: createSecureWebPreferences(join(__dirname, '../preload/index.js'))
   })
 
