@@ -11,8 +11,9 @@ import { createMainWindow } from './windows/main-window'
 // 提前设置原生应用名称，使开发运行时的菜单、Dock 和任务栏也显示“易填通”。
 app.setName(APPLICATION_NAME)
 
-// 组装真实服务：数据库与任务目录都落在 userData 之下（目录约定见阶段 2 计划：
-// userData/easyfill.db 与 userData/tasks/<taskId>/），应用退出时统一关闭连接。
+// 组装真实服务：数据库与任务/资料库目录都落在 userData 之下（目录约定见阶段 2
+// 计划：userData/easyfill.db、userData/tasks/<taskId>/ 与
+// userData/library/<yyyy>/<mm>/<uuid><ext>），应用退出时统一关闭连接。
 function createServices(): { core: EasyFillService; library: LibraryService } | null {
   try {
     const userDataPath = app.getPath('userData')
@@ -23,8 +24,13 @@ function createServices(): { core: EasyFillService; library: LibraryService } | 
       // Mock 场景只由 Main 进程环境变量选择，Renderer 无法修改或伪造场景。
       scenario: parseMockScenario(process.env['EASYFILL_MOCK_SCENARIO'])
     })
-    // 资料库过渡实现复用核心服务的会话断言（未登录统一 AUTH_REQUIRED）。
-    const library = new LibraryService(core)
+    // 资料库真实存储：与核心服务指向同一 SQLite 文件（各自持有连接，WAL 支持同
+    // 进程双连接），副本落在 userData/library/ 下；登录态复用核心服务的会话断言。
+    const library = new LibraryService({
+      dbPath: join(userDataPath, 'easyfill.db'),
+      libraryRootDir: join(userDataPath, 'library'),
+      sessionHost: core
+    })
     return { core, library }
   } catch (error) {
     // 数据库初始化失败（迁移损坏、目录不可写等）时不再拉起半可用应用；
@@ -53,6 +59,7 @@ app.whenReady().then(() => {
     if (disposed) return
     disposed = true
     disposeIpcHandlers()
+    services.library.close()
     services.core.close()
   })
 

@@ -32,6 +32,7 @@ import { registerIpcHandlers } from './register-handlers'
 describe('Main IPC 严格边界', () => {
   let rootDir: string
   let core: EasyFillService
+  let library: LibraryService
   let services: IpcServiceBundle
 
   beforeEach(async () => {
@@ -48,10 +49,19 @@ describe('Main IPC 严格边界', () => {
         showSaveDialog: vi.fn()
       }
     })
-    services = { core, library: new LibraryService(core) }
+    // 资料库真实存储（步骤 7）：与核心服务指向同一临时库文件，副本目录独立，
+    // 登录态复用核心服务会话断言；对话框桩与核心服务同款式注入。
+    library = new LibraryService({
+      dbPath: join(rootDir, 'easyfill.db'),
+      libraryRootDir: join(rootDir, 'library'),
+      sessionHost: core,
+      dialogs: { showOpenDialog: vi.fn() }
+    })
+    services = { core, library }
   })
 
   afterEach(async () => {
+    library.close()
     core.close()
     await rm(rootDir, { recursive: true, force: true })
   })
@@ -138,13 +148,9 @@ describe('Main IPC 严格边界', () => {
       error: { code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false }
     })
 
-    // 过渡版 LibraryService 仍带四条固定夹具，tag 精确筛选行为与 mock 时代一致。
+    // 步骤 7 起资料库为真实存储：新库从空开始，tag 精确筛选在空库上返回空列表。
     const listed = await listHandler?.({}, { tag: '个人信息' })
     expect(listed).toMatchObject({ ok: true })
-    expect((listed as { data: { entryId: string }[] }).data.map((entry) => entry.entryId)).toEqual([
-      'library-entry-1',
-      'library-entry-2',
-      'library-entry-4'
-    ])
+    expect((listed as { data: unknown[] }).data).toEqual([])
   })
 })
