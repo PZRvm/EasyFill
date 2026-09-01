@@ -11,7 +11,7 @@ import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { easyfillApi } from '../../services/easyfill-api'
 import { TaskSummary } from './components/TaskSummary'
-import { TaskTable } from './components/TaskTable'
+import { TaskList } from './components/TaskList'
 
 const activeStatuses = new Set<TaskStatus>([
   'preparing_files',
@@ -181,7 +181,7 @@ export function TaskListView(): React.JSX.Element {
 
       <TaskSummary {...summary} />
       {error ? <ErrorPanel error={error} onRetry={() => void loadTasks()} /> : null}
-      <TaskTable
+      <TaskList
         tasks={tasks}
         loading={loading}
         busyTaskId={busyTaskId}

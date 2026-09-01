@@ -1,15 +1,5 @@
 import { useEffect, useState } from 'react'
-import {
-  ArrowLeft,
-  Ban,
-  CircleAlert,
-  CircleCheck,
-  Clock3,
-  Files,
-  LoaderCircle,
-  RefreshCw,
-  type LucideIcon
-} from 'lucide-react'
+import { ArrowLeft, Ban, CircleAlert, Clock3, Files, RefreshCw } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
 import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
@@ -19,11 +9,11 @@ import { useSession } from '../../app/providers/session-context'
 import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { LoadingState } from '../../components/LoadingState/LoadingState'
+import { taskStatusMeta, type TaskStatusPresentation } from '../../features/task-status'
 import { easyfillApi } from '../../services/easyfill-api'
 import { AnalysisProgressPanel } from './components/AnalysisProgressPanel'
 
 type TaskAction = 'cancel' | 'retry' | null
-type StatusTone = 'neutral' | 'processing' | 'attention' | 'success' | 'danger'
 
 const MAX_AUTOMATIC_POLLS = 20
 const POLL_INTERVAL_MS = 1500
@@ -47,21 +37,14 @@ const forwardStatuses = new Set<TaskStatus>([
   'completed'
 ])
 
-const statusPresentation: Record<
-  TaskStatus,
-  { label: string; tone: StatusTone; icon: LucideIcon }
-> = {
-  draft: { label: '等待配置文件', tone: 'neutral', icon: Clock3 },
-  preparing_files: { label: '正在准备文件', tone: 'processing', icon: LoaderCircle },
-  checking_context: { label: '正在复核容量', tone: 'processing', icon: LoaderCircle },
-  analyzing: { label: '正在直接分析', tone: 'processing', icon: LoaderCircle },
-  awaiting_user_input: { label: '等待处理风险', tone: 'attention', icon: CircleAlert },
-  awaiting_confirmation: { label: '等待审核确认', tone: 'attention', icon: Clock3 },
-  filling: { label: '正在生成新表', tone: 'processing', icon: LoaderCircle },
-  validating: { label: '正在校验结果', tone: 'processing', icon: LoaderCircle },
-  completed: { label: '已完成', tone: 'success', icon: CircleCheck },
-  failed: { label: '处理失败', tone: 'danger', icon: CircleAlert },
-  cancelled: { label: '已取消', tone: 'neutral', icon: Ban }
+// 状态徽标统一消费 features/task-status 的单一映射，只覆盖进度页与任务列表的既有差异字段
+// （合并决策见 presenter 内注释）：draft 在进度页仅是转发前的兜底展示，沿用“等待配置文件”
+// 与时钟图标；两个等待态沿用警示 / 时钟图标，避免改变页面可见文案与色档。
+const statusPresentation: Record<TaskStatus, TaskStatusPresentation> = {
+  ...taskStatusMeta,
+  draft: { ...taskStatusMeta.draft, label: '等待配置文件', icon: Clock3 },
+  awaiting_user_input: { ...taskStatusMeta.awaiting_user_input, icon: CircleAlert },
+  awaiting_confirmation: { ...taskStatusMeta.awaiting_confirmation, icon: Clock3 }
 }
 
 const Wrapper = styled.div`

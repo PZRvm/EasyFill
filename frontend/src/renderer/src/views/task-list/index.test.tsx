@@ -110,6 +110,23 @@ describe('阶段 1 任务队列', () => {
     }
   })
 
+  it('以网格卡片列表呈现任务，卡内微标签替代共享表头', async () => {
+    apiMocks.list.mockResolvedValue([createTask('completed'), createTask('draft')])
+    renderTaskList()
+
+    const rows = await screen.findAllByRole('article')
+    expect(rows).toHaveLength(2)
+    // 无共享列头：旧表格列头文案不再出现。
+    expect(screen.queryByText('任务与文件')).not.toBeInTheDocument()
+    expect(screen.queryByText('当前状态')).not.toBeInTheDocument()
+    expect(screen.queryByText('最近更新')).not.toBeInTheDocument()
+    expect(screen.queryByText('可用操作')).not.toBeInTheDocument()
+    // 状态 / 材料 / 更新微标签随每张卡片携带。
+    expect(screen.getAllByText('状态')).toHaveLength(2)
+    expect(screen.getAllByText('材料')).toHaveLength(2)
+    expect(screen.getAllByText('更新')).toHaveLength(2)
+  })
+
   it('主动作按任务状态恢复路由，取消与重试只传固定 taskId', async () => {
     const user = userEvent.setup()
     const activeTask = createTask('analyzing', 'task-active')

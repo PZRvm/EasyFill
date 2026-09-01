@@ -11,6 +11,7 @@ import {
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import { Button } from '../../../components/Button/Button'
+import { formatBytes } from '../../../features/format'
 
 interface ProviderStatusPanelProps {
   provider: ProviderDescriptor
@@ -246,9 +247,9 @@ const Wrapper = styled.div`
   }
 `
 
-function formatBytes(value: number | undefined): string {
-  if (value === undefined) return '未提供'
-  return `${(value / 1024 / 1024).toFixed(1)} MB`
+// 单文件上限未随能力快照提供时，与其他能力字段一致显示“未提供”占位，而非字节数值。
+function formatMaxFileBytes(value: number | undefined): string {
+  return value === undefined ? '未提供' : formatBytes(value)
 }
 
 function formatCapacity(value: number | undefined, unit: string | undefined): string {
@@ -404,7 +405,7 @@ export function ProviderStatusPanel({
             <div className="provider-status-panel__row">
               <p className="provider-status-panel__row-label">单文件上限</p>
               <p className="provider-status-panel__row-value">
-                {formatBytes(capabilities.maxFileBytes)}
+                {formatMaxFileBytes(capabilities.maxFileBytes)}
               </p>
             </div>
             <div className="provider-status-panel__row">

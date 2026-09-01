@@ -2,6 +2,7 @@ import { Activity, CircleAlert, CircleCheck, Download, FileClock, HardDrive } fr
 import styled from 'styled-components'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import { Button } from '../../../components/Button/Button'
+import { formatBytes } from '../../../features/format'
 
 interface SystemDiagnosticsPanelProps {
   diagnostics: SystemDiagnostics
@@ -141,10 +142,6 @@ const Wrapper = styled.div`
     }
   }
 `
-
-function formatBytes(value: number): string {
-  return `${(value / 1024 / 1024).toFixed(1)} MB`
-}
 
 // 旧诊断字段只在此翻译为客户端与任务兼容语义，不向现行界面泄漏旧业务模型。
 export function SystemDiagnosticsPanel({
