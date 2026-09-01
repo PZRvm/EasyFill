@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { registerInputSchema } from './auth'
 import {
   LIBRARY_DESCRIPTION_MAX_LENGTH,
@@ -12,6 +13,7 @@ import {
   libraryUpdateInputSchema
 } from './library'
 import { directProviderDescriptorSchema, providerDescriptorSchema } from './provider'
+import { pageQuerySchema, pagedResultSchema } from './pagination'
 import type { ReviewDecisionInput } from './task'
 import {
   contextBudgetSchema,
@@ -21,7 +23,9 @@ import {
   REVIEW_INPUT_MAX_LENGTH,
   reviewInputSchema,
   taskFileSchema,
-  taskStatusSchema
+  taskFilterSchema,
+  taskStatusSchema,
+  taskStatusesForFilter
 } from './task'
 
 // 契约测试验证 TypeScript 无法覆盖的运行时边界，非法输入不得进入 Main Service。
@@ -300,5 +304,63 @@ describe('资料库契约（仅元数据）', () => {
     expect(libraryUpdateInputSchema.safeParse({ entryId: 'e1', tags: ['带 空格'] }).success).toBe(
       false
     )
+  })
+})
+
+// 分页契约（阶段 2 服务端分页）：页码与页大小边界、默认值与结果形状。
+describe('列表分页契约', () => {
+  it('页码必须为正整数，页大小只接受受控选项', () => {
+    expect(pageQuerySchema.safeParse({ page: 1, pageSize: 5 }).success).toBe(true)
+    expect(pageQuerySchema.safeParse({ page: 1, pageSize: 20 }).success).toBe(true)
+    expect(pageQuerySchema.safeParse({ page: 0, pageSize: 5 }).success).toBe(false)
+    expect(pageQuerySchema.safeParse({ page: -1 }).success).toBe(false)
+    expect(pageQuerySchema.safeParse({ page: 1, pageSize: 4 }).success).toBe(false)
+    expect(pageQuerySchema.safeParse({ page: 1, pageSize: 21 }).success).toBe(false)
+    expect(pageQuerySchema.safeParse({ page: 1.5, pageSize: 5 }).success).toBe(false)
+    expect(pageQuerySchema.safeParse({ page: 1, pageSize: 10, extra: true }).success).toBe(false)
+  })
+
+  it('省略参数时应用默认值（第 1 页、每页 20 条）', () => {
+    const parsed = pageQuerySchema.parse({})
+    expect(parsed).toEqual({ page: 1, pageSize: 20 })
+  })
+
+  it('分页结果的 total 与页大小受约束且拒绝未知字段', () => {
+    const resultSchema = pagedResultSchema(z.string())
+    expect(resultSchema.safeParse({ items: ['a'], total: 1, page: 1, pageSize: 5 }).success).toBe(
+      true
+    )
+    expect(resultSchema.safeParse({ items: [], total: -1, page: 1, pageSize: 5 }).success).toBe(
+      false
+    )
+    expect(resultSchema.safeParse({ items: [], total: 0, page: 0, pageSize: 5 }).success).toBe(
+      false
+    )
+    expect(resultSchema.safeParse({ items: [], total: 0, page: 1, pageSize: 15 }).success).toBe(
+      false
+    )
+    expect(
+      resultSchema.safeParse({ items: [], total: 0, page: 1, pageSize: 5, keyword: 'x' }).success
+    ).toBe(false)
+  })
+
+  it('任务筛选枚举与状态集合映射稳定', () => {
+    expect(taskFilterSchema.safeParse('recoverable').success).toBe(true)
+    expect(taskFilterSchema.safeParse('unknown').success).toBe(false)
+    expect(taskStatusesForFilter('all')).toBeNull()
+    expect(taskStatusesForFilter('active')).toEqual([
+      'preparing_files',
+      'checking_context',
+      'analyzing',
+      'filling',
+      'validating'
+    ])
+    expect(taskStatusesForFilter('pending')).toEqual([
+      'draft',
+      'awaiting_user_input',
+      'awaiting_confirmation'
+    ])
+    expect(taskStatusesForFilter('recoverable')).toEqual(['failed', 'cancelled'])
+    expect(taskStatusesForFilter('completed')).toEqual(['completed'])
   })
 })

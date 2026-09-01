@@ -25,6 +25,7 @@
 | styled-components | Renderer 主题和样式 |
 | lucide-react | Renderer 功能图标 |
 | Zod | IPC 运行时契约 |
+| better-sqlite3 | 客户端 SQLite 原生驱动（N-API prebuild，Node/Electron ABI 稳定，阶段 2 引入） |
 
 `styled-components` v6 自带 TypeScript 类型，不安装 `@types/styled-components`。
 
@@ -183,16 +184,17 @@ frontend/
 
 `src/main/database/` 管理客户端 SQLite 连接、事务和迁移。Repository 只返回可序列化任务 DTO，不向 Renderer 暴露数据库对象。
 
-现行核心仓储：
+现行核心仓储（`src/main/database/repositories/`，阶段 2 落地）：
 
-- task；
-- task-file；
-- analysis-version；
-- form-schema；
-- field-decision/source-reference；
-- user-action；
-- validation-issue；
-- task-artifact/event。
+- `task-repository.ts`：fill_task 与 `FillTaskState` 聚合单事务读写；
+- `task-file-repository.ts`：task_file（单目标表约束、source_id 任务内唯一）；
+- `analysis-version-repository.ts`：analysis_version（版本只增不改）；
+- `form-schema-repository.ts`：form_schema + form_field；
+- `field-decision-repository.ts`：field_decision + field_candidate + source_reference；
+- `task-record-repository.ts`：user_action + validation_issue + task_artifact + task_event；
+- `library-repository.ts`：library_entry + library_tag + library_entry_tag（含分页参数化查询）。
+
+迁移与连接位于 `src/main/database/index.ts` 与 `migrations/`（migrator 负责备份、逐版本事务迁移与失败回滚；旧知识库库文件只备份改名、不读不写）。
 
 ### 5.3 Preload API
 
@@ -369,6 +371,7 @@ window.easyfill = {
   auth: { register, login, logout, getSession, clearSession },
   tasks: {
     createDraft,
+    // 阶段 2 服务端分页：入参 { filter?, page, pageSize }，出参 PagedResult<FillTaskState>
     list,
     get,
     setTargetFile,
@@ -385,6 +388,10 @@ window.easyfill = {
     export,
     delete
   },
+  // 阶段 1.5 交付五方法；阶段 2 起入参 { tag?, keyword?, page, pageSize }，
+  // 出参 PagedResult<LibraryEntry>（服务端筛选与分页）
+  library: { addFiles, list, get, update, remove },
+  // get 返回含 Main 计算的只读 localDataPath；update 输入仅 flaskBaseUrl/autoCheckUpdates
   settings: { get, update },
   provider: { getStatus }
 }

@@ -18,6 +18,45 @@ export const taskStatusSchema = z.enum([
   'cancelled'
 ])
 
+// 列表筛选值与工具栏选项一一对应；阶段 2 起由 Main 转换为 SQL 状态条件（服务端分页），
+// Renderer 不再本地过滤。语义自 views/task-list 上提，步骤 8 统一切换消费方。
+export const taskFilterSchema = z.enum(['all', 'active', 'pending', 'completed', 'recoverable'])
+
+// 各筛选值允许的任务状态集合（'all' 无约束、'recoverable' 覆盖失败与取消）。
+export const TASK_FILTER_ACTIVE_STATUSES = [
+  'preparing_files',
+  'checking_context',
+  'analyzing',
+  'filling',
+  'validating'
+] as const satisfies readonly TaskStatus[]
+export const TASK_FILTER_PENDING_STATUSES = [
+  'draft',
+  'awaiting_user_input',
+  'awaiting_confirmation'
+] as const satisfies readonly TaskStatus[]
+export const TASK_FILTER_RECOVERABLE_STATUSES = [
+  'failed',
+  'cancelled'
+] as const satisfies readonly TaskStatus[]
+export const TASK_FILTER_COMPLETED_STATUSES = ['completed'] as const satisfies readonly TaskStatus[]
+
+// 筛选值 → 允许的状态集合；返回 null 表示无状态约束（'all'），Main 直接跳过 WHERE 子句。
+export function taskStatusesForFilter(filter: TaskFilter): readonly TaskStatus[] | null {
+  switch (filter) {
+    case 'active':
+      return TASK_FILTER_ACTIVE_STATUSES
+    case 'pending':
+      return TASK_FILTER_PENDING_STATUSES
+    case 'recoverable':
+      return TASK_FILTER_RECOVERABLE_STATUSES
+    case 'completed':
+      return TASK_FILTER_COMPLETED_STATUSES
+    default:
+      return null
+  }
+}
+
 export const taskFileRoleSchema = z.enum(['target_workbook', 'source'])
 export const taskFileStatusSchema = z.enum(['pending', 'reading', 'ready', 'failed'])
 export const contextBudgetStatusSchema = z.enum(['checking', 'fits', 'exceeded', 'unknown'])
@@ -351,6 +390,7 @@ export const submitReviewInputSchema = z
 
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
+export type TaskFilter = z.infer<typeof taskFilterSchema>
 export type TaskFileRole = z.infer<typeof taskFileRoleSchema>
 export type TaskFileStatus = z.infer<typeof taskFileStatusSchema>
 export type ContextBudgetStatus = z.infer<typeof contextBudgetStatusSchema>

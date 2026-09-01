@@ -356,6 +356,8 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 - 时间统一使用 UTC，界面按本地时区显示。
 - Analysis Version、文件集合 Hash、Provider Binding 和 Form Schema 必须一致。
 - 旧知识库表如已存在，迁移策略必须先备份，再停止业务读写；是否删除由单独代码迁移任务决定，本文不授权直接销毁用户数据。
+- 本地存储位置约定（阶段 2 落地）：数据库 `userData/easyfill.db`；任务目录 `userData/tasks/<taskId>/`；资料库副本 `userData/library/<storage_key>`（日期分桶 + UUID 文件名并保留扩展名）。`path_ref`/`storage_key` 一律以 POSIX 风格相对引用入库，Windows 分隔符只在 Main 解析时转换。
+- `owner_local_id` 阶段 2 口径：鉴权接入 Flask（阶段 4）之前，该键取客户端会话 `userId`（现阶段单本地用户），`fill_task` 与 `library_entry` 两表同源；引入真实账户时再评估既有数据的归属迁移，不在本阶段处理。
 
 ## 6. 安全约束
 

@@ -12,6 +12,11 @@ export const easyFillErrorSchema = z
 
 export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 
+// 阶段 2 新增错误码语义登记（沿用字符串模式，不建集中枚举表；使用点在服务层落地）：
+// - FILE_SELECTION_CANCELLED：用户取消系统文件/保存对话框，不可重试，UI 静默不报错面板；
+// - LIBRARY_FILE_CLEANUP_FAILED：资料库删除时物理副本清理失败，事务回滚条目保留（spec 规定 retryable）；
+// - DB_INIT_FAILED：应用启动时 SQLite 打开或迁移失败，startup 检查置 failed 且 canContinue=false。
+
 // 创建可结构化克隆的纯错误对象，禁止把 Error 实例或供应商原始响应跨 IPC 返回。
 export function createEasyFillError(
   code: string,

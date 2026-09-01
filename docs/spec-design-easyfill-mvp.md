@@ -616,7 +616,11 @@ LIBRARY_ENTRY_NOT_FOUND
 LIBRARY_TAG_INVALID
 LIBRARY_FILE_CLEANUP_FAILED
 LIBRARY_ID_MISSING
+FILE_SELECTION_CANCELLED
+DB_INIT_FAILED
 ```
+
+阶段 2 新增错误码语义：`FILE_SELECTION_CANCELLED` 表示用户取消系统文件/保存对话框（不可重试，UI 静默）；`DB_INIT_FAILED` 表示启动时 SQLite 打开或迁移失败（startup 检查置 failed 且 `canContinue=false`）。
 
 `details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
 
