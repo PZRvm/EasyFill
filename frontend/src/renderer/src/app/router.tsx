@@ -3,10 +3,11 @@ import { Navigate, createHashRouter, type RouteObject } from 'react-router-dom'
 import { LoadingState } from '../components/LoadingState/LoadingState'
 import { AppRoot } from './AppRoot'
 import { AppShell } from './AppShell'
+import { LegacyLibraryRedirect } from './LegacyLibraryRedirect'
 import { ProtectedRoute } from './ProtectedRoute'
 import { PublicOnlyRoute } from './PublicOnlyRoute'
 
-// 路由页面按需加载，启动和登录阶段不下载体积更大的资料库界面代码。
+// 路由页面按需加载，启动和登录阶段不下载任务工作区代码。
 const StartupView = lazy(() =>
   import('../views/startup').then((module) => ({ default: module.StartupView }))
 )
@@ -15,12 +16,6 @@ const RegisterView = lazy(() =>
 )
 const LoginView = lazy(() =>
   import('../views/login').then((module) => ({ default: module.LoginView }))
-)
-const LibraryView = lazy(() =>
-  import('../views/library').then((module) => ({ default: module.LibraryView }))
-)
-const LibraryDetailView = lazy(() =>
-  import('../views/library-detail').then((module) => ({ default: module.LibraryDetailView }))
 )
 const TaskListView = lazy(() =>
   import('../views/task-list').then((module) => ({ default: module.TaskListView }))
@@ -74,8 +69,8 @@ export const appRoutes: RouteObject[] = [
           </ProtectedRoute>
         ),
         children: [
-          { path: 'library', element: withRouteLoading(<LibraryView />) },
-          { path: 'library/:fileId', element: withRouteLoading(<LibraryDetailView />) },
+          { path: 'library', element: <LegacyLibraryRedirect /> },
+          { path: 'library/:fileId', element: <LegacyLibraryRedirect /> },
           { path: 'tasks', element: withRouteLoading(<TaskListView />) },
           { path: 'tasks/new', element: withRouteLoading(<TaskCreateView />) },
           { path: 'tasks/:taskId/progress', element: withRouteLoading(<TaskProgressView />) },

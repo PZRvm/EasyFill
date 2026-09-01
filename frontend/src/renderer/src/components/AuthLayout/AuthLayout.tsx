@@ -73,7 +73,7 @@ const Wrapper = styled.div`
     color: ${({ theme }) => theme.colors.action.secondaryHover};
     font-size: ${({ theme }) => theme.typography.sizeXs};
     font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.14em;
+    letter-spacing: 0.06em;
   }
 
   .auth-layout__statement {
@@ -152,11 +152,11 @@ export function AuthLayout({
           <span>易填通</span>
         </div>
         <div className="auth-layout__story-copy">
-          <p className="auth-layout__eyebrow">LOCAL · TRACEABLE · CONTROLLED</p>
+          <p className="auth-layout__eyebrow">本地 · 可追溯 · 可控</p>
           <p className="auth-layout__statement">让每一个填写结果，都能回到可信来源。</p>
         </div>
         <p className="auth-layout__story-note">
-          原始资料保存在本地，远程服务仅接收完成当前字段所必需的证据片段。
+          原始资料保存在本机；分析时目标表与全部已选来源材料完整发送给当前 Provider。
         </p>
       </aside>
       <main className="auth-layout__workspace">

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type { FillTaskState } from '@shared/contracts/task'
+import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useAppShellContext } from '../../app/app-shell-context'
@@ -13,13 +13,25 @@ import { easyfillApi } from '../../services/easyfill-api'
 import { TaskSummary } from './components/TaskSummary'
 import { TaskTable } from './components/TaskTable'
 
-const activeStatuses = new Set(['pending_analysis', 'analyzing', 'retrieving'])
-const pendingStatuses = new Set([
-  'awaiting_user_input',
-  'awaiting_confirmation',
+const activeStatuses = new Set<TaskStatus>([
+  'preparing_files',
+  'checking_context',
+  'analyzing',
   'filling',
   'validating'
 ])
+const pendingStatuses = new Set<TaskStatus>([
+  'draft',
+  'awaiting_user_input',
+  'awaiting_confirmation'
+])
+const cancellableStatuses = new Set<TaskStatus>([
+  'preparing_files',
+  'checking_context',
+  'analyzing'
+])
+
+type TaskActionKind = 'cancel' | 'retry'
 
 const Wrapper = styled.div`
   display: grid;
@@ -38,34 +50,28 @@ const Wrapper = styled.div`
     margin: 0;
   }
 
-  .task-list__eyebrow {
-    color: ${({ theme }) => theme.colors.text.link};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.08em;
-  }
-
   .task-list__title {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
   }
 
   .task-list__description {
+    max-width: 70ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 `
 
-// 任务列表页面负责读取任务、调用重试 API，并将展示职责交给页面私有组件。
+// 任务列表页面统一调用状态路由、取消与重试 API，避免展示组件自行解释 Main 状态机。
 export function TaskListView(): React.JSX.Element {
   const navigate = useNavigate()
   const { handleApiError } = useSession()
   const { aiTaskAvailable } = useAppShellContext()
   const [tasks, setTasks] = useState<FillTaskState[]>([])
   const [loading, setLoading] = useState(true)
-  const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null)
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null)
+  const [busyAction, setBusyAction] = useState<TaskActionKind | null>(null)
   const [error, setError] = useState<EasyFillError | null>(null)
 
   const loadTasks = useCallback(async (): Promise<void> => {
@@ -109,13 +115,17 @@ export function TaskListView(): React.JSX.Element {
     [tasks]
   )
 
-  async function handleTaskAction(task: FillTaskState): Promise<void> {
-    if (task.status !== 'failed') {
-      navigate(getTaskRoute(task.taskId, task.status))
+  function openTask(task: FillTaskState): void {
+    navigate(getTaskRoute(task.taskId, task.status))
+  }
+
+  async function retryTask(task: FillTaskState): Promise<void> {
+    if (!['failed', 'cancelled'].includes(task.status) || task.error?.retryable === false) {
       return
     }
 
-    setRetryingTaskId(task.taskId)
+    setBusyTaskId(task.taskId)
+    setBusyAction('retry')
     setError(null)
     try {
       const nextTask = await easyfillApi.tasks.retry(task.taskId)
@@ -123,7 +133,29 @@ export function TaskListView(): React.JSX.Element {
     } catch (caughtError) {
       setError(handleApiError(caughtError))
     } finally {
-      setRetryingTaskId(null)
+      setBusyTaskId(null)
+      setBusyAction(null)
+    }
+  }
+
+  async function cancelTask(task: FillTaskState): Promise<void> {
+    if (!cancellableStatuses.has(task.status)) return
+
+    setBusyTaskId(task.taskId)
+    setBusyAction('cancel')
+    setError(null)
+    try {
+      const cancelledTask = await easyfillApi.tasks.cancel(task.taskId)
+      setTasks((currentTasks) =>
+        currentTasks.map((currentTask) =>
+          currentTask.taskId === cancelledTask.taskId ? cancelledTask : currentTask
+        )
+      )
+    } catch (caughtError) {
+      setError(handleApiError(caughtError))
+    } finally {
+      setBusyTaskId(null)
+      setBusyAction(null)
     }
   }
 
@@ -131,16 +163,15 @@ export function TaskListView(): React.JSX.Element {
     <Wrapper>
       <header className="task-list__header">
         <div>
-          <p className="task-list__eyebrow">FILL TASKS</p>
           <h1 className="task-list__title">填表任务</h1>
           <p className="task-list__description">
-            从分析、风险处理到结果导出，继续每个任务的当前步骤。
+            每个任务只使用本次选择的目标表和完整来源材料，按当前状态继续处理。
           </p>
         </div>
         <Button
           variant="primary"
           disabled={!aiTaskAvailable}
-          title={aiTaskAvailable ? undefined : 'AI 服务恢复后才能创建填表任务'}
+          title={aiTaskAvailable ? undefined : '当前任务服务未准备好，暂时无法创建任务'}
           leadingIcon={<Plus size={17} strokeWidth={2} aria-hidden="true" />}
           onClick={() => navigate('/tasks/new')}
         >
@@ -153,12 +184,15 @@ export function TaskListView(): React.JSX.Element {
       <TaskTable
         tasks={tasks}
         loading={loading}
-        retryingTaskId={retryingTaskId}
+        busyTaskId={busyTaskId}
+        busyAction={busyAction}
         canCreateTask={aiTaskAvailable}
         onCreateTask={() => {
           if (aiTaskAvailable) navigate('/tasks/new')
         }}
-        onTaskAction={(task) => void handleTaskAction(task)}
+        onOpenTask={openTask}
+        onCancelTask={(task) => void cancelTask(task)}
+        onRetryTask={(task) => void retryTask(task)}
       />
     </Wrapper>
   )

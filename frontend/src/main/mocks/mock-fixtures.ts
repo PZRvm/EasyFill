@@ -1,11 +1,16 @@
 import type { Session } from '@shared/contracts/auth'
-import type { FileDetail, LocalFile } from '@shared/contracts/library'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { AppSettings } from '@shared/contracts/settings'
-import type { FillTaskState } from '@shared/contracts/task'
+import type {
+  AnalysisStep,
+  ContextBudget,
+  FieldDecision,
+  FillTaskState,
+  TaskFile
+} from '@shared/contracts/task'
 import { createEasyFillError } from '@shared/errors'
 
-// Mock 时间固定，保证测试、截图和演示结果可重复，不依赖系统当前时间。
+// 固定时间保证状态快照、测试与演示完全可重复。
 export const MOCK_TIME = '2026-08-17T00:00:00.000Z'
 
 export const mockSession: Session = {
@@ -18,210 +23,120 @@ export const mockSession: Session = {
   expiresAt: '2026-08-18T00:00:00.000Z'
 }
 
-export const mockFiles: LocalFile[] = [
-  {
-    id: 'file-excel',
-    name: '个人成绩单.xlsx',
-    fileType: 'excel',
-    sizeBytes: 6_805,
-    parseStatus: 'parsed',
-    parseProgress: 100,
-    factCount: 6,
-    groupName: '学业成绩',
-    hash: 'eec91d9a37c11c2347001cbd524cfb176edc48168e9f1fc24dae71e60f6bea50',
-    parseVersion: 'mock-excel-v1',
-    updatedAt: MOCK_TIME
-  },
-  {
-    id: 'file-word',
-    name: '个人简历.docx',
-    fileType: 'word',
-    sizeBytes: 84_120,
-    parseStatus: 'parsed',
-    parseProgress: 100,
-    factCount: 12,
-    hash: 'mock-hash-word',
-    parseVersion: 'mock-word-v1',
-    updatedAt: MOCK_TIME
-  },
-  {
-    id: 'file-pdf',
-    name: '获奖证明.pdf',
-    fileType: 'pdf',
-    sizeBytes: 420_800,
-    parseStatus: 'parsing',
-    parseProgress: 62,
-    factCount: 0,
-    groupName: '奖学金',
-    hash: 'mock-hash-pdf',
-    parseVersion: 'mock-pdf-v1',
-    updatedAt: MOCK_TIME
-  },
-  {
-    id: 'file-text',
-    name: '项目经历.txt',
-    fileType: 'text',
-    sizeBytes: 3_280,
-    parseStatus: 'parsed',
-    parseProgress: 100,
-    factCount: 7,
-    hash: 'mock-hash-text',
-    parseVersion: 'mock-text-v1',
-    updatedAt: MOCK_TIME
-  },
-  {
-    id: 'file-image',
-    name: '证件照.png',
-    fileType: 'image',
-    sizeBytes: 236_500,
-    parseStatus: 'empty',
-    parseProgress: 100,
-    factCount: 0,
-    hash: 'mock-hash-image',
-    parseVersion: 'mock-ocr-v1',
-    updatedAt: MOCK_TIME
-  }
-]
-
-export const mockFileDetails: Record<string, FileDetail> = {
-  'file-excel': {
-    ...mockFiles[0],
-    units: [
-      {
-        id: 'unit-transcript-summary',
-        fileId: 'file-excel',
-        unitType: 'table',
-        title: '2025—2026 学年成绩汇总',
-        content: '共修读 19 门课程，总学分 41，综合平均绩点 3.88。',
-        source: { sheet: '个人成绩单', range: 'A3:E6' },
-        metadata: {
-          parserVersion: 'mock-excel-v1',
-          mockResource: 'resources/mock-documents/个人成绩单.xlsx'
-        }
-      },
-      {
-        id: 'unit-transcript-spring',
-        fileId: 'file-excel',
-        unitType: 'table_row',
-        title: '2025—2026 学年春季汇总',
-        content: '10 门课程，19.5 学分，平均绩点 3.86。',
-        source: { sheet: '个人成绩单', range: 'A4:E4' },
-        metadata: { parserVersion: 'mock-excel-v1' }
-      },
-      {
-        id: 'unit-transcript-autumn',
-        fileId: 'file-excel',
-        unitType: 'table_row',
-        title: '2025—2026 学年秋季汇总',
-        content: '9 门课程，21.5 学分，平均绩点 3.90。',
-        source: { sheet: '个人成绩单', range: 'A5:E5' },
-        metadata: { parserVersion: 'mock-excel-v1' }
-      },
-      {
-        id: 'unit-transcript-courses',
-        fileId: 'file-excel',
-        unitType: 'table',
-        title: '19 门课程成绩明细',
-        content:
-          '包含设计模式、网络系统安装与维护、编译原理、软件项目管理、操作系统、机器学习、计算机网络等课程。',
-        source: { sheet: '个人成绩单', range: 'A11:J30' },
-        metadata: { parserVersion: 'mock-excel-v1', rowCount: 19 }
-      }
-    ],
-    facts: [
-      {
-        id: 'fact-gpa',
-        factType: 'overall_gpa',
-        value: '3.88',
-        normalizedValue: '3.88',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-summary',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      },
-      {
-        id: 'fact-total-credits',
-        factType: 'total_credits',
-        value: '41',
-        normalizedValue: '41',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-summary',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      },
-      {
-        id: 'fact-course-count',
-        factType: 'course_count',
-        value: '19',
-        normalizedValue: '19',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-summary',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      },
-      {
-        id: 'fact-spring-gpa',
-        factType: 'semester_gpa_spring',
-        value: '3.86',
-        normalizedValue: '3.86',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-spring',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      },
-      {
-        id: 'fact-autumn-gpa',
-        factType: 'semester_gpa_autumn',
-        value: '3.90',
-        normalizedValue: '3.90',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-autumn',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      },
-      {
-        id: 'fact-highest-course',
-        factType: 'highest_course_score',
-        value: '软件项目管理：97 分，绩点 4.7',
-        status: 'Extracted',
-        sourceUnitId: 'unit-transcript-courses',
-        sourceKind: 'document_unit',
-        confirmedByUser: false,
-        updatedAt: MOCK_TIME
-      }
-    ],
-    indexStatus: 'ready'
+// 任务文件 DTO 永远不含 localRef、绝对路径、文件内容或 Provider Secret。
+export function createMockTargetFile(taskId: string): TaskFile {
+  return {
+    id: `${taskId}-target`,
+    taskId,
+    role: 'target_workbook',
+    fileName: '奖学金申请.xlsx',
+    extension: '.xlsx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    sizeBytes: 12_800,
+    contentHash: 'mock-target-hash-v1',
+    status: 'pending',
+    adapterId: 'mock-xlsx',
+    adapterVersion: '1.0.0',
+    estimatedInputUnits: 2_400
   }
 }
 
-// 字段夹具覆盖自动确认、已有值覆盖和三类风险，供任务全流程稳定演示。
-const reviewDecisions: FillTaskState['decisions'] = [
+export function createMockSourceFiles(taskId: string): TaskFile[] {
+  return [
+    {
+      id: `${taskId}-source-profile`,
+      taskId,
+      role: 'source',
+      sourceId: 'source-profile',
+      fileName: '个人信息.xlsx',
+      extension: '.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      sizeBytes: 8_640,
+      contentHash: 'mock-source-profile-hash-v1',
+      status: 'pending',
+      adapterId: 'mock-xlsx',
+      adapterVersion: '1.0.0',
+      estimatedInputUnits: 3_600
+    },
+    {
+      id: `${taskId}-source-resume`,
+      taskId,
+      role: 'source',
+      sourceId: 'source-resume',
+      fileName: '个人简历.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 84_120,
+      contentHash: 'mock-source-resume-hash-v1',
+      status: 'pending',
+      adapterId: 'mock-docx',
+      adapterVersion: '1.0.0',
+      estimatedInputUnits: 5_000
+    }
+  ]
+}
+
+export function createMockBudget(
+  status: ContextBudget['status'] = 'fits',
+  estimatedInput = 11_000
+): ContextBudget {
+  const reservedOutput = 4_000
+  const safetyMargin = 3_000
+  return {
+    providerId: 'mock',
+    modelId: 'easyfill-direct-mock-v1',
+    capabilityVersion: 'direct-context-v1',
+    providerLimit: 32_000,
+    estimatedInput,
+    reservedOutput,
+    safetyMargin,
+    estimatedTotal: estimatedInput + reservedOutput + safetyMargin,
+    status,
+    checkedAt: MOCK_TIME,
+    blockingReasons:
+      status === 'fits'
+        ? []
+        : status === 'exceeded'
+          ? ['完整文件集合预计超过 Mock Provider 上下文上限']
+          : ['尚未取得可确认的完整文件容量']
+  }
+}
+
+export function createMockAnalysisSteps(): AnalysisStep[] {
+  return [
+    { id: 'prepare-files', label: '准备任务文件', status: 'pending' },
+    { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
+    { id: 'submit-batch', label: '整批提交文件', status: 'pending' },
+    { id: 'direct-analysis', label: '执行直接模型分析', status: 'pending' },
+    { id: 'validate-output', label: '校验结构化输出', status: 'pending' },
+    { id: 'human-review', label: '等待人工处理', status: 'pending' }
+  ]
+}
+
+const profileSource = {
+  sourceId: 'source-profile',
+  fileName: '个人信息.xlsx',
+  location: { sheet: '个人信息', range: 'B4:B8' },
+  excerpt: '姓名：张明远；所在学院：计算机与信息工程学院；手机：13900000000'
+}
+
+const resumeSource = {
+  sourceId: 'source-resume',
+  fileName: '个人简历.docx',
+  location: { section: '基本信息' },
+  excerpt: '张明远，联系电话：13800000000；参与智能填表工具开发。'
+}
+
+// 候选与字段结果都只携带 SourceReference，覆盖 Confirmed、Conflict 与 Inferred 四类状态。
+export const mockDirectDecisions: FieldDecision[] = [
   {
     fieldId: 'field-name',
     label: '申请人姓名',
     required: true,
     status: 'Confirmed',
-    candidates: [
-      {
-        value: '张明远',
-        confidence: 0.98,
-        evidence: [
-          {
-            kind: 'fact',
-            refId: 'fact-name-resume',
-            fileId: 'file-word',
-            fileName: '个人简历.docx',
-            location: '基本信息',
-            excerpt: '姓名：张明远'
-          }
-        ]
-      }
-    ],
+    candidates: [{ value: '张明远', sources: [resumeSource], confidence: 0.98 }],
+    proposedValue: '张明远',
+    sources: [resumeSource],
     finalValue: '张明远',
     selectedCandidateIndex: 0,
     userModified: false,
@@ -235,46 +150,13 @@ const reviewDecisions: FillTaskState['decisions'] = [
     candidates: [
       {
         value: '计算机与信息工程学院',
-        confidence: 0.96,
-        evidence: [
-          {
-            kind: 'document_unit',
-            refId: 'unit-school-profile',
-            fileId: 'file-excel',
-            fileName: '个人信息.xlsx',
-            location: '个人信息!B5',
-            excerpt: '所在学院：计算机与信息工程学院'
-          }
-        ]
+        sources: [profileSource],
+        confidence: 0.96
       }
     ],
+    proposedValue: '计算机与信息工程学院',
+    sources: [profileSource],
     finalValue: '计算机与信息工程学院',
-    selectedCandidateIndex: 0,
-    userModified: false,
-    requiresReview: false
-  },
-  {
-    fieldId: 'field-gpa',
-    label: '平均绩点',
-    required: false,
-    status: 'Confirmed',
-    candidates: [
-      {
-        value: '3.88',
-        confidence: 0.99,
-        evidence: [
-          {
-            kind: 'fact',
-            refId: 'fact-gpa',
-            fileId: 'file-excel',
-            fileName: '个人成绩单.xlsx',
-            location: '个人成绩单!E6',
-            excerpt: '学校汇总：19 门课程，41 学分，综合平均绩点 3.88'
-          }
-        ]
-      }
-    ],
-    finalValue: '3.88',
     selectedCandidateIndex: 0,
     userModified: false,
     requiresReview: false
@@ -285,34 +167,12 @@ const reviewDecisions: FillTaskState['decisions'] = [
     required: true,
     status: 'Conflict',
     candidates: [
-      {
-        value: '13800000000',
-        confidence: 0.92,
-        evidence: [
-          {
-            kind: 'fact',
-            refId: 'fact-phone-resume',
-            fileId: 'file-word',
-            fileName: '个人简历.docx',
-            location: '基本信息',
-            excerpt: '联系电话：13800000000'
-          }
-        ]
-      },
-      {
-        value: '13900000000',
-        confidence: 0.88,
-        evidence: [
-          {
-            kind: 'fact',
-            refId: 'fact-phone-profile',
-            fileId: 'file-excel',
-            fileName: '个人信息.xlsx',
-            location: 'B8',
-            excerpt: '手机：13900000000'
-          }
-        ]
-      }
+      { value: '13800000000', sources: [resumeSource], confidence: 0.92 },
+      { value: '13900000000', sources: [profileSource], confidence: 0.88 }
+    ],
+    alternatives: [
+      { value: '13800000000', sources: [resumeSource] },
+      { value: '13900000000', sources: [profileSource] }
     ],
     userModified: false,
     requiresReview: true
@@ -334,19 +194,13 @@ const reviewDecisions: FillTaskState['decisions'] = [
     candidates: [
       {
         value: '负责易填通智能填表项目的需求分析与前端实现。',
-        confidence: 0.74,
-        evidence: [
-          {
-            kind: 'document_unit',
-            refId: 'unit-project',
-            fileId: 'file-text',
-            fileName: '项目经历.txt',
-            location: '第 2 段',
-            excerpt: '参与智能填表工具开发，负责需求与客户端界面。'
-          }
-        ]
+        sources: [resumeSource],
+        confidence: 0.74
       }
     ],
+    proposedValue: '负责易填通智能填表项目的需求分析与前端实现。',
+    sources: [resumeSource],
+    reason: '根据项目经历中的职责描述进行摘要',
     finalValue: '负责易填通智能填表项目的需求分析与前端实现。',
     selectedCandidateIndex: 0,
     userModified: false,
@@ -355,171 +209,234 @@ const reviewDecisions: FillTaskState['decisions'] = [
   }
 ]
 
-// Form Schema 只包含 Renderer 展示所需的安全字段，不携带真实文件路径或解析器对象。
-const reviewFormSchema: NonNullable<FillTaskState['formSchema']> = {
-  taskId: 'task-review',
-  workbookName: '奖学金申请.xlsx',
-  fields: [
-    {
-      id: 'field-name',
-      label: '申请人姓名',
-      sheet: '申请表',
-      targetRange: 'C4',
-      dataType: 'string',
-      required: true,
-      existingValue: '待填写',
-      generative: false
-    },
-    {
-      id: 'field-school',
-      label: '所在学院',
-      sheet: '申请表',
-      targetRange: 'C5',
-      dataType: 'string',
-      required: true,
-      generative: false
-    },
-    {
-      id: 'field-gpa',
-      label: '平均绩点',
-      sheet: '申请表',
-      targetRange: 'C8',
-      dataType: 'number',
-      required: false,
-      generative: false
-    },
-    {
-      id: 'field-phone',
-      label: '联系电话',
-      sheet: '申请表',
-      targetRange: 'F4',
-      dataType: 'string',
-      required: true,
-      generative: false
-    },
-    {
-      id: 'field-emergency-contact',
-      label: '紧急联系人',
-      sheet: '申请表',
-      targetRange: 'F5',
-      dataType: 'string',
-      required: true,
-      generative: false
-    },
-    {
-      id: 'field-project-summary',
-      label: '项目简介',
-      sheet: '申请表',
-      targetRange: 'B14:F18',
-      dataType: 'string',
-      required: false,
-      maxLength: 300,
-      generative: true
-    }
-  ],
-  unrecognizedRegions: []
+export function createMockFormSchema(
+  taskId: string,
+  workbookName = '奖学金申请.xlsx'
+): NonNullable<FillTaskState['formSchema']> {
+  return {
+    taskId,
+    workbookName,
+    fields: [
+      {
+        id: 'field-name',
+        label: '申请人姓名',
+        sheet: '申请表',
+        targetRange: 'C4',
+        dataType: 'string',
+        required: true,
+        generative: false
+      },
+      {
+        id: 'field-school',
+        label: '所在学院',
+        sheet: '申请表',
+        targetRange: 'C5',
+        dataType: 'string',
+        required: true,
+        generative: false
+      },
+      {
+        id: 'field-phone',
+        label: '联系电话',
+        sheet: '申请表',
+        targetRange: 'F4',
+        dataType: 'string',
+        required: true,
+        generative: false
+      },
+      {
+        id: 'field-emergency-contact',
+        label: '紧急联系人',
+        sheet: '申请表',
+        targetRange: 'F5',
+        dataType: 'string',
+        required: true,
+        generative: false
+      },
+      {
+        id: 'field-project-summary',
+        label: '项目简介',
+        sheet: '申请表',
+        targetRange: 'B14:F18',
+        dataType: 'string',
+        required: false,
+        maxLength: 300,
+        generative: true
+      }
+    ],
+    unrecognizedRegions: []
+  }
 }
 
-export const mockTasks: FillTaskState[] = [
-  {
-    taskId: 'task-review',
+function createBaseTask(taskId: string, name: string): FillTaskState {
+  return {
+    taskId,
     userId: mockSession.user.id,
-    name: '2026 奖学金申请',
-    status: 'awaiting_user_input',
+    name,
+    status: 'draft',
+    analysisVersion: 1,
     providerBinding: {
       providerId: 'mock',
-      modelId: 'easyfill-mock-v1',
-      adapterVersion: '1.0.0'
+      modelId: 'easyfill-direct-mock-v1',
+      adapterVersion: '1.0.0',
+      capabilityVersion: 'direct-context-v1'
     },
-    originalFileName: '奖学金申请.xlsx',
-    progress: 68,
-    steps: [
-      { id: 'structure', label: '重建 Excel 结构', status: 'completed' },
-      { id: 'fields', label: '识别表单字段', status: 'completed' },
-      { id: 'facts', label: '查询结构化 Fact', status: 'completed' },
-      { id: 'search', label: '执行全文与向量检索', status: 'completed' },
-      { id: 'evidence', label: '匹配字段证据', status: 'completed' },
-      { id: 'evaluate', label: '判断冲突与缺失', status: 'completed' },
-      { id: 'review', label: '等待人工处理', status: 'running' }
-    ],
-    formSchema: reviewFormSchema,
-    decisions: reviewDecisions,
-    validationIssues: [],
-    createdAt: MOCK_TIME,
-    updatedAt: MOCK_TIME
-  },
-  {
-    taskId: 'task-completed',
-    userId: mockSession.user.id,
-    name: '课程目标分析',
-    status: 'completed',
-    providerBinding: {
-      providerId: 'mock',
-      modelId: 'easyfill-mock-v1',
-      adapterVersion: '1.0.0'
-    },
-    originalFileName: '课程分析表.xlsx',
-    outputFileName: '课程分析表_已填写.xlsx',
-    artifacts: [
-      {
-        artifactId: 'task-completed-artifact-1',
-        version: 1,
-        fileName: '课程分析表_已填写.xlsx',
-        createdAt: MOCK_TIME
-      }
-    ],
-    activities: [
-      {
-        activityId: 'task-completed-activity-1',
-        action: 'result_generated',
-        summary: '已生成结果文件 v1',
-        createdAt: MOCK_TIME
-      }
-    ],
-    progress: 100,
-    steps: [{ id: 'complete', label: '任务已完成', status: 'completed' }],
-    formSchema: {
-      ...reviewFormSchema,
-      taskId: 'task-completed',
-      workbookName: '课程分析表.xlsx'
-    },
-    decisions: reviewDecisions.map((decision) => ({ ...decision, requiresReview: false })),
-    validationIssues: [],
-    report: {
-      taskId: 'task-completed',
-      recognized: 42,
-      confirmed: 32,
-      userConfirmed: 6,
-      inferred: 3,
-      missing: 1,
-      risks: 1,
-      completionRate: 97.6,
-      evidenceCoverageRate: 90.5,
-      fields: reviewDecisions.map((decision) => ({ ...decision, requiresReview: false })),
-      issues: []
-    },
-    createdAt: MOCK_TIME,
-    updatedAt: MOCK_TIME
-  },
-  {
-    taskId: 'task-failed',
-    userId: mockSession.user.id,
-    name: '项目申报信息',
-    status: 'failed',
-    providerBinding: {
-      providerId: 'mock',
-      modelId: 'easyfill-mock-v1',
-      adapterVersion: '1.0.0'
-    },
-    originalFileName: '项目申报表.xlsx',
-    progress: 48,
-    steps: [{ id: 'retrieve', label: '匹配字段证据', status: 'failed' }],
+    originalFileName: '尚未选择目标工作簿',
+    progress: 0,
+    steps: createMockAnalysisSteps(),
     decisions: [],
     validationIssues: [],
-    error: createEasyFillError('PROVIDER_TIMEOUT', 'AI 服务响应超时，请重试当前阶段', true),
     createdAt: MOCK_TIME,
     updatedAt: MOCK_TIME
   }
+}
+
+function readyFiles(taskId: string): { targetFile: TaskFile; sourceFiles: TaskFile[] } {
+  return {
+    targetFile: { ...createMockTargetFile(taskId), status: 'ready' },
+    sourceFiles: createMockSourceFiles(taskId).map((file) => ({ ...file, status: 'ready' }))
+  }
+}
+
+function checkedCapacitySteps(): AnalysisStep[] {
+  return createMockAnalysisSteps().map((step, index) => ({
+    ...step,
+    status: index <= 1 ? 'completed' : 'pending'
+  }))
+}
+
+function createReviewTask(taskId: string, name: string): FillTaskState {
+  const files = readyFiles(taskId)
+  return {
+    ...createBaseTask(taskId, name),
+    ...files,
+    status: 'awaiting_user_input',
+    analysisVersion: 3,
+    contextBudget: createMockBudget(),
+    originalFileName: files.targetFile.fileName,
+    progress: 82,
+    steps: createMockAnalysisSteps().map((step) => ({
+      ...step,
+      status: step.id === 'human-review' ? 'running' : 'completed'
+    })),
+    formSchema: createMockFormSchema(taskId),
+    decisions: structuredClone(mockDirectDecisions)
+  }
+}
+
+const completedTask = createReviewTask('task-completed', '课程目标分析')
+completedTask.status = 'completed'
+completedTask.progress = 100
+completedTask.steps = completedTask.steps.map((step) => ({ ...step, status: 'completed' }))
+completedTask.outputFileName = '课程分析表_已填写.xlsx'
+completedTask.outputFileRef = 'artifact://task-completed-artifact-1'
+completedTask.reportRef = 'report://task-completed-v1'
+completedTask.artifacts = [
+  {
+    artifactId: 'task-completed-artifact-1',
+    version: 1,
+    fileName: '课程分析表_已填写.xlsx',
+    createdAt: MOCK_TIME
+  }
+]
+completedTask.activities = [
+  {
+    activityId: 'task-completed-activity-1',
+    action: 'result_generated',
+    summary: '已生成结果文件 v1',
+    createdAt: MOCK_TIME
+  }
+]
+completedTask.report = {
+  taskId: 'task-completed',
+  recognized: mockDirectDecisions.length,
+  confirmed: 2,
+  userConfirmed: 2,
+  inferred: 1,
+  missing: 0,
+  risks: 2,
+  completionRate: 100,
+  sourceCoverageRate: 80,
+  fields: structuredClone(mockDirectDecisions).map((decision) => ({
+    ...decision,
+    requiresReview: false
+  })),
+  issues: []
+}
+
+const failedFiles = readyFiles('task-file-read-failed')
+failedFiles.sourceFiles[1] = {
+  ...failedFiles.sourceFiles[1],
+  status: 'failed',
+  error: createEasyFillError('TASK_FILE_READ_FAILED', '无法读取来源文件', true)
+}
+
+// 冻结场景 ID 同时供单元测试和 E2E 使用，不依赖随机数或真实文件。
+export const mockTasks: FillTaskState[] = [
+  createBaseTask('task-direct-happy', '2026 奖学金申请'),
+  {
+    ...createBaseTask('task-file-read-failed', '文件读取失败场景'),
+    ...failedFiles,
+    status: 'failed',
+    analysisVersion: 3,
+    originalFileName: failedFiles.targetFile.fileName,
+    progress: 18,
+    contextBudget: createMockBudget('unknown', 0),
+    error: createEasyFillError('TASK_FILE_READ_FAILED', '至少一个来源文件读取失败', true)
+  },
+  {
+    ...createBaseTask('task-context-exceeded', '上下文容量超限场景'),
+    ...readyFiles('task-context-exceeded'),
+    status: 'checking_context',
+    analysisVersion: 3,
+    originalFileName: '奖学金申请.xlsx',
+    progress: 32,
+    steps: checkedCapacitySteps(),
+    contextBudget: createMockBudget('exceeded', 36_000)
+  },
+  {
+    ...createBaseTask('task-provider-rejected', 'Provider 拒绝场景'),
+    ...readyFiles('task-provider-rejected'),
+    status: 'checking_context',
+    analysisVersion: 3,
+    originalFileName: '奖学金申请.xlsx',
+    progress: 42,
+    steps: checkedCapacitySteps(),
+    contextBudget: createMockBudget()
+  },
+  {
+    ...createBaseTask('task-auth-expired', 'Token 过期场景'),
+    ...readyFiles('task-auth-expired'),
+    status: 'checking_context',
+    analysisVersion: 3,
+    originalFileName: '奖学金申请.xlsx',
+    progress: 42,
+    steps: checkedCapacitySteps(),
+    contextBudget: createMockBudget()
+  },
+  {
+    ...createBaseTask('task-ai-timeout', 'AI 超时场景'),
+    ...readyFiles('task-ai-timeout'),
+    status: 'failed',
+    analysisVersion: 3,
+    originalFileName: '奖学金申请.xlsx',
+    progress: 56,
+    contextBudget: createMockBudget(),
+    error: createEasyFillError('PROVIDER_TIMEOUT', 'AI 服务响应超时，请重试', true)
+  },
+  {
+    ...createBaseTask('task-cancelled', '用户取消场景'),
+    ...readyFiles('task-cancelled'),
+    status: 'cancelled',
+    analysisVersion: 3,
+    originalFileName: '奖学金申请.xlsx',
+    progress: 56,
+    contextBudget: createMockBudget(),
+    error: createEasyFillError('TASK_CANCELLED', '任务已由用户取消', true)
+  },
+  // 待审核与已完成各保留一个固定场景，供风险处理、审核与结果页面和测试直接复用。
+  createReviewTask('task-review', '2026 奖学金申请（待审核）'),
+  completedTask
 ]
 
 export const mockSettings: AppSettings = {
@@ -530,16 +447,30 @@ export const mockSettings: AppSettings = {
 
 export const mockProvider: ProviderDescriptor = {
   providerId: 'mock',
-  displayName: '易填通 Mock Provider',
+  displayName: '易填通直接上下文 Mock Provider',
   adapterVersion: '1.0.0',
-  modelId: 'easyfill-mock-v1',
+  capabilityVersion: 'direct-context-v1',
+  modelId: 'easyfill-direct-mock-v1',
   capabilities: {
     structuredOutput: true,
     textInput: true,
-    imageInput: false,
-    fileInput: false,
-    streaming: false,
-    maxContextTokens: 32_000,
+    imageInput: true,
+    nativeFileInput: true,
+    supportedMimeTypes: [
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/pdf',
+      'text/plain',
+      'image/png',
+      'image/jpeg'
+    ],
+    maxFilesPerRequest: 8,
+    maxFileBytes: 10_485_760,
+    maxContext: 32_000,
+    maxOutput: 4_000,
+    contextUnit: 'token',
+    supportsCancellation: true,
+    supportsTemporaryFileDelete: true,
     authModes: ['api_key']
   },
   health: 'healthy',

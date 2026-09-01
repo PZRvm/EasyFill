@@ -2,20 +2,20 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, FileCheck2 } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
-import type { Evidence, FieldDecision, FillTaskState } from '@shared/contracts/task'
+import type { FieldDecision, FillTaskState, SourceReference } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
 import { Button } from '../../components/Button/Button'
-import { Dialog } from '../../components/Dialog/Dialog'
 import { Drawer } from '../../components/Drawer/Drawer'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { LoadingState } from '../../components/LoadingState/LoadingState'
 import { easyfillApi } from '../../services/easyfill-api'
-import { EvidenceList } from './components/EvidenceList'
 import { ReviewBlockers } from './components/ReviewBlockers'
 import { ReviewFieldTable, type ReviewFilter } from './components/ReviewFieldTable'
 import { ReviewMetrics } from './components/ReviewMetrics'
+import { SourceReferenceList } from '../../components/SourceReferenceList/SourceReferenceList'
+import { getDecisionSources, hasValidConfirmedSource } from './source-references'
 
 const Wrapper = styled.div`
   display: grid;
@@ -47,32 +47,25 @@ const Wrapper = styled.div`
   .task-review__header {
     justify-content: space-between;
     gap: ${({ theme }) => theme.spacing.xl};
+    flex-wrap: wrap;
   }
 
-  .task-review__eyebrow,
   .task-review__title,
   .task-review__description,
   .task-review__notice-title,
   .task-review__notice-copy,
   .task-review__footer-copy,
-  .task-review__dialog-copy {
+  .task-review__optional-copy {
     margin: 0;
   }
 
-  .task-review__eyebrow {
-    color: ${({ theme }) => theme.colors.text.link};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.08em;
-  }
-
   .task-review__title {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
   }
 
   .task-review__description {
+    max-width: 72ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
@@ -82,7 +75,8 @@ const Wrapper = styled.div`
     align-items: flex-start;
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.lg};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
@@ -93,8 +87,6 @@ const Wrapper = styled.div`
     place-items: center;
     flex: 0 0 auto;
     color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.surface.raised};
   }
 
   .task-review__notice-title {
@@ -115,31 +107,65 @@ const Wrapper = styled.div`
     justify-content: space-between;
     gap: ${({ theme }) => theme.spacing.lg};
     padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
     background: ${({ theme }) => theme.colors.surface.raised};
-    box-shadow: ${({ theme }) => theme.shadows.raised};
+    flex-wrap: wrap;
   }
 
   .task-review__footer-copy,
-  .task-review__dialog-copy {
+  .task-review__optional-copy {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
-  @media (max-width: 1040px) {
-    .task-review__header {
-      align-items: flex-start;
-      flex-direction: column;
-    }
+  .task-review__footer-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: ${({ theme }) => theme.spacing.md};
+  }
+
+  .task-review__optional-confirm {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: ${({ theme }) => theme.spacing.sm};
+    max-width: 54ch;
+    cursor: pointer;
+  }
+
+  .task-review__optional-confirm input {
+    margin-top: ${({ theme }) => theme.spacing.xs};
+    accent-color: ${({ theme }) => theme.colors.action.primary};
+  }
+
+  .task-review__optional-confirm:focus-within {
+    outline: none;
+    box-shadow: ${({ theme }) => theme.shadows.focus};
   }
 `
 
-function getEvidence(field: FieldDecision): Evidence[] {
-  if (field.selectedCandidateIndex !== undefined) {
-    return field.candidates[field.selectedCandidateIndex]?.evidence ?? []
+function getReviewBlocker(field: FieldDecision): string | null {
+  if (!hasValidConfirmedSource(field)) {
+    return `已确认字段“${field.label}”缺少来源引用，不能写入`
   }
-  return field.candidates.flatMap((candidate) => candidate.evidence)
+  if (
+    field.status === 'Conflict' &&
+    !field.userModified &&
+    field.selectedAlternativeIndex === undefined
+  ) {
+    return `“${field.label}”尚未选择冲突候选或填写结果`
+  }
+  if (
+    field.status === 'Conflict' &&
+    field.selectedAlternativeIndex !== undefined &&
+    getDecisionSources(field).length === 0
+  ) {
+    return `“${field.label}”选择的冲突候选缺少来源引用`
+  }
+  if (field.required && !field.finalValue?.trim()) return `必填字段“${field.label}”仍为空`
+  if (field.requiresReview) return `“${field.label}”仍未完成风险处理`
+  return null
 }
 
 // 审核页保留校验、提交和路由编排，统计、阻断项与字段表格由私有组件呈现。
@@ -149,9 +175,10 @@ export function TaskReviewView(): React.JSX.Element {
   const { handleApiError } = useSession()
   const [task, setTask] = useState<FillTaskState | null>(null)
   const [filter, setFilter] = useState<ReviewFilter>('all')
-  const [evidence, setEvidence] = useState<Evidence[]>([])
-  const [evidenceTitle, setEvidenceTitle] = useState('字段来源')
-  const [warningOpen, setWarningOpen] = useState(false)
+  const [sources, setSources] = useState<SourceReference[]>([])
+  const [sourceTitle, setSourceTitle] = useState('字段来源')
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false)
+  const [optionalEmptyConfirmed, setOptionalEmptyConfirmed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<EasyFillError | null>(null)
@@ -178,22 +205,23 @@ export function TaskReviewView(): React.JSX.Element {
     }
   }, [handleApiError, reloadKey, taskId])
 
-  const blockers = useMemo(
-    () =>
-      task?.decisions.filter(
-        (field) =>
-          (field.required && !field.finalValue?.trim()) ||
-          (field.status === 'Conflict' && !field.finalValue?.trim())
-      ) ?? [],
-    [task]
-  )
+  const blockers = useMemo(() => {
+    return (
+      task?.decisions.flatMap((field) => {
+        const reason = getReviewBlocker(field)
+        return reason ? [{ field, reason }] : []
+      }) ?? []
+    )
+  }, [task])
   const optionalEmpty = useMemo(
     () => task?.decisions.filter((field) => !field.required && !field.finalValue?.trim()) ?? [],
     [task]
   )
 
   async function confirmTask(): Promise<void> {
-    if (!taskId || blockers.length > 0) return
+    if (!taskId || blockers.length > 0 || (optionalEmpty.length > 0 && !optionalEmptyConfirmed)) {
+      return
+    }
     setSubmitting(true)
     setError(null)
     try {
@@ -201,7 +229,6 @@ export function TaskReviewView(): React.JSX.Element {
       navigate(`/tasks/${encodeURIComponent(completedTask.taskId)}/result`)
     } catch (caughtError) {
       setError(handleApiError(caughtError))
-      setWarningOpen(false)
     } finally {
       setSubmitting(false)
     }
@@ -213,9 +240,10 @@ export function TaskReviewView(): React.JSX.Element {
     setReloadKey((current) => current + 1)
   }
 
-  function openEvidence(title: string, nextEvidence: Evidence[]): void {
-    setEvidenceTitle(title)
-    setEvidence(nextEvidence)
+  function openSources(title: string, nextSources: SourceReference[]): void {
+    setSourceTitle(title)
+    setSources(nextSources)
+    setSourceDrawerOpen(true)
   }
 
   if (!taskId) {
@@ -264,9 +292,9 @@ export function TaskReviewView(): React.JSX.Element {
     )
   }
 
-  const evidencedCount = task.decisions.filter((field) => getEvidence(field).length > 0).length
-  const evidenceRate = task.decisions.length
-    ? Math.round((evidencedCount / task.decisions.length) * 100)
+  const sourcedCount = task.decisions.filter((field) => getDecisionSources(field).length > 0).length
+  const sourceRate = task.decisions.length
+    ? Math.round((sourcedCount / task.decisions.length) * 100)
     : 100
 
   return (
@@ -282,7 +310,6 @@ export function TaskReviewView(): React.JSX.Element {
 
       <header className="task-review__header">
         <div>
-          <p className="task-review__eyebrow">FINAL REVIEW</p>
           <h1 className="task-review__title">填写审核</h1>
           <p className="task-review__description">
             {task.name} · 确认最终值与来源后生成新的 Excel 文件
@@ -290,7 +317,7 @@ export function TaskReviewView(): React.JSX.Element {
         </div>
         <ReviewMetrics
           writableCount={task.decisions.length - blockers.length}
-          evidenceRate={evidenceRate}
+          sourceRate={sourceRate}
         />
       </header>
 
@@ -304,7 +331,7 @@ export function TaskReviewView(): React.JSX.Element {
         task={task}
         filter={filter}
         onFilterChange={setFilter}
-        onOpenEvidence={openEvidence}
+        onOpenSources={openSources}
       />
 
       <aside className="task-review__notice">
@@ -324,54 +351,41 @@ export function TaskReviewView(): React.JSX.Element {
         <p className="task-review__footer-copy">
           {blockers.length > 0
             ? `还有 ${blockers.length} 个关键风险，需返回风险页处理。`
-            : optionalEmpty.length > 0
-              ? `有 ${optionalEmpty.length} 个选填字段为空，提交时将再次确认。`
-              : '关键风险均已处理，可以生成填写结果。'}
+            : '关键风险均已处理，确认选填空值后即可生成新文件。'}
         </p>
-        <Button
-          variant="primary"
-          disabled={blockers.length > 0}
-          isLoading={submitting}
-          loadingLabel="正在生成"
-          leadingIcon={<FileCheck2 size={16} strokeWidth={2} aria-hidden="true" />}
-          onClick={() => {
-            if (optionalEmpty.length > 0) setWarningOpen(true)
-            else void confirmTask()
-          }}
-        >
-          确认并生成结果
-        </Button>
+        <div className="task-review__footer-actions">
+          {optionalEmpty.length > 0 ? (
+            <label className="task-review__optional-confirm">
+              <input
+                type="checkbox"
+                checked={optionalEmptyConfirmed}
+                onChange={(event) => setOptionalEmptyConfirmed(event.target.checked)}
+              />
+              <span className="task-review__optional-copy">
+                我确认 {optionalEmpty.map((field) => field.label).join('、')} 等{' '}
+                {optionalEmpty.length} 个选填字段保持为空
+              </span>
+            </label>
+          ) : null}
+          <Button
+            variant="primary"
+            disabled={blockers.length > 0 || (optionalEmpty.length > 0 && !optionalEmptyConfirmed)}
+            isLoading={submitting}
+            loadingLabel="正在生成"
+            leadingIcon={<FileCheck2 size={16} strokeWidth={2} aria-hidden="true" />}
+            onClick={() => void confirmTask()}
+          >
+            确认并生成结果
+          </Button>
+        </div>
       </footer>
 
-      <Dialog
-        open={warningOpen}
-        title="确认保留选填空值"
-        description="这些字段不会阻断结果生成，但会降低完成率。"
-        onClose={() => setWarningOpen(false)}
-        footer={
-          <>
-            <Button variant="outlined" onClick={() => setWarningOpen(false)}>
-              返回检查
-            </Button>
-            <Button
-              variant="primary"
-              isLoading={submitting}
-              loadingLabel="正在生成"
-              onClick={() => void confirmTask()}
-            >
-              仍然生成
-            </Button>
-          </>
-        }
+      <Drawer
+        open={sourceDrawerOpen}
+        title={sourceTitle}
+        onClose={() => setSourceDrawerOpen(false)}
       >
-        <p className="task-review__dialog-copy">
-          {optionalEmpty.map((field) => field.label).join('、')}{' '}
-          将保持为空。你仍可返回风险页补充内容。
-        </p>
-      </Dialog>
-
-      <Drawer open={evidence.length > 0} title={evidenceTitle} onClose={() => setEvidence([])}>
-        <EvidenceList evidence={evidence} />
+        <SourceReferenceList sources={sources} />
       </Drawer>
     </Wrapper>
   )

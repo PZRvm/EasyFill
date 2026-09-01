@@ -1,5 +1,6 @@
 import { PencilLine, Save, Sparkles } from 'lucide-react'
 import styled from 'styled-components'
+import { REVIEW_INPUT_MAX_LENGTH } from '@shared/contracts/task'
 import type { FieldDecision, ReviewDecisionInput } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
 
@@ -19,7 +20,7 @@ const Wrapper = styled.div`
     padding: ${({ theme }) => theme.spacing.md};
     color: ${({ theme }) => theme.colors.text.primary};
     border: 1px solid ${({ theme }) => theme.colors.border.default};
-    border-radius: ${({ theme }) => theme.radii.md};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.surface.raised};
   }
 
@@ -33,8 +34,8 @@ const Wrapper = styled.div`
     line-height: ${({ theme }) => theme.typography.lineHeightDefault};
   }
 
-  .task-resolve__input:focus,
-  .task-resolve__textarea:focus {
+  .task-resolve__input:focus-visible,
+  .task-resolve__textarea:focus-visible {
     outline: none;
     border-color: ${({ theme }) => theme.colors.border.focus};
     box-shadow: ${({ theme }) => theme.shadows.focus};
@@ -43,6 +44,12 @@ const Wrapper = styled.div`
   .task-resolve__field-error {
     margin: 0;
     color: ${({ theme }) => theme.colors.text.danger};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+  }
+
+  .task-resolve__editor-help {
+    margin: 0;
+    color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
@@ -64,7 +71,7 @@ interface FieldDecisionEditorProps {
   onSave: (input: ReviewDecisionInput) => void
 }
 
-// 编辑区统一封装三类人工动作，具体持久化仍由页面入口负责。
+// 编辑区每次只上送一个结构化人工动作，草稿文本由页面从 Main 快照恢复。
 export function FieldDecisionEditor({
   field,
   draft,
@@ -78,7 +85,7 @@ export function FieldDecisionEditor({
   return (
     <Wrapper>
       <label className="task-resolve__editor-label" htmlFor={inputId}>
-        {field.status === 'Inferred' ? '推断结果（可编辑）' : '手动填写'}
+        {field.status === 'Inferred' ? '推断结果（可接受或编辑）' : '手动填写'}
       </label>
       {field.status === 'Inferred' ? (
         <textarea
@@ -86,6 +93,8 @@ export function FieldDecisionEditor({
           className="task-resolve__textarea"
           value={draft}
           disabled={saving}
+          maxLength={REVIEW_INPUT_MAX_LENGTH}
+          aria-invalid={Boolean(error)}
           onChange={(event) => onDraftChange(event.target.value)}
         />
       ) : (
@@ -94,17 +103,24 @@ export function FieldDecisionEditor({
           className="task-resolve__input"
           value={draft}
           disabled={saving}
+          maxLength={REVIEW_INPUT_MAX_LENGTH}
+          aria-invalid={Boolean(error)}
           placeholder={field.status === 'Missing' ? '补充字段内容' : '输入可信结果'}
           onChange={(event) => onDraftChange(event.target.value)}
         />
       )}
+      <p className="task-resolve__editor-help">
+        {field.required
+          ? '必填字段必须保存一个非空值，不能保持为空。'
+          : '如果没有合适内容，可明确选择保持为空。'}
+      </p>
       {error ? (
         <p className="task-resolve__field-error" role="alert">
           {error}
         </p>
       ) : null}
       <div className="task-resolve__actions">
-        {field.status === 'Inferred' && field.candidates[0] ? (
+        {field.status === 'Inferred' && field.proposedValue !== undefined ? (
           <Button
             variant="outlined"
             disabled={saving}
@@ -114,13 +130,15 @@ export function FieldDecisionEditor({
             接受推断
           </Button>
         ) : null}
-        <Button
-          variant="outlined"
-          disabled={saving}
-          onClick={() => onSave({ fieldId: field.fieldId, action: 'keep_empty' })}
-        >
-          保持为空
-        </Button>
+        {!field.required ? (
+          <Button
+            variant="outlined"
+            disabled={saving}
+            onClick={() => onSave({ fieldId: field.fieldId, action: 'keep_empty' })}
+          >
+            明确保持为空
+          </Button>
+        ) : null}
         <Button
           variant="primary"
           isLoading={saving}

@@ -13,23 +13,23 @@ export const IPC_CHANNELS = {
     getSession: 'auth:get-session',
     clearSession: 'auth:clear-session'
   },
-  library: {
-    importFiles: 'library:import-files',
-    listFiles: 'library:list-files',
-    getFileDetail: 'library:get-file-detail',
-    deleteFile: 'library:delete-file',
-    reparseFile: 'library:reparse-file'
-  },
   tasks: {
-    create: 'tasks:create',
+    createDraft: 'tasks:create-draft',
     list: 'tasks:list',
     get: 'tasks:get',
+    setTargetFile: 'tasks:set-target-file',
+    addSourceFiles: 'tasks:add-source-files',
+    removeTaskFile: 'tasks:remove-task-file',
+    prepareFiles: 'tasks:prepare-files',
+    checkCapacity: 'tasks:check-capacity',
+    analyze: 'tasks:analyze',
+    cancel: 'tasks:cancel',
     retry: 'tasks:retry',
     submitReview: 'tasks:submit-review',
     confirm: 'tasks:confirm',
     reopenReview: 'tasks:reopen-review',
-    writeback: 'tasks:writeback',
-    export: 'tasks:export'
+    export: 'tasks:export',
+    delete: 'tasks:delete'
   },
   settings: {
     get: 'settings:get',

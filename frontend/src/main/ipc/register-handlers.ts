@@ -1,24 +1,19 @@
 import { clipboard, ipcMain } from 'electron'
 import { z, type ZodType } from 'zod'
 import { loginInputSchema, registerInputSchema, sessionSchema } from '@shared/contracts/auth'
-import {
-  entityIdInputSchema,
-  fileDetailSchema,
-  importFileResultSchema,
-  importFilesInputSchema,
-  libraryListInputSchema,
-  localFileSchema
-} from '@shared/contracts/library'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
 import {
-  createTaskInputSchema,
+  contextBudgetSchema,
+  createTaskDraftInputSchema,
   fillTaskStateSchema,
   submitReviewInputSchema,
-  taskIdInputSchema,
-  writebackTaskInputSchema
+  taskArtifactIdInputSchema,
+  taskFileIdInputSchema,
+  taskFileSchema,
+  taskIdInputSchema
 } from '@shared/contracts/task'
 import { normalizeEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
@@ -97,41 +92,10 @@ export function registerIpcHandlers(service: MockEasyFillService): () => void {
   )
 
   registerValidatedHandler(
-    IPC_CHANNELS.library.importFiles,
-    importFilesInputSchema,
-    z.array(importFileResultSchema),
-    (input) => service.importFiles(input)
-  )
-  registerValidatedHandler(
-    IPC_CHANNELS.library.listFiles,
-    libraryListInputSchema,
-    z.array(localFileSchema),
-    (input) => service.listFiles(input)
-  )
-  registerValidatedHandler(
-    IPC_CHANNELS.library.getFileDetail,
-    entityIdInputSchema,
-    fileDetailSchema,
-    ({ id }) => service.getFileDetail(id)
-  )
-  registerValidatedHandler(
-    IPC_CHANNELS.library.deleteFile,
-    entityIdInputSchema,
-    voidSchema,
-    ({ id }) => service.deleteFile(id)
-  )
-  registerValidatedHandler(
-    IPC_CHANNELS.library.reparseFile,
-    entityIdInputSchema,
-    voidSchema,
-    ({ id }) => service.reparseFile(id)
-  )
-
-  registerValidatedHandler(
-    IPC_CHANNELS.tasks.create,
-    createTaskInputSchema,
+    IPC_CHANNELS.tasks.createDraft,
+    createTaskDraftInputSchema,
     fillTaskStateSchema,
-    (input) => service.createTask(input)
+    (input) => service.createTaskDraft(input)
   )
   registerValidatedHandler(IPC_CHANNELS.tasks.list, voidSchema, z.array(fillTaskStateSchema), () =>
     service.listTasks()
@@ -141,6 +105,48 @@ export function registerIpcHandlers(service: MockEasyFillService): () => void {
     taskIdInputSchema,
     fillTaskStateSchema,
     ({ taskId }) => service.getTask(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.setTargetFile,
+    taskIdInputSchema,
+    taskFileSchema,
+    ({ taskId }) => service.setTargetFile(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.addSourceFiles,
+    taskIdInputSchema,
+    z.array(taskFileSchema),
+    ({ taskId }) => service.addSourceFiles(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.removeTaskFile,
+    taskFileIdInputSchema,
+    voidSchema,
+    ({ taskId, taskFileId }) => service.removeTaskFile(taskId, taskFileId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.prepareFiles,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.prepareTaskFiles(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.checkCapacity,
+    taskIdInputSchema,
+    contextBudgetSchema,
+    ({ taskId }) => service.checkTaskCapacity(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.analyze,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.analyzeTask(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.cancel,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.cancelTask(taskId)
   )
   registerValidatedHandler(
     IPC_CHANNELS.tasks.retry,
@@ -166,17 +172,15 @@ export function registerIpcHandlers(service: MockEasyFillService): () => void {
     fillTaskStateSchema,
     ({ taskId }) => service.reopenTaskReview(taskId)
   )
-  registerValidatedHandler(
-    IPC_CHANNELS.tasks.writeback,
-    writebackTaskInputSchema,
-    fillTaskStateSchema,
-    ({ taskId, fieldIds }) => service.writebackTask(taskId, fieldIds)
-  )
+  // 导出输入必须同时携带 taskId 与 artifactId，产物归属由 Service 二次校验。
   registerValidatedHandler(
     IPC_CHANNELS.tasks.export,
-    taskIdInputSchema,
+    taskArtifactIdInputSchema,
     z.string().min(1),
-    ({ taskId }) => service.exportTask(taskId)
+    ({ taskId, artifactId }) => service.exportTask(taskId, artifactId)
+  )
+  registerValidatedHandler(IPC_CHANNELS.tasks.delete, taskIdInputSchema, voidSchema, ({ taskId }) =>
+    service.deleteTask(taskId)
   )
 
   registerValidatedHandler(IPC_CHANNELS.settings.get, voidSchema, appSettingsSchema, () =>

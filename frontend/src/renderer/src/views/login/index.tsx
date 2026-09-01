@@ -23,7 +23,6 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.md};
     color: ${({ theme }) => theme.colors.text.warning};
-    border-left: 3px solid ${({ theme }) => theme.colors.action.tertiary};
     background: ${({ theme }) => theme.colors.surface.warning};
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
@@ -54,6 +53,12 @@ interface LoginLocationState {
   from?: string
 }
 
+function getPostLoginPath(from?: string): string {
+  // 已退役 URL 不再作为会话恢复目的地，避免用户登录后短暂进入旧业务入口。
+  if (from === '/library' || from?.startsWith('/library/')) return '/tasks'
+  return from?.startsWith('/') ? from : '/tasks'
+}
+
 // index.tsx 直接承载登录页，仅在提交事件中调用鉴权 API。
 export function LoginView(): React.JSX.Element {
   const navigate = useNavigate()
@@ -77,7 +82,7 @@ export function LoginView(): React.JSX.Element {
     try {
       await login(input)
       const state = location.state as LoginLocationState | null
-      navigate(state?.from?.startsWith('/') ? state.from : '/library', { replace: true })
+      navigate(getPostLoginPath(state?.from), { replace: true })
     } catch (error) {
       setSubmitError(handleApiError(error))
     } finally {
@@ -87,7 +92,7 @@ export function LoginView(): React.JSX.Element {
 
   return (
     <AuthLayout
-      eyebrow="WELCOME BACK"
+      eyebrow="欢迎回来"
       title="继续你的本地工作"
       description="登录只用于恢复任务归属。密码不会写入日志、URL 或 Renderer 存储。"
       footer={
@@ -141,7 +146,7 @@ export function LoginView(): React.JSX.Element {
           </p>
           <div className="login-view__submit">
             <Button type="submit" variant="primary" isLoading={submitting} loadingLabel="正在登录">
-              登录并进入资料库
+              登录并查看任务
             </Button>
           </div>
         </form>

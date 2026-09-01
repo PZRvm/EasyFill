@@ -17,14 +17,12 @@ const apiMocks = vi.hoisted(() => ({
     clearSession: vi.fn()
   },
   tasks: {
-    create: vi.fn(),
     list: vi.fn(),
     get: vi.fn(),
     retry: vi.fn(),
     submitReview: vi.fn(),
     confirm: vi.fn(),
     reopenReview: vi.fn(),
-    writeback: vi.fn(),
     export: vi.fn()
   },
   system: {
@@ -42,8 +40,6 @@ vi.mock('../services/easyfill-api', () => ({ easyfillApi: apiMocks }))
 
 import { SessionProvider } from './providers/SessionProvider'
 import { SettingsView } from '../views/settings'
-import { TaskCreateView } from '../views/task-create'
-import { TaskResolveView } from '../views/task-resolve'
 import { TaskResultView } from '../views/task-result'
 import { TaskReviewView } from '../views/task-review'
 
@@ -53,15 +49,27 @@ const mockSession: Session = {
   expiresAt: '2026-08-18T00:00:00.000Z'
 }
 
+const profileSource = {
+  sourceId: 'source-profile',
+  fileName: '个人信息.xlsx',
+  location: { sheet: '个人信息', range: 'B4:B8' },
+  excerpt: '联系电话：13800000000'
+}
+
 const reviewTask: FillTaskState = {
   taskId: 'task-review',
   userId: 'user-1',
   name: '奖学金申请',
   status: 'awaiting_user_input',
-  providerBinding: { providerId: 'mock', modelId: 'mock-v1', adapterVersion: '1.0.0' },
+  providerBinding: {
+    providerId: 'mock',
+    modelId: 'mock-v1',
+    adapterVersion: '1.0.0',
+    capabilityVersion: 'direct-context-v1'
+  },
   originalFileName: '奖学金申请.xlsx',
   progress: 68,
-  steps: [{ id: 'review', label: '等待人工处理', status: 'running' }],
+  steps: [{ id: 'human-review', label: '等待人工处理', status: 'running' }],
   decisions: [
     {
       fieldId: 'field-phone',
@@ -69,20 +77,32 @@ const reviewTask: FillTaskState = {
       required: true,
       status: 'Conflict',
       candidates: [
+        { value: '13800000000', sources: [profileSource], confidence: 0.92 },
         {
-          value: '13800000000',
-          confidence: 0.92,
-          evidence: [
+          value: '13900000000',
+          sources: [
             {
-              kind: 'fact',
-              refId: 'fact-phone',
+              sourceId: 'source-resume',
               fileName: '个人简历.docx',
-              location: '基本信息',
-              excerpt: '联系电话：13800000000'
+              location: { section: '基本信息' },
+              excerpt: '联系电话：13900000000'
+            }
+          ],
+          confidence: 0.88
+        }
+      ],
+      alternatives: [
+        { value: '13800000000', sources: [profileSource] },
+        {
+          value: '13900000000',
+          sources: [
+            {
+              sourceId: 'source-resume',
+              fileName: '个人简历.docx',
+              location: { section: '基本信息' }
             }
           ]
-        },
-        { value: '13900000000', confidence: 0.88, evidence: [] }
+        }
       ],
       userModified: false,
       requiresReview: true
@@ -101,7 +121,9 @@ const reviewTask: FillTaskState = {
       label: '项目简介',
       required: false,
       status: 'Inferred',
-      candidates: [{ value: '参与智能填表项目开发。', evidence: [] }],
+      candidates: [{ value: '参与智能填表项目开发。', sources: [profileSource] }],
+      sources: [profileSource],
+      reason: '根据项目经历摘要',
       finalValue: '参与智能填表项目开发。',
       selectedCandidateIndex: 0,
       userModified: false,
@@ -129,7 +151,7 @@ function renderView(element: React.ReactNode, path: string, routePath: string): 
   )
 }
 
-describe('步骤 9—13 页面流程', () => {
+describe('审核、结果与设置流程', () => {
   beforeAll(() => {
     // JSDOM 未完整实现 dialog，补齐测试所需的打开和关闭行为。
     HTMLDialogElement.prototype.showModal = function showModal(): void {
@@ -146,68 +168,10 @@ describe('步骤 9—13 页面流程', () => {
     apiMocks.auth.clearSession.mockResolvedValue(undefined)
   })
 
-  it('新建任务阻止多个模板，并允许单个非空 xlsx 开始分析', async () => {
-    const user = userEvent.setup()
-    const createdTask: FillTaskState = {
-      ...reviewTask,
-      taskId: 'task-created',
-      status: 'analyzing',
-      decisions: []
-    }
-    apiMocks.tasks.create.mockResolvedValue(createdTask)
-
-    renderView(<TaskCreateView />, '/tasks/new', '/tasks/new')
-    await user.type(screen.getByRole('textbox', { name: /任务名称/ }), '测试填表任务')
-    const fileInput = screen.getByLabelText(/点击选择 Excel 模板/)
-    const firstFile = new File(['first'], '申请表.xlsx', {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    })
-    const secondFile = new File(['second'], '附表.xlsx', {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    })
-
-    await user.upload(fileInput, [firstFile, secondFile])
-    expect(await screen.findByText('每个任务只能选择一个 Excel 模板')).toBeInTheDocument()
-
-    await user.upload(fileInput, firstFile)
-    await user.click(screen.getByRole('button', { name: '开始分析' }))
-    expect(await screen.findByText('分析进度页')).toBeInTheDocument()
-    expect(apiMocks.tasks.create).toHaveBeenCalledWith({
-      name: '测试填表任务',
-      fileName: '申请表.xlsx',
-      sizeBytes: firstFile.size
-    })
-  })
-
-  it('冲突字段没有默认选择，并可保存候选和追溯来源', async () => {
-    const user = userEvent.setup()
-    apiMocks.tasks.get.mockResolvedValue(reviewTask)
-    apiMocks.tasks.submitReview.mockResolvedValue({
-      ...reviewTask,
-      decisions: reviewTask.decisions.map((field) =>
-        field.fieldId === 'field-phone'
-          ? {
-              ...field,
-              finalValue: '13800000000',
-              selectedCandidateIndex: 0,
-              requiresReview: false
-            }
-          : field
-      )
-    })
-
-    renderView(<TaskResolveView />, '/tasks/task-review/resolve', '/tasks/:taskId/resolve')
-    const candidateRadios = await screen.findAllByRole('radio')
-    expect(candidateRadios.every((radio) => !(radio as HTMLInputElement).checked)).toBe(true)
-
-    await user.click(candidateRadios[0])
-    expect(apiMocks.tasks.submitReview).toHaveBeenCalledWith('task-review', {
-      decisions: [{ fieldId: 'field-phone', action: 'select_candidate', candidateIndex: 0 }]
-    })
-
-    await user.click(screen.getAllByRole('button', { name: '查看来源' })[0])
-    expect(await screen.findByText('联系电话：13800000000')).toBeInTheDocument()
-  })
+  // 旧“模板选择 + 旧创建 API”与“Evidence 候选”两条流程用例已随直接上下文迁移退役：
+  // 门禁分析流程由 views/task-create/index.test.tsx 覆盖，
+  // 冲突候选不预选与来源追溯由 views/task-resolve/index.test.tsx 覆盖。
+  // 本文件将在阶段 1 步骤 11 重组为现行业务分组。
 
   it('审核页明确阻断必填缺失和未选择冲突', async () => {
     apiMocks.tasks.get.mockResolvedValue({ ...reviewTask, status: 'awaiting_confirmation' })
@@ -224,6 +188,22 @@ describe('步骤 9—13 页面流程', () => {
       ...reviewTask,
       status: 'completed',
       outputFileName: '奖学金申请_已填写.xlsx',
+      artifacts: [
+        {
+          artifactId: 'task-review-artifact-1',
+          version: 1,
+          fileName: '奖学金申请_已填写.xlsx',
+          createdAt: '2026-08-17T00:00:00.000Z'
+        }
+      ],
+      activities: [
+        {
+          activityId: 'task-review-activity-1',
+          action: 'result_generated',
+          summary: '已生成结果文件 v1',
+          createdAt: '2026-08-17T00:00:00.000Z'
+        }
+      ],
       report: {
         taskId: 'task-review',
         recognized: 3,
@@ -233,22 +213,23 @@ describe('步骤 9—13 页面流程', () => {
         missing: 0,
         risks: 1,
         completionRate: 100,
-        evidenceCoverageRate: 66.7,
+        sourceCoverageRate: 66.7,
         fields: reviewTask.decisions,
         issues: []
       }
     }
     apiMocks.tasks.get.mockResolvedValue(completedTask)
     apiMocks.tasks.export
-      .mockRejectedValueOnce({ code: 'EXPORT_FAILED', message: '导出失败', retryable: true })
-      .mockResolvedValueOnce('/mock/exports/奖学金申请_已填写.xlsx')
+      .mockRejectedValueOnce({ code: 'EXPORT_FILE_BUSY', message: '导出失败', retryable: true })
+      .mockResolvedValueOnce('mock-export://task-review-artifact-1')
 
     renderView(<TaskResultView />, '/tasks/task-review/result', '/tasks/:taskId/result')
-    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果' }))
+    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果 v1' }))
     expect(await screen.findByText('导出失败')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByText(/Mock 导出已准备/)).toBeInTheDocument()
     expect(apiMocks.tasks.export).toHaveBeenCalledTimes(2)
+    expect(apiMocks.tasks.export).toHaveBeenCalledWith('task-review', 'task-review-artifact-1')
   })
 
   it('设置页只展示公开配置，并允许复制只读的本地存储位置', async () => {
@@ -257,7 +238,7 @@ describe('步骤 9—13 页面流程', () => {
     apiMocks.system.getDiagnostics.mockResolvedValue({
       databaseSizeBytes: 8_912_896,
       indexStatus: 'ready',
-      indexedFileCount: 3,
+      indexedFileCount: 0,
       schemaVersion: 'client-schema-v1',
       checkedAt: '2026-08-17T00:00:00.000Z'
     })
@@ -270,14 +251,21 @@ describe('步骤 9—13 页面流程', () => {
       providerId: 'mock',
       displayName: 'Mock Provider',
       adapterVersion: '1.0.0',
+      capabilityVersion: 'direct-context-v1',
       modelId: 'mock-v1',
       capabilities: {
         structuredOutput: true,
         textInput: true,
-        imageInput: false,
-        fileInput: false,
-        streaming: false,
-        maxContextTokens: 32000,
+        imageInput: true,
+        nativeFileInput: true,
+        supportedMimeTypes: ['application/pdf'],
+        maxFilesPerRequest: 8,
+        maxFileBytes: 10_485_760,
+        maxContext: 32_000,
+        maxOutput: 4_000,
+        contextUnit: 'token',
+        supportsCancellation: true,
+        supportsTemporaryFileDelete: true,
         authModes: ['api_key']
       },
       health: 'healthy',

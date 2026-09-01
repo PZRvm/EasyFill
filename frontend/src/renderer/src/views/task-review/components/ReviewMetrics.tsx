@@ -4,27 +4,20 @@ import styled from 'styled-components'
 const Wrapper = styled.div`
   display: flex;
   align-items: center;
-  gap: ${({ theme }) => theme.spacing.md};
+  gap: ${({ theme }) => theme.spacing.lg};
+  padding-left: ${({ theme }) => theme.spacing.lg};
+  border-left: 1px solid ${({ theme }) => theme.colors.border.subtle};
 
   .task-review__metric {
-    min-width: 132px;
     display: flex;
     align-items: center;
-    gap: ${({ theme }) => theme.spacing.md};
-    padding: ${({ theme }) => theme.spacing.md};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
-    background: ${({ theme }) => theme.colors.surface.raised};
+    gap: ${({ theme }) => theme.spacing.sm};
   }
 
   .task-review__metric-icon {
-    width: 36px;
-    height: 36px;
     display: grid;
     place-items: center;
     color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
   .task-review__metric-value,
@@ -33,35 +26,34 @@ const Wrapper = styled.div`
   }
 
   .task-review__metric-value {
-    font-size: ${({ theme }) => theme.typography.sizeMd};
+    display: inline;
+    font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightBold};
   }
 
   .task-review__metric-label {
+    display: inline;
+    margin-left: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
-  @media (max-width: 1040px) {
-    flex-wrap: wrap;
   }
 `
 
 interface ReviewMetricsProps {
   writableCount: number
-  evidenceRate: number
+  sourceRate: number
 }
 
 // 审核指标是无状态展示组件，统计口径由页面入口统一计算。
 export function ReviewMetrics({
   writableCount,
-  evidenceRate
+  sourceRate
 }: ReviewMetricsProps): React.JSX.Element {
   return (
     <Wrapper aria-label="审核统计">
       <div className="task-review__metric">
         <span className="task-review__metric-icon" aria-hidden="true">
-          <CheckCircle2 size={18} strokeWidth={2} />
+          <CheckCircle2 size={16} strokeWidth={2} />
         </span>
         <div>
           <p className="task-review__metric-value">{writableCount}</p>
@@ -70,11 +62,11 @@ export function ReviewMetrics({
       </div>
       <div className="task-review__metric">
         <span className="task-review__metric-icon" aria-hidden="true">
-          <FileText size={18} strokeWidth={2} />
+          <FileText size={16} strokeWidth={2} />
         </span>
         <div>
-          <p className="task-review__metric-value">{evidenceRate}%</p>
-          <p className="task-review__metric-label">证据覆盖</p>
+          <p className="task-review__metric-value">{sourceRate}%</p>
+          <p className="task-review__metric-label">来源覆盖</p>
         </div>
       </div>
     </Wrapper>

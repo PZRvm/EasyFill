@@ -1,12 +1,26 @@
 import { ArrowRight, Check, Circle, LoaderCircle, ShieldCheck, X } from 'lucide-react'
 import styled from 'styled-components'
-import type { AnalysisStep, FillTaskState } from '@shared/contracts/task'
+import type { AnalysisStep, FillTaskState, TaskStatus } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
 
 interface AnalysisProgressPanelProps {
   task: FillTaskState
   onContinue: () => void
 }
+
+interface DirectAnalysisStep {
+  id: string
+  label: string
+}
+
+const directAnalysisSteps: ReadonlyArray<DirectAnalysisStep> = [
+  { id: 'prepare-files', label: '文件准备' },
+  { id: 'check-capacity', label: '容量复核' },
+  { id: 'submit-batch', label: '整批提交' },
+  { id: 'direct-analysis', label: '直接模型分析' },
+  { id: 'validate-output', label: '结构化输出校验' },
+  { id: 'human-review', label: '等待人工处理' }
+]
 
 const stepStatusLabels: Record<AnalysisStep['status'], string> = {
   pending: '等待开始',
@@ -15,12 +29,19 @@ const stepStatusLabels: Record<AnalysisStep['status'], string> = {
   failed: '处理失败'
 }
 
+const continueStatuses = new Set<TaskStatus>([
+  'draft',
+  'awaiting_user_input',
+  'awaiting_confirmation',
+  'completed'
+])
+
 const Wrapper = styled.div`
   display: grid;
   gap: ${({ theme }) => theme.spacing.xl};
   padding: ${({ theme }) => theme.spacing.xl};
   border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-  border-radius: ${({ theme }) => theme.radii.lg};
+  border-radius: ${({ theme }) => theme.radii.md};
   background: ${({ theme }) => theme.colors.surface.raised};
 
   .analysis-panel__progress-copy,
@@ -54,20 +75,26 @@ const Wrapper = styled.div`
     color: ${({ theme }) => theme.colors.text.link};
     font-size: ${({ theme }) => theme.typography.sizeLg};
     font-weight: ${({ theme }) => theme.typography.weightBold};
+    font-variant-numeric: tabular-nums;
   }
 
   .analysis-panel__track {
-    height: 10px;
+    height: 8px;
     overflow: hidden;
-    border-radius: ${({ theme }) => theme.radii.xl};
+    margin-top: ${({ theme }) => theme.spacing.sm};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.surface.default};
   }
 
   .analysis-panel__bar {
     height: 100%;
+    width: 100%;
     border-radius: inherit;
     background: ${({ theme }) => theme.colors.action.primary};
-    transition: width ${({ theme }) => theme.motion.normal};
+    transform-origin: left center;
+    transform: scaleX(var(--analysis-progress, 0));
+    // 只过渡 transform，避免 width 动画引发的整行布局抖动。
+    transition: transform ${({ theme }) => theme.motion.normal};
   }
 
   .analysis-panel__steps {
@@ -76,14 +103,14 @@ const Wrapper = styled.div`
 
   .analysis-panel__step {
     position: relative;
-    min-height: 62px;
+    min-height: 60px;
     gap: ${({ theme }) => theme.spacing.md};
   }
 
   .analysis-panel__step:not(:last-child)::after {
     position: absolute;
-    top: 38px;
-    bottom: -10px;
+    top: 37px;
+    bottom: -9px;
     left: 17px;
     width: 1px;
     content: '';
@@ -110,9 +137,9 @@ const Wrapper = styled.div`
   }
 
   .analysis-panel__step-mark--running {
-    color: ${({ theme }) => theme.colors.text.link};
-    border-color: ${({ theme }) => theme.colors.border.focus};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+    color: ${({ theme }) => theme.colors.fileStatus.processing};
+    border-color: ${({ theme }) => theme.colors.fileStatus.processing};
+    background: ${({ theme }) => theme.colors.fileStatus.processingSurface};
   }
 
   .analysis-panel__step-mark--failed {
@@ -138,10 +165,11 @@ const Wrapper = styled.div`
 
   .analysis-panel__notice {
     display: grid;
-    grid-template-columns: 36px 1fr;
+    grid-template-columns: 36px minmax(0, 1fr);
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.lg};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.default};
   }
 
@@ -151,7 +179,7 @@ const Wrapper = styled.div`
     display: grid;
     place-items: center;
     color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.md};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.surface.raised};
   }
 
@@ -161,6 +189,7 @@ const Wrapper = styled.div`
   }
 
   .analysis-panel__notice-copy {
+    max-width: 70ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
@@ -171,7 +200,7 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.lg};
     padding: ${({ theme }) => theme.spacing.lg};
     border: 1px solid ${({ theme }) => theme.colors.fileStatus.parsed};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.fileStatus.parsedSurface};
   }
 
@@ -181,6 +210,7 @@ const Wrapper = styled.div`
   }
 
   .analysis-panel__completion-copy {
+    max-width: 65ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
@@ -193,8 +223,12 @@ const Wrapper = styled.div`
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .analysis-panel__bar {
+      transition: none;
+    }
+
     .analysis-panel__step-mark--running svg {
-      animation-duration: 2.4s;
+      animation: none;
     }
   }
 `
@@ -206,75 +240,109 @@ function StepIcon({ status }: Pick<AnalysisStep, 'status'>): React.JSX.Element {
   return <Circle size={14} strokeWidth={1.8} aria-hidden="true" />
 }
 
-// 进度面板只根据任务快照呈现阶段、完成提示和安全说明，不自行推进任务。
+function getStepStatus(task: FillTaskState, stepId: string): AnalysisStep['status'] {
+  const authoritativeStep = task.steps.find((step) => step.id === stepId)
+  if (authoritativeStep) return authoritativeStep.status
+
+  // 历史快照可能没有完整六步，缺失阶段保持等待，避免 Renderer 猜测或随机推进。
+  if (
+    stepId === 'human-review' &&
+    ['awaiting_user_input', 'awaiting_confirmation'].includes(task.status)
+  ) {
+    return 'running'
+  }
+  if (stepId === 'human-review' && task.status === 'completed') return 'completed'
+  return 'pending'
+}
+
+function getContinueCopy(status: TaskStatus): { title: string; copy: string; action: string } {
+  if (status === 'draft') {
+    return {
+      title: '任务需要补充文件',
+      copy: '返回任务配置页，确认目标表和完整来源材料后再开始分析。',
+      action: '继续配置'
+    }
+  }
+  if (status === 'awaiting_user_input') {
+    return {
+      title: '分析完成，需要处理风险字段',
+      copy: '系统发现冲突、缺失或 AI 推断内容，请逐项确认后再生成结果。',
+      action: '处理风险字段'
+    }
+  }
+  if (status === 'awaiting_confirmation') {
+    return {
+      title: '字段处理已完成',
+      copy: '进入审核页检查全部写入值，确认后才会生成新的 Excel 文件。',
+      action: '进入审核'
+    }
+  }
+  return {
+    title: '任务结果已生成',
+    copy: '进入结果页查看校验报告，并导出任务登记的产物。',
+    action: '查看结果'
+  }
+}
+
+// 进度面板固定呈现直接上下文六步，只消费 Main 的权威快照，不自行推进任务。
 export function AnalysisProgressPanel({
   task,
   onContinue
 }: AnalysisProgressPanelProps): React.JSX.Element {
-  const analysisComplete = task.status === 'awaiting_user_input'
-  const routeMismatch = ['awaiting_confirmation', 'completed'].includes(task.status)
+  const canContinue = continueStatuses.has(task.status)
+  const continueCopy = canContinue ? getContinueCopy(task.status) : null
 
   return (
-    <Wrapper as="section" aria-label="任务分析进度">
+    <Wrapper as="section" aria-label="任务直接分析进度">
       <div>
         <div className="analysis-panel__progress-copy">
-          <p className="analysis-panel__progress-label">整体进度</p>
+          <p className="analysis-panel__progress-label">任务进度</p>
           <p className="analysis-panel__progress-value">{task.progress}%</p>
         </div>
         <div
           className="analysis-panel__track"
           role="progressbar"
-          aria-label="任务分析进度"
+          aria-label="任务直接分析进度"
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={task.progress}
         >
-          <div className="analysis-panel__bar" style={{ width: `${task.progress}%` }} />
+          <div
+            className="analysis-panel__bar"
+            style={{ '--analysis-progress': String(task.progress / 100) } as React.CSSProperties}
+          />
         </div>
       </div>
 
       <div className="analysis-panel__steps">
-        {task.steps.map((step) => (
-          <div className="analysis-panel__step" key={step.id}>
-            <span className={`analysis-panel__step-mark analysis-panel__step-mark--${step.status}`}>
-              <StepIcon status={step.status} />
-            </span>
-            <div>
-              <p className="analysis-panel__step-title">{step.label}</p>
-              <p className="analysis-panel__step-status">{stepStatusLabels[step.status]}</p>
+        {directAnalysisSteps.map((step) => {
+          const status = getStepStatus(task, step.id)
+          return (
+            <div className="analysis-panel__step" key={step.id}>
+              <span className={`analysis-panel__step-mark analysis-panel__step-mark--${status}`}>
+                <StepIcon status={status} />
+              </span>
+              <div>
+                <p className="analysis-panel__step-title">{step.label}</p>
+                <p className="analysis-panel__step-status">{stepStatusLabels[status]}</p>
+              </div>
             </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
 
-      {analysisComplete ? (
+      {continueCopy ? (
         <div className="analysis-panel__completion" role="status">
           <div>
-            <p className="analysis-panel__completion-title">分析完成，需要处理风险字段</p>
-            <p className="analysis-panel__completion-copy">
-              系统发现冲突、缺失或 AI 推断内容，请逐项确认后再生成结果。
-            </p>
+            <p className="analysis-panel__completion-title">{continueCopy.title}</p>
+            <p className="analysis-panel__completion-copy">{continueCopy.copy}</p>
           </div>
           <Button
             variant="primary"
             leadingIcon={<ArrowRight size={16} strokeWidth={2} aria-hidden="true" />}
             onClick={onContinue}
           >
-            处理风险字段
-          </Button>
-        </div>
-      ) : null}
-
-      {routeMismatch ? (
-        <div className="analysis-panel__completion" role="status">
-          <div>
-            <p className="analysis-panel__completion-title">任务已进入下一阶段</p>
-            <p className="analysis-panel__completion-copy">
-              当前地址与任务状态不一致，可恢复到正确页面。
-            </p>
-          </div>
-          <Button variant="primary" onClick={onContinue}>
-            恢复任务
+            {continueCopy.action}
           </Button>
         </div>
       ) : null}
@@ -284,9 +352,10 @@ export function AnalysisProgressPanel({
           <ShieldCheck size={18} strokeWidth={2} />
         </span>
         <div>
-          <p className="analysis-panel__notice-title">本地原文件保持不变</p>
+          <p className="analysis-panel__notice-title">完整材料整批处理，原文件保持不变</p>
           <p className="analysis-panel__notice-copy">
-            当前仅重建模板结构并匹配证据，确认前不会写入或覆盖原始 Excel。
+            目标表、Form Schema
+            与全部来源材料会在容量通过后进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。
           </p>
         </div>
       </aside>

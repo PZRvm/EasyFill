@@ -5,18 +5,21 @@ export function getTaskRoute(taskId: string, status: TaskStatus): string {
   const routeBase = `/tasks/${encodeURIComponent(taskId)}`
 
   switch (status) {
+    case 'draft':
+      return `/tasks/new?taskId=${encodeURIComponent(taskId)}`
     case 'awaiting_user_input':
       return `${routeBase}/resolve`
     case 'awaiting_confirmation':
       return `${routeBase}/review`
     case 'completed':
       return `${routeBase}/result`
-    case 'pending_analysis':
+    case 'preparing_files':
+    case 'checking_context':
     case 'analyzing':
-    case 'retrieving':
     case 'filling':
     case 'validating':
     case 'failed':
+    case 'cancelled':
       return `${routeBase}/progress`
   }
 }

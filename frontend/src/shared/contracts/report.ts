@@ -4,7 +4,7 @@ import { z } from 'zod'
 export const validationIssueSchema = z
   .object({
     fieldId: z.string().min(1).optional(),
-    type: z.enum(['required', 'format', 'length', 'logic']),
+    type: z.enum(['required', 'format', 'length', 'logic', 'write_consistency']),
     severity: z.enum(['warning', 'error']),
     message: z.string().min(1)
   })
@@ -19,7 +19,8 @@ export const reportSummarySchema = z
     missing: z.number().int().nonnegative(),
     risks: z.number().int().nonnegative(),
     completionRate: z.number().min(0).max(100),
-    evidenceCoverageRate: z.number().min(0).max(100)
+    // 覆盖率只统计 SourceReference 来源引用。
+    sourceCoverageRate: z.number().min(0).max(100)
   })
   .strict()
 

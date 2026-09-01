@@ -22,6 +22,7 @@ const Wrapper = styled.div`
     padding: 0 ${({ theme }) => theme.spacing.lg};
     border: 1px solid ${({ theme }) => theme.colors.transparent};
     border-radius: ${({ theme }) => theme.radii.sm};
+    white-space: nowrap;
     font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
     line-height: 1;

@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
   createSecureWebPreferences,
@@ -54,5 +56,19 @@ describe('Electron 窗口安全策略', () => {
   it('生产白名单为空时拒绝所有外部链接', () => {
     // 当前阶段没有已批准外链，因此默认调用必须返回 false。
     expect(isAllowedExternalUrl('https://example.com')).toBe(false)
+  })
+
+  it('Renderer 源码不直接使用 Node、进程对象或底层 IPC', () => {
+    const rendererRoot = fileURLToPath(new URL('../../renderer/src', import.meta.url))
+    const sourceFiles = readdirSync(rendererRoot, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.(ts|tsx)$/.test(entry.name))
+      .map((entry) => readFileSync(`${entry.parentPath}/${entry.name}`, 'utf8'))
+
+    // Renderer 只能经 window.easyfill 访问能力；这些标识一旦出现就代表越过进程边界。
+    for (const source of sourceFiles) {
+      expect(source).not.toMatch(/\brequire\s*\(/)
+      expect(source).not.toMatch(/\bprocess\b/)
+      expect(source).not.toMatch(/\bipcRenderer\b/)
+    }
   })
 })

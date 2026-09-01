@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { registerInputSchema } from './auth'
-import { providerDescriptorSchema } from './provider'
-import { createTaskInputSchema, reviewInputSchema } from './task'
+import { directProviderDescriptorSchema, providerDescriptorSchema } from './provider'
+import type { ReviewDecisionInput } from './task'
+import {
+  contextBudgetSchema,
+  createTaskDraftInputSchema,
+  directAnalysisInputSchema,
+  fieldDecisionSchema,
+  REVIEW_INPUT_MAX_LENGTH,
+  reviewInputSchema,
+  taskFileSchema,
+  taskStatusSchema
+} from './task'
 
 // 契约测试验证 TypeScript 无法覆盖的运行时边界，非法输入不得进入 Main Service。
 describe('Shared 运行时契约', () => {
@@ -16,16 +26,47 @@ describe('Shared 运行时契约', () => {
     expect(result.success).toBe(false)
   })
 
-  it('拒绝非 xlsx 目标文件和不完整审核动作', () => {
-    expect(
-      createTaskInputSchema.safeParse({ name: '错误任务', fileName: '申请表.docx', sizeBytes: 1 })
-        .success
-    ).toBe(false)
+  it('任务草稿只接受受控名称，非法输入被拒绝', () => {
+    expect(createTaskDraftInputSchema.safeParse({ name: '  ', extra: 'field' }).success).toBe(false)
+    expect(createTaskDraftInputSchema.safeParse({ name: '直接上下文任务' }).success).toBe(true)
+  })
+
+  it('任务状态不再接受已退役的资料检索阶段', () => {
+    expect(taskStatusSchema.safeParse('retrieving').success).toBe(false)
+    expect(taskStatusSchema.safeParse('pending_analysis').success).toBe(false)
+    expect(taskStatusSchema.safeParse('analyzing').success).toBe(true)
+  })
+
+  it('拒绝不完整审核动作', () => {
     expect(
       reviewInputSchema.safeParse({
         decisions: [{ fieldId: 'field-1', action: 'select_candidate' }]
       }).success
     ).toBe(false)
+  })
+
+  it('人工输入值超过 2000 字符被拒绝，恰好 2000 字符仍通过', () => {
+    const manualDecision = {
+      fieldId: 'field-1',
+      action: 'manual_input',
+      value: 'x'.repeat(REVIEW_INPUT_MAX_LENGTH)
+    } as const
+    expect(reviewInputSchema.safeParse({ decisions: [manualDecision] }).success).toBe(true)
+    expect(
+      reviewInputSchema.safeParse({
+        decisions: [{ ...manualDecision, value: 'x'.repeat(REVIEW_INPUT_MAX_LENGTH + 1) }]
+      }).success
+    ).toBe(false)
+  })
+
+  it('审核决策数组 501 条被拒绝，恰好 500 条仍通过', () => {
+    const buildDecisions = (count: number): ReviewDecisionInput[] =>
+      Array.from({ length: count }, (_, index) => ({
+        fieldId: `field-${index}`,
+        action: 'keep_empty'
+      }))
+    expect(reviewInputSchema.safeParse({ decisions: buildDecisions(500) }).success).toBe(true)
+    expect(reviewInputSchema.safeParse({ decisions: buildDecisions(501) }).success).toBe(false)
   })
 
   it('Provider Descriptor 严格拒绝 Secret 字段', () => {
@@ -38,8 +79,12 @@ describe('Shared 运行时契约', () => {
         structuredOutput: true,
         textInput: true,
         imageInput: false,
-        fileInput: false,
-        streaming: false,
+        nativeFileInput: true,
+        maxContext: 32_000,
+        maxOutput: 4_000,
+        contextUnit: 'token',
+        supportsCancellation: true,
+        supportsTemporaryFileDelete: true,
         authModes: ['api_key']
       },
       health: 'healthy',
@@ -47,5 +92,135 @@ describe('Shared 运行时契约', () => {
       apiKey: '不得进入 Renderer'
     })
     expect(result.success).toBe(false)
+  })
+
+  it('直接上下文 Provider 能力必须声明版本、容量单位和文件能力', () => {
+    expect(
+      directProviderDescriptorSchema.safeParse({
+        providerId: 'mock',
+        displayName: 'Mock',
+        adapterVersion: '1.0.0',
+        capabilityVersion: '2026-09-01',
+        modelId: 'mock-v2',
+        capabilities: {
+          structuredOutput: true,
+          textInput: true,
+          imageInput: true,
+          nativeFileInput: true,
+          supportedMimeTypes: ['application/pdf'],
+          maxFilesPerRequest: 16,
+          maxFileBytes: 20_000_000,
+          maxContext: 128_000,
+          maxOutput: 8_000,
+          contextUnit: 'token',
+          supportsCancellation: true,
+          supportsTemporaryFileDelete: true,
+          authModes: ['api_key']
+        },
+        health: 'healthy',
+        authStatus: 'valid'
+      }).success
+    ).toBe(true)
+  })
+
+  it('TaskFile 拒绝路径泄漏、来源缺少 sourceId 和无错误的失败状态', () => {
+    const sourceFile = {
+      id: 'file-source-1',
+      taskId: 'task-1',
+      role: 'source',
+      fileName: '虚构成绩单.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1024,
+      contentHash: 'sha256-source-1',
+      status: 'ready'
+    }
+    expect(taskFileSchema.safeParse(sourceFile).success).toBe(false)
+    expect(
+      taskFileSchema.safeParse({ ...sourceFile, sourceId: 'source-1', localRef: '/private/file' })
+        .success
+    ).toBe(false)
+    expect(
+      taskFileSchema.safeParse({ ...sourceFile, sourceId: 'source-1', status: 'failed' }).success
+    ).toBe(false)
+  })
+
+  it('Context Budget 拒绝总量错误和带阻断原因的 fits 状态', () => {
+    const budget = {
+      providerId: 'mock',
+      modelId: 'mock-v2',
+      capabilityVersion: '2026-09-01',
+      providerLimit: 128_000,
+      estimatedInput: 80_000,
+      reservedOutput: 8_000,
+      safetyMargin: 4_000,
+      estimatedTotal: 92_000,
+      status: 'fits',
+      checkedAt: '2026-09-01T00:00:00.000Z',
+      blockingReasons: []
+    }
+    expect(contextBudgetSchema.safeParse(budget).success).toBe(true)
+    expect(contextBudgetSchema.safeParse({ ...budget, estimatedTotal: 91_999 }).success).toBe(false)
+    expect(
+      contextBudgetSchema.safeParse({ ...budget, blockingReasons: ['仍有文件读取失败'] }).success
+    ).toBe(false)
+  })
+
+  it('Confirmed 字段必须包含来源，直接分析必须使用 fits 容量', () => {
+    const decision = {
+      fieldId: 'field-name',
+      label: '姓名',
+      required: true,
+      status: 'Confirmed',
+      candidates: [],
+      userModified: false,
+      requiresReview: false
+    }
+    expect(fieldDecisionSchema.safeParse(decision).success).toBe(false)
+
+    const target = {
+      taskFileId: 'target-1',
+      fileName: '虚构申请表.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      contentTransport: 'full_workbook',
+      contentRef: 'multipart-target',
+      contentHash: 'sha256-target'
+    }
+    const source = {
+      taskFileId: 'source-file-1',
+      sourceId: 'source-1',
+      fileName: '虚构成绩单.pdf',
+      mimeType: 'application/pdf',
+      contentTransport: 'native_file',
+      contentRef: 'multipart-source-1',
+      contentHash: 'sha256-source-1'
+    }
+    const input = {
+      taskId: 'task-1',
+      analysisVersion: 1,
+      target,
+      sources: [source],
+      formSchema: {
+        taskId: 'task-1',
+        workbookName: '虚构申请表.xlsx',
+        fields: [],
+        unrecognizedRegions: []
+      },
+      contextBudget: {
+        providerId: 'mock',
+        modelId: 'mock-v2',
+        capabilityVersion: '2026-09-01',
+        providerLimit: 128_000,
+        estimatedInput: 80_000,
+        reservedOutput: 8_000,
+        safetyMargin: 4_000,
+        estimatedTotal: 92_000,
+        status: 'exceeded',
+        checkedAt: '2026-09-01T00:00:00.000Z',
+        blockingReasons: ['容量超限']
+      },
+      outputSchemaVersion: '1.0.0'
+    }
+    expect(directAnalysisInputSchema.safeParse(input).success).toBe(false)
   })
 })

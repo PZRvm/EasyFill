@@ -25,7 +25,7 @@ const Wrapper = styled.div`
     height: 100%;
     overflow: hidden;
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.raised};
   }
 
@@ -33,6 +33,27 @@ const Wrapper = styled.div`
   .client-settings-form__actions {
     display: flex;
     align-items: center;
+  }
+
+  .client-settings-form__check-row {
+    width: fit-content;
+    display: inline-flex;
+    align-items: center;
+    gap: ${({ theme }) => theme.spacing.sm};
+    color: ${({ theme }) => theme.colors.text.primary};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+  }
+
+  .client-settings-form__check {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: ${({ theme }) => theme.colors.action.primary};
+  }
+
+  .client-settings-form__check:focus-visible {
+    outline: none;
+    box-shadow: ${({ theme }) => theme.shadows.focus};
   }
 
   .client-settings-form__header {
@@ -119,14 +140,15 @@ export function ClientSettingsForm({
             required
             onChange={(event) => onChange({ ...settings, flaskBaseUrl: event.target.value })}
           />
-          <label>
+          <label className="client-settings-form__check-row">
             <input
+              className="client-settings-form__check"
               type="checkbox"
               checked={settings.autoCheckUpdates}
               onChange={(event) =>
                 onChange({ ...settings, autoCheckUpdates: event.target.checked })
               }
-            />{' '}
+            />
             自动检查应用更新
           </label>
           <TextField

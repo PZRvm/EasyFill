@@ -46,6 +46,7 @@ const Wrapper = styled.div`
   .result-metrics__value {
     font-size: ${({ theme }) => theme.typography.sizeLg};
     font-weight: ${({ theme }) => theme.typography.weightBold};
+    font-variant-numeric: tabular-nums;
   }
 
   .result-metrics__label {
@@ -58,11 +59,11 @@ const Wrapper = styled.div`
   }
 `
 
-// 结果指标只负责把报告摘要转换为固定的四项统计卡片。
+// 结果指标把报告摘要转换为固定四项统计；来源覆盖率只统计 SourceReference。
 export function ResultMetrics({ report }: ResultMetricsProps): React.JSX.Element {
   const metrics: ResultMetric[] = [
     { label: '填写完成率', value: `${report.completionRate}%`, icon: Gauge },
-    { label: '证据覆盖率', value: `${report.evidenceCoverageRate}%`, icon: ShieldCheck },
+    { label: '来源覆盖率', value: `${report.sourceCoverageRate}%`, icon: ShieldCheck },
     { label: '已确认字段', value: report.confirmed + report.userConfirmed, icon: CheckCircle2 },
     { label: 'AI 推断 / 缺失', value: `${report.inferred} / ${report.missing}`, icon: Sparkles }
   ]

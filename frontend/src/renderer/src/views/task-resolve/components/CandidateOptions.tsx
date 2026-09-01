@@ -1,10 +1,10 @@
-import { ExternalLink } from 'lucide-react'
+import { Files } from 'lucide-react'
 import styled from 'styled-components'
-import type { FieldDecision } from '@shared/contracts/task'
+import type { FieldDecision, SourceReference } from '@shared/contracts/task'
 
 const Wrapper = styled.div`
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: ${({ theme }) => theme.spacing.md};
 
   .task-resolve__candidate {
@@ -12,8 +12,11 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.sm};
     padding: ${({ theme }) => theme.spacing.lg};
     border: 1px solid ${({ theme }) => theme.colors.border.default};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.surface.raised};
+    transition:
+      border-color ${({ theme }) => theme.motion.fast},
+      background ${({ theme }) => theme.motion.fast};
   }
 
   .task-resolve__candidate--selected {
@@ -69,8 +72,20 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
-  @media (max-width: 880px) {
-    grid-template-columns: 1fr;
+  .task-resolve__source-button:hover:not(:disabled) {
+    color: ${({ theme }) => theme.colors.action.primaryHover};
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .task-resolve__source-button:disabled,
+  .task-resolve__source-missing {
+    color: ${({ theme }) => theme.colors.text.danger};
+  }
+
+  .task-resolve__source-missing {
+    margin: 0;
+    font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 `
 
@@ -78,26 +93,38 @@ interface CandidateOptionsProps {
   field: FieldDecision
   saving: boolean
   onSelect: (candidateIndex: number) => void
-  onOpenEvidence: (title: string, evidence: FieldDecision['candidates'][number]['evidence']) => void
+  onOpenSources: (title: string, sources: SourceReference[]) => void
 }
 
-// 冲突候选区只负责展示来源并回传选择，不持有跨字段的保存状态。
+// 冲突候选严格使用 alternatives；旧 candidates/evidence 只留在兼容契约中，不参与现行 UI。
 export function CandidateOptions({
   field,
   saving,
   onSelect,
-  onOpenEvidence
+  onOpenSources
 }: CandidateOptionsProps): React.JSX.Element {
+  const alternatives = field.alternatives ?? []
+
+  if (alternatives.length === 0) {
+    return (
+      <Wrapper>
+        <p className="task-resolve__source-missing" role="alert">
+          模型没有返回可审核的冲突候选，请改为手动填写。
+        </p>
+      </Wrapper>
+    )
+  }
+
   return (
     <Wrapper>
-      {field.candidates.map((candidate, index) => {
-        const selected = field.selectedCandidateIndex === index && !field.requiresReview
+      {alternatives.map((alternative, index) => {
+        const selected = field.selectedAlternativeIndex === index && !field.requiresReview
         return (
           <div
             className={`task-resolve__candidate${
               selected ? ' task-resolve__candidate--selected' : ''
             }`}
-            key={`${field.fieldId}-${candidate.value}`}
+            key={`${field.fieldId}-${alternative.value}-${index}`}
           >
             <div className="task-resolve__candidate-header">
               <label className="task-resolve__candidate-select">
@@ -105,25 +132,32 @@ export function CandidateOptions({
                   type="radio"
                   name={`candidate-${field.fieldId}`}
                   checked={selected}
-                  disabled={saving}
+                  disabled={saving || alternative.sources.length === 0}
                   onChange={() => onSelect(index)}
                 />
-                <span className="task-resolve__candidate-value">{candidate.value}</span>
+                <span className="task-resolve__candidate-value">{alternative.value}</span>
               </label>
-              <span className="task-resolve__candidate-confidence">
-                {candidate.confidence
-                  ? `${Math.round(candidate.confidence * 100)}% 可信度`
-                  : '来源候选'}
-              </span>
+              <span className="task-resolve__candidate-confidence">候选 {index + 1}</span>
             </div>
-            <button
-              className="task-resolve__source-button"
-              type="button"
-              onClick={() => onOpenEvidence(`${field.label} · 候选来源`, candidate.evidence)}
-            >
-              <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
-              查看来源
-            </button>
+            {alternative.sources.length > 0 ? (
+              <button
+                className="task-resolve__source-button"
+                type="button"
+                onClick={() =>
+                  onOpenSources(
+                    `${field.label} · “${alternative.value}”的来源`,
+                    alternative.sources
+                  )
+                }
+              >
+                <Files size={14} strokeWidth={2} aria-hidden="true" />
+                查看“{alternative.value}”的 {alternative.sources.length} 条来源
+              </button>
+            ) : (
+              <p className="task-resolve__source-missing" role="alert">
+                该候选缺少来源，不能作为可信选择
+              </p>
+            )}
           </div>
         )
       })}

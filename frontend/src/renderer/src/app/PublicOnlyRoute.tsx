@@ -8,6 +8,6 @@ export function PublicOnlyRoute({ children }: { children: ReactNode }): React.JS
   const { status } = useSession()
 
   if (status === 'restoring') return <LoadingState label="正在确认登录状态" />
-  if (status === 'authenticated') return <Navigate to="/library" replace />
+  if (status === 'authenticated') return <Navigate to="/tasks" replace />
   return <>{children}</>
 }

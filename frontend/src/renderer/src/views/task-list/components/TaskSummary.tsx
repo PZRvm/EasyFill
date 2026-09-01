@@ -15,29 +15,24 @@ interface SummaryCard {
 }
 
 const Wrapper = styled.div`
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: ${({ theme }) => theme.spacing.md};
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: ${({ theme }) => theme.spacing.lg};
+  min-height: 44px;
+  padding: 0 ${({ theme }) => theme.spacing.lg};
+  border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+  border-radius: ${({ theme }) => theme.radii.md};
+  background: ${({ theme }) => theme.colors.surface.raised};
 
-  .task-summary__card {
-    display: grid;
-    grid-template-columns: 42px 1fr;
+  .task-summary__item {
+    display: flex;
     align-items: center;
-    gap: ${({ theme }) => theme.spacing.md};
-    padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
-    background: ${({ theme }) => theme.colors.surface.raised};
+    gap: ${({ theme }) => theme.spacing.sm};
   }
 
   .task-summary__icon {
-    width: 42px;
-    height: 42px;
-    display: grid;
-    place-items: center;
     color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.lg};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
   .task-summary__value,
@@ -46,17 +41,14 @@ const Wrapper = styled.div`
   }
 
   .task-summary__value {
-    font-size: ${({ theme }) => theme.typography.sizeLg};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightBold};
+    font-variant-numeric: tabular-nums;
   }
 
   .task-summary__label {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
-  @media (max-width: 1040px) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 `
 
@@ -77,15 +69,13 @@ export function TaskSummary({
   return (
     <Wrapper as="section" aria-label="任务统计">
       {cards.map((card) => (
-        <article className="task-summary__card" key={card.label}>
+        <div className="task-summary__item" key={card.label}>
           <span className="task-summary__icon" aria-hidden="true">
-            <card.icon size={20} strokeWidth={1.9} />
+            <card.icon size={16} strokeWidth={2} />
           </span>
-          <div>
-            <p className="task-summary__value">{card.value}</p>
-            <p className="task-summary__label">{card.label}</p>
-          </div>
-        </article>
+          <p className="task-summary__label">{card.label}</p>
+          <p className="task-summary__value">{card.value}</p>
+        </div>
       ))}
     </Wrapper>
   )

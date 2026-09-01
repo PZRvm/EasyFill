@@ -10,7 +10,11 @@ import {
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts/startup'
+import type {
+  StartupCheckResult,
+  StartupService,
+  StartupServiceStatus
+} from '@shared/contracts/startup'
 import type { EasyFillError } from '@shared/errors'
 import { useSession } from '../../app/providers/session-context'
 import { easyFillLogoUrl } from '../../assets/brand'
@@ -30,6 +34,37 @@ const statusIcons: Record<StartupServiceStatus, LucideIcon> = {
   ready: CheckCircle2,
   degraded: TriangleAlert,
   failed: CircleX
+}
+
+const startupServiceLabels: Record<StartupService['id'], string> = {
+  'app-data': '应用数据目录',
+  'local-service': '任务存储',
+  'search-index': '客户端能力',
+  'remote-provider': 'Flask / Provider'
+}
+
+function getStartupServiceMessage(service: StartupService): string {
+  if (service.id === 'local-service') {
+    return service.status === 'failed'
+      ? 'Main 进程 Mock 无法建立任务状态，请重试启动检查。'
+      : '当前由 Main 进程的确定性 Mock 维护任务；真实本地持久化尚未接入。'
+  }
+
+  if (service.id === 'search-index') {
+    return service.status === 'failed'
+      ? '阶段 1 Mock 客户端能力未能载入，请重试启动检查。'
+      : '当前只提供阶段 1 Mock；真实文件读取与上下文估算尚未接入。'
+  }
+
+  if (service.id === 'remote-provider') {
+    return service.status === 'ready'
+      ? '当前返回脱敏 Mock 状态；真实 Flask 与 Provider 分析尚未接入。'
+      : 'Provider 当前不可用于新分析，已有任务与本地草稿仍可查看。'
+  }
+
+  return service.status === 'ready'
+    ? '应用数据目录检查通过；当前阶段不代表真实任务数据库已经接入。'
+    : '应用数据目录状态受限，请检查环境后重试。'
 }
 
 function StartupStatusIcon({ status }: { status: StartupServiceStatus }): React.JSX.Element {
@@ -52,7 +87,6 @@ const Wrapper = styled.div`
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.lg};
     background: ${({ theme }) => theme.colors.surface.raised};
-    box-shadow: ${({ theme }) => theme.shadows.raised};
   }
 
   .startup-view__intro,
@@ -67,7 +101,6 @@ const Wrapper = styled.div`
     background: ${({ theme }) => theme.colors.surface.inverted};
   }
 
-  .startup-view__eyebrow,
   .startup-view__title,
   .startup-view__description,
   .startup-view__privacy,
@@ -95,18 +128,10 @@ const Wrapper = styled.div`
     border-radius: ${({ theme }) => theme.radii.md};
   }
 
-  .startup-view__eyebrow {
-    color: ${({ theme }) => theme.colors.action.secondaryHover};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.14em;
-  }
-
   .startup-view__title {
-    margin-top: ${({ theme }) => theme.spacing.md};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
-    font-size: 36px;
-    line-height: 1.3;
+    font-size: ${({ theme }) => theme.typography.sizeXl};
+    line-height: ${({ theme }) => theme.typography.lineHeightCompact};
   }
 
   .startup-view__description {
@@ -144,7 +169,6 @@ const Wrapper = styled.div`
 
   .startup-view__time {
     color: ${({ theme }) => theme.colors.text.secondary};
-    font-family: monospace;
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
@@ -173,7 +197,7 @@ const Wrapper = styled.div`
     place-items: center;
     color: ${({ theme }) => theme.colors.field.confirmed};
     border: 1px solid currentColor;
-    border-radius: 50%;
+    border-radius: ${({ theme }) => theme.radii.sm};
     font-weight: ${({ theme }) => theme.typography.weightBold};
   }
 
@@ -206,14 +230,15 @@ const Wrapper = styled.div`
   .startup-view__summary {
     padding: ${({ theme }) => theme.spacing.md};
     color: ${({ theme }) => theme.colors.text.secondary};
-    border-left: 3px solid ${({ theme }) => theme.colors.action.primary};
+    border: 1px solid ${({ theme }) => theme.colors.border.focus};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
   .startup-view__summary--blocked {
     color: ${({ theme }) => theme.colors.text.danger};
-    border-left-color: ${({ theme }) => theme.colors.action.danger};
+    border-color: ${({ theme }) => theme.colors.action.danger};
     background: ${({ theme }) => theme.colors.surface.danger};
   }
 
@@ -280,7 +305,7 @@ export function StartupView(): React.JSX.Element {
     : null
 
   function continueToWorkspace(): void {
-    navigate(status === 'authenticated' ? '/library' : '/login')
+    navigate(status === 'authenticated' ? '/tasks' : '/login')
   }
 
   return (
@@ -296,10 +321,9 @@ export function StartupView(): React.JSX.Element {
             />
             <span>易填通</span>
           </div>
-          <p className="startup-view__eyebrow">易填通 / 启动检查</p>
           <h1 className="startup-view__title">先确认环境，再开始填写。</h1>
           <p className="startup-view__description">
-            易填通会在进入工作台前检查本地目录、资料服务、检索索引与远程 AI 状态。
+            易填通会在进入工作台前检查应用目录、任务存储、客户端 Mock 能力与 Flask / Provider 状态。
           </p>
           <p className="startup-view__privacy">检查不会上传原始文件、密码或本地绝对路径。</p>
         </section>
@@ -309,7 +333,7 @@ export function StartupView(): React.JSX.Element {
             <h2 id="startup-check-title" className="startup-view__checks-title">
               环境检查
             </h2>
-            {checkedTime ? <p className="startup-view__time">CHECKED {checkedTime}</p> : null}
+            {checkedTime ? <p className="startup-view__time">检查于 {checkedTime}</p> : null}
           </header>
 
           {checking ? <LoadingState label="正在检查本地与远程服务" /> : null}
@@ -326,8 +350,12 @@ export function StartupView(): React.JSX.Element {
                       <StartupStatusIcon status={service.status} />
                     </span>
                     <div>
-                      <p className="startup-view__check-label">{service.label}</p>
-                      <p className="startup-view__check-message">{service.message}</p>
+                      <p className="startup-view__check-label">
+                        {startupServiceLabels[service.id]}
+                      </p>
+                      <p className="startup-view__check-message">
+                        {getStartupServiceMessage(service)}
+                      </p>
                     </div>
                     <span className="startup-view__check-status">
                       {statusLabels[service.status]}
@@ -343,7 +371,7 @@ export function StartupView(): React.JSX.Element {
               >
                 {result.canContinue
                   ? hasDegradedService
-                    ? '远程能力暂时受限，但仍可进入资料库管理本地资料。'
+                    ? 'Provider 当前受限；可进入任务列表查看已有任务和本地草稿，新分析需等待服务恢复。'
                     : '所有基础服务已就绪，可以进入工作台。'
                   : '本地基础能力初始化失败，请修复后重试，当前不能进入工作台。'}
               </p>
@@ -371,7 +399,7 @@ export function StartupView(): React.JSX.Element {
                     disabled={!result.canContinue || status === 'restoring'}
                     onClick={continueToWorkspace}
                   >
-                    {status === 'authenticated' ? '进入资料库' : '继续登录'}
+                    {status === 'authenticated' ? '进入任务列表' : '继续登录'}
                   </Button>
                 </div>
               </div>

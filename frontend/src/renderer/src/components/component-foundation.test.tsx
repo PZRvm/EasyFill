@@ -5,10 +5,12 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from 'styled-components'
 import { describe, expect, it } from 'vitest'
+import type { SourceReference } from '@shared/contracts/task'
 import { createEasyFillError } from '@shared/errors'
 import { easyFillTheme } from '../styles/theme'
 import { Button } from './Button/Button'
 import { ErrorPanel } from './ErrorPanel/ErrorPanel'
+import { SourceReferenceList } from './SourceReferenceList/SourceReferenceList'
 import { StatusBadge } from './StatusBadge/StatusBadge'
 import { TextField } from './TextField/TextField'
 
@@ -59,5 +61,28 @@ describe('基础组件', () => {
 
     await user.click(screen.getByRole('button', { name: '重试' }))
     expect(retryCount).toBe(1)
+  })
+
+  it('SourceReferenceList 同时展示文件名与结构化位置文案', () => {
+    // 两条来源分别覆盖表格（sheet/range）与文档（section/paragraph）两种位置形态。
+    const sources: SourceReference[] = [
+      {
+        sourceId: 'src-sheet-001',
+        fileName: '资质文件.xlsx',
+        location: { sheet: 'Sheet1', range: 'A1:B4' }
+      },
+      {
+        sourceId: 'src-doc-001',
+        fileName: '填报说明.docx',
+        location: { section: '第二节', paragraph: 3 }
+      }
+    ]
+
+    renderWithTheme(<SourceReferenceList sources={sources} />)
+
+    expect(screen.getByText('资质文件.xlsx')).toBeInTheDocument()
+    expect(screen.getByText('Sheet1!A1:B4')).toBeInTheDocument()
+    expect(screen.getByText('填报说明.docx')).toBeInTheDocument()
+    expect(screen.getByText('章节“第二节” · 段落 3')).toBeInTheDocument()
   })
 })

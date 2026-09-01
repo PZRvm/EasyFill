@@ -16,19 +16,14 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.lg};
     color: ${({ theme }) => theme.colors.text.danger};
-    border-left: 4px solid ${({ theme }) => theme.colors.border.danger};
+    border: 1px solid ${({ theme }) => theme.colors.border.danger};
     border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.surface.danger};
   }
 
   .error-panel__mark {
-    width: 24px;
-    height: 24px;
-    display: grid;
-    place-items: center;
-    border: 1px solid currentColor;
-    border-radius: 50%;
-    font-weight: ${({ theme }) => theme.typography.weightBold};
+    display: inline-flex;
+    color: ${({ theme }) => theme.colors.text.danger};
   }
 
   .error-panel__message,

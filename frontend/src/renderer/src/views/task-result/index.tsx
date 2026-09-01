@@ -10,11 +10,20 @@ import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { LoadingState } from '../../components/LoadingState/LoadingState'
 import { easyfillApi } from '../../services/easyfill-api'
+import { ExportPanel } from './components/ExportPanel'
 import { ResultMetrics } from './components/ResultMetrics'
 import { ResultPreview } from './components/ResultPreview'
 import { TaskHistoryPanel } from './components/TaskHistoryPanel'
 import { ValidationIssues } from './components/ValidationIssues'
-import { WritebackOptions } from './components/WritebackOptions'
+
+// 结果页错误按来源隔离：任务读取、产物导出与返回审核互不覆盖，
+// 重试动作依据 scope 分发回失败的操作本身，避免“返回审核失败”误触“重试导出”。
+type ResultErrorScope = 'load' | 'export' | 'reopen'
+
+interface ScopedError {
+  error: EasyFillError
+  scope: ResultErrorScope
+}
 
 const Wrapper = styled.div`
   display: grid;
@@ -36,6 +45,11 @@ const Wrapper = styled.div`
     border: 0;
     background: ${({ theme }) => theme.colors.transparent};
     font-size: ${({ theme }) => theme.typography.sizeSm};
+    transition: color ${({ theme }) => theme.motion.fast};
+  }
+
+  .task-result__back:hover {
+    color: ${({ theme }) => theme.colors.action.primaryHover};
   }
 
   .task-result__back:focus-visible {
@@ -48,7 +62,6 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.xl};
   }
 
-  .task-result__eyebrow,
   .task-result__title,
   .task-result__description,
   .task-result__success-title,
@@ -57,20 +70,13 @@ const Wrapper = styled.div`
     margin: 0;
   }
 
-  .task-result__eyebrow {
-    color: ${({ theme }) => theme.colors.fileStatus.parsed};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.08em;
-  }
-
   .task-result__title {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
   }
 
   .task-result__description {
+    max-width: 70ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
@@ -137,20 +143,18 @@ const Wrapper = styled.div`
   }
 `
 
-// 结果页只编排任务读取、导出和页面级导航，报告区块由私有组件负责展示。
+// 结果页只编排任务读取、产物导出和页面级导航；报告区块由私有组件负责展示。
 export function TaskResultView(): React.JSX.Element {
   const { taskId } = useParams()
   const navigate = useNavigate()
   const { handleApiError } = useSession()
   const [task, setTask] = useState<FillTaskState | null>(null)
-  const [selectedWritebackIds, setSelectedWritebackIds] = useState<string[]>([])
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [reopening, setReopening] = useState(false)
-  const [writingBack, setWritingBack] = useState(false)
   const [exportMessage, setExportMessage] = useState('')
-  const [writebackMessage, setWritebackMessage] = useState('')
-  const [error, setError] = useState<EasyFillError | null>(null)
+  const [scopedError, setScopedError] = useState<ScopedError | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
@@ -160,24 +164,10 @@ export function TaskResultView(): React.JSX.Element {
     void easyfillApi.tasks
       .get(taskId)
       .then((nextTask) => {
-        if (active) {
-          setTask(nextTask)
-          // 用户修改和冲突选择默认勾选，AI 推断保持默认关闭。
-          setSelectedWritebackIds(
-            nextTask.writebackFieldIds ??
-              nextTask.decisions
-                .filter(
-                  (field) =>
-                    Boolean(field.finalValue?.trim()) &&
-                    field.status !== 'Inferred' &&
-                    (field.userModified || field.status === 'Conflict')
-                )
-                .map((field) => field.fieldId)
-          )
-        }
+        if (active) setTask(nextTask)
       })
       .catch((caughtError: unknown) => {
-        if (active) setError(handleApiError(caughtError))
+        if (active) setScopedError({ scope: 'load', error: handleApiError(caughtError) })
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -188,59 +178,50 @@ export function TaskResultView(): React.JSX.Element {
     }
   }, [handleApiError, reloadKey, taskId])
 
-  async function handleExport(): Promise<void> {
+  async function handleExport(artifactId: string): Promise<void> {
     if (!taskId) return
     setExporting(true)
-    setError(null)
+    setScopedError(null)
     setExportMessage('')
+    let exportSucceeded = false
     try {
-      const exportPath = await easyfillApi.tasks.export(taskId)
-      setExportMessage(`Mock 导出已准备：${exportPath}`)
-      setTask(await easyfillApi.tasks.get(taskId))
+      const exportRef = await easyfillApi.tasks.export(taskId, artifactId)
+      // 如实标注 Mock：导出只是登记记录，不声称真实文件已写入本地。
+      setExportMessage(`Mock 导出已准备：${exportRef}（未写入真实文件）`)
+      exportSucceeded = true
     } catch (caughtError) {
-      setError(handleApiError(caughtError))
+      setScopedError({ scope: 'export', error: handleApiError(caughtError) })
     } finally {
       setExporting(false)
+    }
+    if (!exportSucceeded) return
+    // 导出成功后的快照刷新移出导出 try：读取失败只保留旧快照并静默处理，
+    // 不回滚成功提示、不触发导出重试面板，避免用户误判失败后重复导出。
+    try {
+      setTask(await easyfillApi.tasks.get(taskId))
+    } catch {
+      // 快照刷新只是附带的读取，失败时沿用旧数据，等待下次任务读取自然恢复。
     }
   }
 
   async function handleReopenReview(): Promise<void> {
     if (!taskId) return
     setReopening(true)
-    setError(null)
+    setScopedError(null)
     try {
       const reopenedTask = await easyfillApi.tasks.reopenReview(taskId)
       navigate(`/tasks/${encodeURIComponent(reopenedTask.taskId)}/review`)
     } catch (caughtError) {
-      setError(handleApiError(caughtError))
+      // 返回审核失败单独记录来源，重试面板据此回到本操作而不是误触导出。
+      setScopedError({ scope: 'reopen', error: handleApiError(caughtError) })
     } finally {
       setReopening(false)
     }
   }
 
-  async function handleWriteback(): Promise<void> {
-    if (!taskId) return
-    setWritingBack(true)
-    setError(null)
-    setWritebackMessage('')
-    try {
-      const updatedTask = await easyfillApi.tasks.writeback(taskId, selectedWritebackIds)
-      setTask(updatedTask)
-      setWritebackMessage(
-        selectedWritebackIds.length > 0
-          ? `已回写 ${selectedWritebackIds.length} 项确认信息`
-          : '已跳过本次知识回写'
-      )
-    } catch (caughtError) {
-      setError(handleApiError(caughtError))
-    } finally {
-      setWritingBack(false)
-    }
-  }
-
   function reloadTask(): void {
     setLoading(true)
-    setError(null)
+    setScopedError(null)
     setReloadKey((current) => current + 1)
   }
 
@@ -260,8 +241,11 @@ export function TaskResultView(): React.JSX.Element {
     const recoveryRoute = task ? getTaskRoute(task.taskId, task.status) : '/tasks'
     return (
       <Wrapper>
-        {error ? (
-          <ErrorPanel error={error} onRetry={error.retryable ? reloadTask : undefined} />
+        {scopedError?.scope === 'load' ? (
+          <ErrorPanel
+            error={scopedError.error}
+            onRetry={scopedError.error.retryable ? reloadTask : undefined}
+          />
         ) : (
           <ErrorPanel
             error={{
@@ -281,7 +265,12 @@ export function TaskResultView(): React.JSX.Element {
   }
 
   const report = task.report
-  const writebackFields = task.decisions.filter((field) => Boolean(field.finalValue?.trim()))
+  const artifacts = task.artifacts ?? []
+  // 选中产物必须始终属于当前任务；集合变化时回退到最新版本，避免悬空选择。
+  const selectedArtifact = artifacts.some((artifact) => artifact.artifactId === selectedArtifactId)
+    ? (artifacts.find((artifact) => artifact.artifactId === selectedArtifactId) ?? null)
+    : (artifacts.at(-1) ?? null)
+  const latestVersion = artifacts.at(-1)?.version
 
   return (
     <Wrapper>
@@ -292,9 +281,12 @@ export function TaskResultView(): React.JSX.Element {
 
       <header className="task-result__header">
         <div>
-          <p className="task-result__eyebrow">TASK COMPLETED</p>
           <h1 className="task-result__title">填写结果</h1>
-          <p className="task-result__description">{task.name} · 报告保留最终值、状态和来源摘要</p>
+          <p className="task-result__description">
+            {task.name} · 原始模板 {task.originalFileName}
+            {latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}
+            ；报告保留最终值、状态和来源摘要。
+          </p>
         </div>
         <div className="task-result__success" role="status">
           <span className="task-result__success-mark" aria-hidden="true">
@@ -307,7 +299,17 @@ export function TaskResultView(): React.JSX.Element {
         </div>
       </header>
 
-      {error ? <ErrorPanel error={error} onRetry={() => void handleExport()} /> : null}
+      {scopedError && scopedError.scope !== 'load' ? (
+        <ErrorPanel
+          error={scopedError.error}
+          // 重试按错误来源分发：导出失败重试导出当前所选产物，返回审核失败重试返回审核。
+          onRetry={
+            scopedError.scope === 'export'
+              ? () => void handleExport(selectedArtifact?.artifactId ?? '')
+              : () => void handleReopenReview()
+          }
+        />
+      ) : null}
 
       <ResultMetrics report={report} />
 
@@ -315,14 +317,11 @@ export function TaskResultView(): React.JSX.Element {
         <ResultPreview task={task} />
         <aside className="task-result__side">
           <ValidationIssues issues={report.issues} />
-          <WritebackOptions
-            fields={writebackFields}
-            selectedFieldIds={selectedWritebackIds}
-            savedFieldIds={task.writebackFieldIds ?? []}
-            saving={writingBack}
-            message={writebackMessage}
-            onChange={setSelectedWritebackIds}
-            onSubmit={() => void handleWriteback()}
+          <ExportPanel
+            artifacts={artifacts}
+            originalFileName={task.originalFileName}
+            selectedArtifactId={selectedArtifact?.artifactId ?? null}
+            onSelect={setSelectedArtifactId}
           />
         </aside>
       </div>
@@ -346,12 +345,13 @@ export function TaskResultView(): React.JSX.Element {
         </Button>
         <Button
           variant="primary"
+          disabled={!selectedArtifact}
           isLoading={exporting}
           loadingLabel="正在导出"
           leadingIcon={<Download size={16} strokeWidth={2} aria-hidden="true" />}
-          onClick={() => void handleExport()}
+          onClick={() => void handleExport(selectedArtifact?.artifactId ?? '')}
         >
-          Mock 导出结果
+          Mock 导出结果{selectedArtifact ? ` v${selectedArtifact.version}` : ''}
         </Button>
       </div>
     </Wrapper>

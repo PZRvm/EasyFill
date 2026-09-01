@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, ArrowRight, CircleAlert } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
-import type { Evidence, FillTaskState, ReviewDecisionInput } from '@shared/contracts/task'
+import type { FillTaskState, ReviewDecisionInput, SourceReference } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
@@ -12,11 +12,11 @@ import { EmptyState } from '../../components/EmptyState/EmptyState'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { LoadingState } from '../../components/LoadingState/LoadingState'
 import { easyfillApi } from '../../services/easyfill-api'
-import { EvidenceList } from './components/EvidenceList'
 import { RiskFieldCard } from './components/RiskFieldCard'
+import { SourceReferenceList } from '../../components/SourceReferenceList/SourceReferenceList'
 
 const Wrapper = styled.div`
-  max-width: 980px;
+  max-width: 960px;
   display: grid;
   gap: ${({ theme }) => theme.spacing.lg};
   margin: 0 auto;
@@ -40,6 +40,12 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
+  .task-resolve__back:hover {
+    color: ${({ theme }) => theme.colors.action.primaryHover};
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
   .task-resolve__back:focus-visible {
     outline: none;
     box-shadow: ${({ theme }) => theme.shadows.focus};
@@ -48,9 +54,9 @@ const Wrapper = styled.div`
   .task-resolve__header {
     justify-content: space-between;
     gap: ${({ theme }) => theme.spacing.xl};
+    flex-wrap: wrap;
   }
 
-  .task-resolve__eyebrow,
   .task-resolve__title,
   .task-resolve__description,
   .task-resolve__summary-value,
@@ -59,20 +65,13 @@ const Wrapper = styled.div`
     margin: 0;
   }
 
-  .task-resolve__eyebrow {
-    color: ${({ theme }) => theme.colors.text.link};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.08em;
-  }
-
   .task-resolve__title {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
   }
 
   .task-resolve__description {
+    max-width: 72ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
@@ -80,10 +79,8 @@ const Wrapper = styled.div`
 
   .task-resolve__summary {
     gap: ${({ theme }) => theme.spacing.md};
-    padding: ${({ theme }) => theme.spacing.md} ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
-    background: ${({ theme }) => theme.colors.surface.raised};
+    padding-left: ${({ theme }) => theme.spacing.lg};
+    border-left: 1px solid ${({ theme }) => theme.colors.border.subtle};
   }
 
   .task-resolve__summary-mark {
@@ -92,7 +89,7 @@ const Wrapper = styled.div`
     display: grid;
     place-items: center;
     color: ${({ theme }) => theme.colors.text.warning};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.statusSurface.inferred};
   }
 
@@ -108,7 +105,14 @@ const Wrapper = styled.div`
 
   .task-resolve__list {
     display: grid;
-    gap: ${({ theme }) => theme.spacing.lg};
+    overflow: hidden;
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.md};
+    background: ${({ theme }) => theme.colors.surface.raised};
+  }
+
+  .task-resolve__list > *:last-child {
+    border-bottom: 0;
   }
 
   .task-resolve__actions {
@@ -122,22 +126,14 @@ const Wrapper = styled.div`
     justify-content: space-between;
     gap: ${({ theme }) => theme.spacing.lg};
     padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
     background: ${({ theme }) => theme.colors.surface.raised};
-    box-shadow: ${({ theme }) => theme.shadows.raised};
+    flex-wrap: wrap;
   }
 
   .task-resolve__footer-copy {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
-  }
-
-  @media (max-width: 880px) {
-    .task-resolve__footer {
-      align-items: flex-start;
-      flex-direction: column;
-    }
   }
 `
 
@@ -148,8 +144,9 @@ export function TaskResolveView(): React.JSX.Element {
   const { handleApiError } = useSession()
   const [task, setTask] = useState<FillTaskState | null>(null)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const [evidence, setEvidence] = useState<Evidence[]>([])
-  const [evidenceTitle, setEvidenceTitle] = useState('来源详情')
+  const [sources, setSources] = useState<SourceReference[]>([])
+  const [sourceTitle, setSourceTitle] = useState('来源详情')
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false)
   const [savingFieldId, setSavingFieldId] = useState<string | null>(null)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<EasyFillError | null>(null)
@@ -167,7 +164,10 @@ export function TaskResolveView(): React.JSX.Element {
         setTask(nextTask)
         setDrafts(
           Object.fromEntries(
-            nextTask.decisions.map((decision) => [decision.fieldId, decision.finalValue ?? ''])
+            nextTask.decisions.map((decision) => [
+              decision.fieldId,
+              decision.finalValue ?? decision.proposedValue ?? ''
+            ])
           )
         )
       })
@@ -189,9 +189,10 @@ export function TaskResolveView(): React.JSX.Element {
   )
   const unresolvedCount = riskFields.filter((decision) => decision.requiresReview).length
 
-  function openEvidence(title: string, nextEvidence: Evidence[]): void {
-    setEvidenceTitle(title)
-    setEvidence(nextEvidence)
+  function openSources(title: string, nextSources: SourceReference[]): void {
+    setSourceTitle(title)
+    setSources(nextSources)
+    setSourceDrawerOpen(true)
   }
 
   function updateDraft(fieldId: string, value: string): void {
@@ -200,8 +201,13 @@ export function TaskResolveView(): React.JSX.Element {
 
   async function saveDecision(input: ReviewDecisionInput): Promise<void> {
     if (!taskId) return
+    const field = task?.decisions.find((decision) => decision.fieldId === input.fieldId)
     if (input.action === 'manual_input' && !input.value?.trim()) {
       setFieldErrors((current) => ({ ...current, [input.fieldId]: '请输入内容后再保存' }))
+      return
+    }
+    if (input.action === 'keep_empty' && field?.required) {
+      setFieldErrors((current) => ({ ...current, [input.fieldId]: '必填字段不能保持为空' }))
       return
     }
 
@@ -209,7 +215,18 @@ export function TaskResolveView(): React.JSX.Element {
     setError(null)
     setFieldErrors((current) => ({ ...current, [input.fieldId]: '' }))
     try {
-      setTask(await easyfillApi.tasks.submitReview(taskId, { decisions: [input] }))
+      const nextTask = await easyfillApi.tasks.submitReview(taskId, { decisions: [input] })
+      setTask(nextTask)
+      const savedField = nextTask.decisions.find((decision) => decision.fieldId === input.fieldId)
+      if (savedField) {
+        setDrafts((current) => ({
+          ...current,
+          [savedField.fieldId]: savedField.finalValue ?? savedField.proposedValue ?? ''
+        }))
+      }
+      if (nextTask.status === 'awaiting_confirmation') {
+        navigate(`/tasks/${encodeURIComponent(nextTask.taskId)}/review`)
+      }
     } catch (caughtError) {
       setError(handleApiError(caughtError))
     } finally {
@@ -286,7 +303,6 @@ export function TaskResolveView(): React.JSX.Element {
 
       <header className="task-resolve__header">
         <div>
-          <p className="task-resolve__eyebrow">RISK RESOLUTION</p>
           <h1 className="task-resolve__title">处理风险字段</h1>
           <p className="task-resolve__description">
             {task.name} · 所有人工选择都会保存为可恢复草稿
@@ -323,7 +339,7 @@ export function TaskResolveView(): React.JSX.Element {
               saving={savingFieldId === field.fieldId}
               onDraftChange={updateDraft}
               onSave={(input) => void saveDecision(input)}
-              onOpenEvidence={openEvidence}
+              onOpenSources={openSources}
             />
           ))}
         </section>
@@ -337,6 +353,7 @@ export function TaskResolveView(): React.JSX.Element {
         </p>
         <Button
           variant="primary"
+          disabled={unresolvedCount > 0}
           leadingIcon={<ArrowRight size={16} strokeWidth={2} aria-hidden="true" />}
           onClick={() => navigate(`/tasks/${encodeURIComponent(task.taskId)}/review`)}
         >
@@ -344,8 +361,12 @@ export function TaskResolveView(): React.JSX.Element {
         </Button>
       </footer>
 
-      <Drawer open={evidence.length > 0} title={evidenceTitle} onClose={() => setEvidence([])}>
-        <EvidenceList evidence={evidence} />
+      <Drawer
+        open={sourceDrawerOpen}
+        title={sourceTitle}
+        onClose={() => setSourceDrawerOpen(false)}
+      >
+        <SourceReferenceList sources={sources} />
       </Drawer>
     </Wrapper>
   )

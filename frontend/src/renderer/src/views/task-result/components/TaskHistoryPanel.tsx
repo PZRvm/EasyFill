@@ -1,23 +1,16 @@
-import { Clock3, Files } from 'lucide-react'
+import { Clock3 } from 'lucide-react'
 import styled from 'styled-components'
 import type { FillTaskState } from '@shared/contracts/task'
 
 const Wrapper = styled.div`
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: ${({ theme }) => theme.spacing.lg};
+  overflow: hidden;
+  border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+  border-radius: ${({ theme }) => theme.radii.md};
+  background: ${({ theme }) => theme.colors.surface.raised};
 
-  .task-history__card {
+  .task-history__header {
     padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.lg};
-    background: ${({ theme }) => theme.colors.surface.raised};
-  }
-
-  .task-history__title,
-  .task-history__item-title,
-  .task-history__item-note {
-    margin: 0;
+    border-bottom: 1px solid ${({ theme }) => theme.colors.border.subtle};
   }
 
   .task-history__heading {
@@ -26,19 +19,36 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.sm};
   }
 
+  .task-history__title,
+  .task-history__item-title,
+  .task-history__item-note,
+  .task-history__empty {
+    margin: 0;
+  }
+
   .task-history__title {
     font-size: ${({ theme }) => theme.typography.sizeMd};
   }
 
+  .task-history__empty {
+    padding: 0 ${({ theme }) => theme.spacing.lg} ${({ theme }) => theme.spacing.lg};
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+  }
+
   .task-history__list {
     display: grid;
-    gap: ${({ theme }) => theme.spacing.sm};
-    margin: ${({ theme }) => theme.spacing.md} 0 0;
-    padding: 0;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: ${({ theme }) => theme.spacing.lg};
+    margin: 0;
+    padding: ${({ theme }) => theme.spacing.lg};
     list-style: none;
   }
 
   .task-history__item {
+    display: grid;
+    gap: ${({ theme }) => theme.spacing.xs};
+    align-content: start;
     padding-top: ${({ theme }) => theme.spacing.sm};
     border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
   }
@@ -49,65 +59,40 @@ const Wrapper = styled.div`
   }
 
   .task-history__item-note {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
-  @media (max-width: 820px) {
-    grid-template-columns: 1fr;
+    font-variant-numeric: tabular-nums;
   }
 `
 
-// 版本和操作记录共同构成任务历史壳，后续接入数据库时可直接替换数据源。
+// 操作历史呈现 Main 登记的任务动作；产物版本清单在导出面板中与导出动作相邻。
 export function TaskHistoryPanel({ task }: { task: FillTaskState }): React.JSX.Element {
-  const artifacts = task.artifacts ?? []
   const activities = task.activities ?? []
 
   return (
-    <Wrapper>
-      <section className="task-history__card" aria-labelledby="artifact-history-title">
-        <div className="task-history__heading">
-          <Files size={18} strokeWidth={1.9} aria-hidden="true" />
-          <h2 id="artifact-history-title" className="task-history__title">
-            结果文件版本
-          </h2>
-        </div>
-        <ol className="task-history__list">
-          <li className="task-history__item">
-            <p className="task-history__item-title">原始模板 · {task.originalFileName}</p>
-            <p className="task-history__item-note">原文件始终保留，结果文件按版本另存</p>
-          </li>
-          {artifacts.map((artifact) => (
-            <li className="task-history__item" key={artifact.artifactId}>
-              <p className="task-history__item-title">
-                v{artifact.version} · {artifact.fileName}
-              </p>
-              <p className="task-history__item-note">
-                {new Date(artifact.createdAt).toLocaleString('zh-CN')}
-              </p>
-            </li>
-          ))}
-        </ol>
-      </section>
-      <section className="task-history__card" aria-labelledby="activity-history-title">
+    <Wrapper as="section" aria-labelledby="activity-history-title">
+      <header className="task-history__header">
         <div className="task-history__heading">
           <Clock3 size={18} strokeWidth={1.9} aria-hidden="true" />
           <h2 id="activity-history-title" className="task-history__title">
             操作记录
           </h2>
         </div>
+      </header>
+      {activities.length === 0 ? (
+        <p className="task-history__empty">当前任务还没有登记操作记录。</p>
+      ) : (
         <ol className="task-history__list">
           {activities.map((activity) => (
             <li className="task-history__item" key={activity.activityId}>
               <p className="task-history__item-title">{activity.summary}</p>
-              <p className="task-history__item-note">
+              <time className="task-history__item-note" dateTime={activity.createdAt}>
                 {new Date(activity.createdAt).toLocaleString('zh-CN')}
-              </p>
+              </time>
             </li>
           ))}
         </ol>
-      </section>
+      )}
     </Wrapper>
   )
 }

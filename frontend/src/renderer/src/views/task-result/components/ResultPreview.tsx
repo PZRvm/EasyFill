@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { FileCheck2, FileSpreadsheet } from 'lucide-react'
 import styled from 'styled-components'
-import type { FillTaskState } from '@shared/contracts/task'
+import type { FillTaskState, SourceLocation, SourceReference } from '@shared/contracts/task'
 import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { StatusBadge } from '../../../components/StatusBadge/StatusBadge'
 
@@ -174,6 +174,34 @@ function getFieldPosition(task: FillTaskState, fieldId: string): string {
   return field ? `${field.sheet}!${field.targetRange}` : '位置待确认'
 }
 
+// 审计行使用紧凑来源格式，只呈现公开 DTO 中的文件名和可读位置。
+function formatSourceLocation(location: SourceLocation | undefined): string {
+  if (!location) return ''
+  const parts: string[] = []
+  if (location.page !== undefined) parts.push(`第 ${location.page} 页`)
+  if (location.sheet && location.range) parts.push(`${location.sheet}!${location.range}`)
+  else if (location.sheet) parts.push(`工作表“${location.sheet}”`)
+  else if (location.range) parts.push(`区域 ${location.range}`)
+  if (location.section) parts.push(`章节“${location.section}”`)
+  if (location.paragraph !== undefined) parts.push(`段落 ${location.paragraph}`)
+  if (location.lineStart !== undefined && location.lineEnd !== undefined) {
+    parts.push(`第 ${location.lineStart}–${location.lineEnd} 行`)
+  } else if (location.lineStart !== undefined) {
+    parts.push(`第 ${location.lineStart} 行`)
+  }
+  return parts.join(' · ')
+}
+
+function formatSourceReference(source: SourceReference): string {
+  const location = formatSourceLocation(source.location)
+  return location ? `${source.fileName} · ${location}` : source.fileName
+}
+
+function formatSources(sources: SourceReference[]): string {
+  if (sources.length === 0) return '无外部来源'
+  return sources.map(formatSourceReference).join('；')
+}
+
 // 结果预览封装字段位置、最终值和状态展示，不参与任务状态判断。
 export function ResultPreview({ task }: ResultPreviewProps): React.JSX.Element {
   const fields = task.report?.fields ?? []
@@ -246,26 +274,19 @@ export function ResultPreview({ task }: ResultPreviewProps): React.JSX.Element {
                   <ul className="result-preview__audit-list">
                     {field.candidates.map((candidate, index) => (
                       <li key={`${field.fieldId}-candidate-${index}`}>
-                        候选：{candidate.value || '空值'}；来源：
-                        {candidate.evidence.length > 0
-                          ? candidate.evidence
-                              .map(
-                                (evidence) =>
-                                  `${evidence.fileName ?? '本次审核'} · ${
-                                    evidence.location ?? evidence.refId
-                                  }`
-                              )
-                              .join('；')
-                          : '无外部来源'}
+                        候选：{candidate.value || '空值'}；来源：{formatSources(candidate.sources)}
                       </li>
                     ))}
+                    <li>最终来源：{formatSources(field.sources ?? [])}</li>
                     <li>
                       最终处理：
                       {field.userModified
                         ? '用户手动修改'
-                        : field.selectedCandidateIndex !== undefined
-                          ? `采用候选 ${field.selectedCandidateIndex + 1}`
-                          : '沿用自动确认值'}
+                        : field.selectedAlternativeIndex !== undefined
+                          ? `采用冲突备选 ${field.selectedAlternativeIndex + 1}`
+                          : field.selectedCandidateIndex !== undefined
+                            ? `采用候选 ${field.selectedCandidateIndex + 1}`
+                            : '沿用自动确认值'}
                     </li>
                   </ul>
                 </details>
@@ -289,7 +310,9 @@ export function ResultPreview({ task }: ResultPreviewProps): React.JSX.Element {
                     <td>{getFieldPosition(task, field.fieldId)}</td>
                     <td>{field.label}</td>
                     <td>{field.finalValue || '保持为空'}</td>
-                    <td>{field.status}</td>
+                    <td>
+                      <StatusBadge status={field.status} />
+                    </td>
                   </tr>
                 ))}
               </tbody>

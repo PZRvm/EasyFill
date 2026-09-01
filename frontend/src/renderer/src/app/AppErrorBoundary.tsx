@@ -19,7 +19,7 @@ const Wrapper = styled.div`
   .app-error__panel {
     width: min(560px, 100%);
     padding: ${({ theme }) => theme.spacing.xxl};
-    border-left: 4px solid ${({ theme }) => theme.colors.border.danger};
+    border: 1px solid ${({ theme }) => theme.colors.border.danger};
     border-radius: ${({ theme }) => theme.radii.lg};
     background: ${({ theme }) => theme.colors.surface.raised};
     box-shadow: ${({ theme }) => theme.shadows.raised};

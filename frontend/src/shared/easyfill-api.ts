@@ -1,16 +1,15 @@
 import type { Session, LoginInput, RegisterInput } from './contracts/auth'
 import type { AppSettings } from './contracts/settings'
-import type {
-  FileDetail,
-  ImportFileResult,
-  ImportFilesInput,
-  LibraryListInput,
-  LocalFile
-} from './contracts/library'
 import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
 import type { SystemDiagnostics } from './contracts/system'
-import type { CreateTaskInput, FillTaskState, ReviewInput } from './contracts/task'
+import type {
+  ContextBudget,
+  CreateTaskDraftInput,
+  FillTaskState,
+  ReviewInput,
+  TaskFile
+} from './contracts/task'
 
 // Renderer 可调用的能力必须在此显式声明，Preload 不暴露 ipcRenderer 或任意 Channel。
 export interface EasyFillAPI {
@@ -27,23 +26,24 @@ export interface EasyFillAPI {
     getSession(): Promise<Session | null>
     clearSession(): Promise<void>
   }
-  library: {
-    importFiles(input?: ImportFilesInput): Promise<ImportFileResult[]>
-    listFiles(input?: LibraryListInput): Promise<LocalFile[]>
-    getFileDetail(id: string): Promise<FileDetail>
-    deleteFile(id: string): Promise<void>
-    reparseFile(id: string): Promise<void>
-  }
   tasks: {
-    create(input: CreateTaskInput): Promise<FillTaskState>
+    createDraft(input: CreateTaskDraftInput): Promise<FillTaskState>
     list(): Promise<FillTaskState[]>
     get(taskId: string): Promise<FillTaskState>
+    setTargetFile(taskId: string): Promise<TaskFile>
+    addSourceFiles(taskId: string): Promise<TaskFile[]>
+    removeTaskFile(taskId: string, taskFileId: string): Promise<void>
+    prepareFiles(taskId: string): Promise<FillTaskState>
+    checkCapacity(taskId: string): Promise<ContextBudget>
+    analyze(taskId: string): Promise<FillTaskState>
+    cancel(taskId: string): Promise<FillTaskState>
     retry(taskId: string): Promise<FillTaskState>
     submitReview(taskId: string, review: ReviewInput): Promise<FillTaskState>
     confirm(taskId: string): Promise<FillTaskState>
     reopenReview(taskId: string): Promise<FillTaskState>
-    writeback(taskId: string, fieldIds: string[]): Promise<FillTaskState>
-    export(taskId: string): Promise<string>
+    // 导出必须携带当前任务已登记的产物 ID，由 Main 校验归属后登记导出记录。
+    export(taskId: string, artifactId: string): Promise<string>
+    delete(taskId: string): Promise<void>
   }
   settings: {
     get(): Promise<AppSettings>

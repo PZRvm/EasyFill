@@ -1,6 +1,19 @@
 import { useEffect, useState } from 'react'
-import { ClipboardList, LibraryBig, LogOut, Settings, ShieldCheck, X } from 'lucide-react'
-import { NavLink, Outlet, useNavigate } from 'react-router-dom'
+import {
+  Bot,
+  CheckCircle2,
+  CircleAlert,
+  CircleHelp,
+  CircleX,
+  ClipboardList,
+  HardDrive,
+  LogOut,
+  Settings,
+  ShieldCheck,
+  X,
+  type LucideIcon
+} from 'lucide-react'
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { StartupCheckResult } from '@shared/contracts/startup'
@@ -13,10 +26,32 @@ import { useSession } from './providers/session-context'
 import type { AppShellContextValue } from './app-shell-context'
 
 const primaryNavigation = [
-  { to: '/library', label: '资料库', icon: LibraryBig },
   { to: '/tasks', label: '填表任务', icon: ClipboardList },
   { to: '/settings', label: '系统设置', icon: Settings }
 ] as const
+
+const serviceStatusLabels: Record<ProviderDescriptor['health'], string> = {
+  unknown: '正在检查',
+  healthy: '可用',
+  degraded: '受限',
+  unavailable: '不可用'
+}
+
+const serviceStatusIcons: Record<ProviderDescriptor['health'], LucideIcon> = {
+  unknown: CircleHelp,
+  healthy: CheckCircle2,
+  degraded: CircleAlert,
+  unavailable: CircleX
+}
+
+function ServiceStatusIcon({
+  status
+}: {
+  status: ProviderDescriptor['health']
+}): React.JSX.Element {
+  const StatusIcon = serviceStatusIcons[status]
+  return <StatusIcon size={16} strokeWidth={2.1} aria-hidden="true" />
+}
 
 const Wrapper = styled.div`
   /* 登录后的应用外壳始终与视口等高，禁止页面内容将窗口本身撑出滚动条。 */
@@ -92,6 +127,10 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeMd};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
     text-decoration: none;
+    transition:
+      color ${({ theme }) => theme.motion.normal},
+      background ${({ theme }) => theme.motion.normal},
+      transform ${({ theme }) => theme.motion.fast};
   }
 
   .app-shell__nav-link:hover,
@@ -105,16 +144,19 @@ const Wrapper = styled.div`
     box-shadow: ${({ theme }) => theme.shadows.focus};
   }
 
-  .app-shell__nav-link--active {
-    color: ${({ theme }) => theme.colors.text.inverse};
-    background: ${({ theme }) => theme.colors.action.primary};
-    box-shadow: ${({ theme }) => theme.shadows.raised};
+  .app-shell__nav-link:active {
+    transform: translateY(1px);
   }
 
-  /* 当前路由已由蓝色高亮表达，悬停时不再叠加第二种视觉状态。 */
+  .app-shell__nav-link--active {
+    color: ${({ theme }) => theme.colors.text.link};
+    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+  }
+
+  /* 当前路由保留浅蓝纸签语义，悬停只加深底色，不改变当前项的文字层级。 */
   .app-shell__nav-link--active:hover {
-    color: ${({ theme }) => theme.colors.text.inverse};
-    background: ${({ theme }) => theme.colors.action.primary};
+    color: ${({ theme }) => theme.colors.text.link};
+    background: ${({ theme }) => theme.colors.action.secondaryHover};
   }
 
   .app-shell__sidebar-status {
@@ -122,35 +164,14 @@ const Wrapper = styled.div`
     padding: ${({ theme }) => theme.spacing.md};
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
-  }
-
-  .app-shell__status-dot {
-    width: 8px;
-    height: 8px;
-    flex: 0 0 auto;
-    background: ${({ theme }) => theme.colors.action.primary};
-    border-radius: 50%;
-  }
-
-  .app-shell__status-dot--degraded,
-  .app-shell__status-dot--unknown {
-    background: ${({ theme }) => theme.colors.action.tertiary};
-  }
-
-  .app-shell__status-dot--healthy {
-    background: ${({ theme }) => theme.colors.fileStatus.parsed};
-  }
-
-  .app-shell__status-dot--unavailable {
-    background: ${({ theme }) => theme.colors.action.danger};
+    background: ${({ theme }) => theme.colors.surface.default};
   }
 
   .app-shell__status-label {
     display: flex;
     align-items: center;
     gap: ${({ theme }) => theme.spacing.xs};
-    color: ${({ theme }) => theme.colors.text.link};
+    color: ${({ theme }) => theme.colors.text.primary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
   }
@@ -187,23 +208,41 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.md};
   }
 
-  .app-shell__service-pill {
-    min-height: 34px;
+  .app-shell__service-state {
+    min-height: 36px;
     display: inline-flex;
     align-items: center;
     gap: ${({ theme }) => theme.spacing.sm};
+    white-space: nowrap;
     padding: 0 ${({ theme }) => theme.spacing.md};
-    color: ${({ theme }) => theme.colors.text.primary};
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: 999px;
-    background: ${({ theme }) => theme.colors.surface.default};
+    border-radius: ${({ theme }) => theme.radii.sm};
     font-size: ${({ theme }) => theme.typography.sizeSm};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
   }
 
-  .app-shell__service-pill--provider {
+  .app-shell__service-state--healthy {
+    color: ${({ theme }) => theme.colors.fileStatus.parsed};
+    background: ${({ theme }) => theme.colors.fileStatus.parsedSurface};
+  }
+
+  .app-shell__service-state--degraded,
+  .app-shell__service-state--unknown {
+    color: ${({ theme }) => theme.colors.text.warning};
+    background: ${({ theme }) => theme.colors.surface.warning};
+  }
+
+  .app-shell__service-state--unavailable {
+    color: ${({ theme }) => theme.colors.text.danger};
+    background: ${({ theme }) => theme.colors.surface.danger};
+  }
+
+  .app-shell__service-name {
+    min-width: 0;
+    max-width: 18ch;
+    overflow: hidden;
     color: ${({ theme }) => theme.colors.text.link};
-    border-color: ${({ theme }) => theme.colors.border.focus};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+    text-overflow: ellipsis;
   }
 
   .app-shell__user {
@@ -240,10 +279,32 @@ const Wrapper = styled.div`
   }
 
   .app-shell__notice-dismiss {
+    width: 32px;
+    height: 32px;
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
     color: currentColor;
     border: 0;
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.transparent};
     font-weight: ${({ theme }) => theme.typography.weightBold};
+    transition:
+      background ${({ theme }) => theme.motion.normal},
+      transform ${({ theme }) => theme.motion.fast};
+  }
+
+  .app-shell__notice-dismiss:hover {
+    background: ${({ theme }) => theme.colors.statusSurface.inferred};
+  }
+
+  .app-shell__notice-dismiss:focus-visible {
+    outline: none;
+    box-shadow: ${({ theme }) => theme.shadows.focus};
+  }
+
+  .app-shell__notice-dismiss:active {
+    transform: translateY(1px);
   }
 
   .app-shell__main {
@@ -265,6 +326,7 @@ const Wrapper = styled.div`
 // AppShell 提供所有登录后页面共享的导航、服务状态、用户信息和全局提示区域。
 export function AppShell(): React.JSX.Element {
   const navigate = useNavigate()
+  const location = useLocation()
   const { session, notice, dismissNotice, logout, handleApiError } = useSession()
   const [provider, setProvider] = useState<ProviderDescriptor | null>(null)
   const [startup, setStartup] = useState<StartupCheckResult | null>(null)
@@ -305,9 +367,19 @@ export function AppShell(): React.JSX.Element {
   const providerHealth = provider?.health ?? 'unknown'
   const localService = startup?.services.find((service) => service.id === 'local-service')
   const localServiceHealthy = localService?.status === 'ready'
-  const providerDetail = provider
-    ? `AI 通道：${provider.displayName} · ${provider.health === 'healthy' ? '连接正常' : '状态受限'}`
-    : 'AI 通道：正在检查'
+  const taskStorageHealth: ProviderDescriptor['health'] = localService
+    ? localService.status === 'ready'
+      ? 'healthy'
+      : localService.status === 'failed'
+        ? 'unavailable'
+        : 'degraded'
+    : 'unknown'
+  const providerName = provider?.displayName ?? 'Provider'
+  const routeState = location.state as { libraryMigration?: boolean } | null
+  const migrationNotice = routeState?.libraryMigration
+    ? '资料库入口已移除。请在填表任务中为每次任务选择目标表和来源材料。'
+    : null
+  const activeNotice = migrationNotice ?? notice
   const outletContext: AppShellContextValue = {
     provider,
     startup,
@@ -343,31 +415,34 @@ export function AppShell(): React.JSX.Element {
         <div className="app-shell__sidebar-status" aria-label="服务状态">
           <p className="app-shell__status-label">
             <ShieldCheck size={14} strokeWidth={2} aria-hidden="true" />
-            LOCAL-ONLY
+            任务数据边界
           </p>
-          <p className="app-shell__status-detail">本地加密环境内运行，原始资料不离开设备。</p>
+          <p className="app-shell__status-detail">
+            任务草稿由 Main 进程维护；当前为确定性 Mock，尚未接入真实本地数据库。
+          </p>
         </div>
       </aside>
 
       <div className="app-shell__workspace">
         <header className="app-shell__header">
           <div className="app-shell__service-list" aria-label="当前服务状态">
-            <span className="app-shell__service-pill">
-              <span
-                className={`app-shell__status-dot app-shell__status-dot--${
-                  localServiceHealthy ? 'healthy' : localService ? 'degraded' : 'unknown'
-                }`}
-                aria-hidden="true"
-              />
-              本地服务：
-              {localServiceHealthy ? '运行中' : localService ? '状态受限' : '正在检查'}
+            <span
+              className={`app-shell__service-state app-shell__service-state--${taskStorageHealth}`}
+            >
+              <HardDrive size={16} strokeWidth={2} aria-hidden="true" />
+              <span className="app-shell__service-name">任务存储</span>
+              <ServiceStatusIcon status={taskStorageHealth} />
+              {serviceStatusLabels[taskStorageHealth]}
             </span>
-            <span className="app-shell__service-pill app-shell__service-pill--provider">
-              <span
-                className={`app-shell__status-dot app-shell__status-dot--${providerHealth}`}
-                aria-hidden="true"
-              />
-              {providerDetail}
+            <span
+              className={`app-shell__service-state app-shell__service-state--${providerHealth}`}
+            >
+              <Bot size={16} strokeWidth={2} aria-hidden="true" />
+              <span className="app-shell__service-name" title={providerName}>
+                {providerName}
+              </span>
+              <ServiceStatusIcon status={providerHealth} />
+              {serviceStatusLabels[providerHealth]}
             </span>
           </div>
           <div className="app-shell__user">
@@ -387,13 +462,17 @@ export function AppShell(): React.JSX.Element {
           </div>
         </header>
 
-        {notice ? (
+        {activeNotice ? (
           <div className="app-shell__notice" role="status">
-            <span>{notice}</span>
+            <span>{activeNotice}</span>
             <button
               className="app-shell__notice-dismiss"
               type="button"
-              onClick={dismissNotice}
+              onClick={
+                migrationNotice
+                  ? () => navigate(location.pathname, { replace: true, state: null })
+                  : dismissNotice
+              }
               aria-label="关闭提示"
             >
               <X size={16} strokeWidth={2} aria-hidden="true" />

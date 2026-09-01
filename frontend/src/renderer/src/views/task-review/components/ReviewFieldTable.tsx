@@ -1,28 +1,30 @@
-import { ExternalLink, FileCheck2 } from 'lucide-react'
+import { Files, PencilLine } from 'lucide-react'
 import styled from 'styled-components'
-import type { Evidence, FieldDecision, FillTaskState } from '@shared/contracts/task'
+import type { FieldDecision, FillTaskState, SourceReference } from '@shared/contracts/task'
 import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { StatusBadge } from '../../../components/StatusBadge/StatusBadge'
+import { getDecisionSources } from '../source-references'
 
-export type ReviewFilter = 'all' | 'confirmed' | 'inferred' | 'missing' | 'overwrite'
+export type ReviewFilter = 'all' | 'confirmed' | 'inferred' | 'conflict' | 'missing' | 'overwrite'
 
 const filterOptions: ReadonlyArray<{ value: ReviewFilter; label: string }> = [
   { value: 'all', label: '全部字段' },
   { value: 'confirmed', label: '已确认' },
   { value: 'inferred', label: 'AI 推断' },
-  { value: 'missing', label: '仍缺失' },
+  { value: 'conflict', label: '冲突' },
+  { value: 'missing', label: '缺失' },
   { value: 'overwrite', label: '已有值覆盖' }
 ]
 
 const Wrapper = styled.div`
-  overflow: hidden;
   border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-  border-radius: ${({ theme }) => theme.radii.lg};
+  border-radius: ${({ theme }) => theme.radii.md};
   background: ${({ theme }) => theme.colors.surface.raised};
 
   .task-review__toolbar,
   .task-review__field-name,
-  .task-review__source-button {
+  .task-review__source-button,
+  .task-review__modified {
     display: flex;
     align-items: center;
   }
@@ -45,7 +47,7 @@ const Wrapper = styled.div`
     padding: 0 ${({ theme }) => theme.spacing.md};
     color: ${({ theme }) => theme.colors.text.secondary};
     border: 0;
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.transparent};
   }
 
@@ -53,6 +55,11 @@ const Wrapper = styled.div`
     color: ${({ theme }) => theme.colors.text.link};
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-review__filter:hover:not(.task-review__filter--active) {
+    color: ${({ theme }) => theme.colors.text.primary};
+    background: ${({ theme }) => theme.colors.surface.default};
   }
 
   .task-review__filter:focus-visible,
@@ -66,19 +73,15 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
-  .task-review__table-wrap {
-    overflow-x: auto;
-  }
-
   .task-review__table {
     width: 100%;
-    min-width: 820px;
+    table-layout: fixed;
     border-collapse: collapse;
   }
 
   .task-review__table th,
   .task-review__table td {
-    padding: ${({ theme }) => theme.spacing.md} ${({ theme }) => theme.spacing.lg};
+    padding: ${({ theme }) => theme.spacing.md};
     text-align: left;
     border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
     vertical-align: middle;
@@ -92,22 +95,12 @@ const Wrapper = styled.div`
   }
 
   .task-review__field-name {
-    gap: ${({ theme }) => theme.spacing.md};
-  }
-
-  .task-review__field-icon {
-    width: 34px;
-    height: 34px;
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+    align-items: baseline;
+    gap: ${({ theme }) => theme.spacing.xs};
   }
 
   .task-review__field-label,
-  .task-review__field-position,
+  .task-review__target-cell,
   .task-review__final-value,
   .task-review__empty-value,
   .task-review__modified {
@@ -117,20 +110,23 @@ const Wrapper = styled.div`
   .task-review__field-label {
     font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
+    overflow-wrap: anywhere;
   }
 
-  .task-review__field-position {
-    margin-top: ${({ theme }) => theme.spacing.xs};
+  .task-review__required {
+    color: ${({ theme }) => theme.colors.text.danger};
+  }
+
+  .task-review__target-cell {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
+    overflow-wrap: anywhere;
   }
 
   .task-review__final-value {
-    max-width: 300px;
-    overflow: hidden;
     font-size: ${({ theme }) => theme.typography.sizeSm};
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: ${({ theme }) => theme.typography.lineHeightDefault};
+    overflow-wrap: anywhere;
   }
 
   .task-review__empty-value {
@@ -139,18 +135,37 @@ const Wrapper = styled.div`
   }
 
   .task-review__modified {
-    margin-top: ${({ theme }) => theme.spacing.xs};
+    gap: ${({ theme }) => theme.spacing.xs};
+    margin-top: ${({ theme }) => theme.spacing.sm};
     color: ${({ theme }) => theme.colors.text.warning};
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
   .task-review__source-button {
+    max-width: 100%;
+    align-items: flex-start;
     gap: ${({ theme }) => theme.spacing.sm};
     padding: 0;
     color: ${({ theme }) => theme.colors.text.link};
     border: 0;
     background: ${({ theme }) => theme.colors.transparent};
     font-size: ${({ theme }) => theme.typography.sizeXs};
+    line-height: ${({ theme }) => theme.typography.lineHeightDefault};
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  .task-review__source-button:hover {
+    color: ${({ theme }) => theme.colors.action.primaryHover};
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .task-review__source-summary {
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    line-height: ${({ theme }) => theme.typography.lineHeightDefault};
+    overflow-wrap: anywhere;
   }
 `
 
@@ -158,7 +173,7 @@ interface ReviewFieldTableProps {
   task: FillTaskState
   filter: ReviewFilter
   onFilterChange: (filter: ReviewFilter) => void
-  onOpenEvidence: (title: string, evidence: Evidence[]) => void
+  onOpenSources: (title: string, sources: SourceReference[]) => void
 }
 
 function getFieldPosition(task: FillTaskState, fieldId: string): string {
@@ -177,15 +192,15 @@ function matchesFilter(task: FillTaskState, field: FieldDecision, filter: Review
   if (filter === 'all') return true
   if (filter === 'confirmed') return field.status === 'Confirmed'
   if (filter === 'inferred') return field.status === 'Inferred'
-  if (filter === 'missing') return !field.finalValue?.trim()
+  if (filter === 'conflict') return field.status === 'Conflict'
+  if (filter === 'missing') return field.status === 'Missing'
   return isOverwrite(task, field)
 }
 
-function getEvidence(field: FieldDecision): Evidence[] {
-  if (field.selectedCandidateIndex !== undefined) {
-    return field.candidates[field.selectedCandidateIndex]?.evidence ?? []
-  }
-  return field.candidates.flatMap((candidate) => candidate.evidence)
+function getSourceSummary(sources: SourceReference[]): string {
+  if (sources.length === 0) return ''
+  if (sources.length === 1) return sources[0].fileName
+  return `${sources[0].fileName} 等 ${sources.length} 份来源`
 }
 
 // 表格内部管理筛选呈现，筛选值仍由页面持有以保留明确的页面状态。
@@ -193,7 +208,7 @@ export function ReviewFieldTable({
   task,
   filter,
   onFilterChange,
-  onOpenEvidence
+  onOpenSources
 }: ReviewFieldTableProps): React.JSX.Element {
   const filteredFields = task.decisions.filter((field) => matchesFilter(task, field, filter))
 
@@ -221,71 +236,90 @@ export function ReviewFieldTable({
       {filteredFields.length === 0 ? (
         <EmptyState title="没有匹配字段" description="切换筛选条件查看其他填写结果。" />
       ) : (
-        <div className="task-review__table-wrap">
-          <table className="task-review__table">
-            <thead>
-              <tr>
-                <th>字段</th>
-                <th>最终值</th>
-                <th>状态</th>
-                <th>来源</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredFields.map((field) => {
-                const fieldEvidence = getEvidence(field)
-                return (
-                  <tr key={field.fieldId}>
-                    <td>
-                      <div className="task-review__field-name">
-                        <span className="task-review__field-icon" aria-hidden="true">
-                          <FileCheck2 size={17} strokeWidth={1.9} />
+        <table className="task-review__table">
+          <colgroup>
+            <col style={{ width: '20%' }} />
+            <col style={{ width: '14%' }} />
+            <col style={{ width: '27%' }} />
+            <col style={{ width: '17%' }} />
+            <col style={{ width: '22%' }} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>字段</th>
+              <th>目标单元格</th>
+              <th>最终值</th>
+              <th>处理状态</th>
+              <th>来源摘要</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredFields.map((field) => {
+              const fieldSources = getDecisionSources(field)
+              return (
+                <tr key={field.fieldId}>
+                  <td>
+                    <div className="task-review__field-name">
+                      <p className="task-review__field-label">{field.label}</p>
+                      {field.required ? (
+                        <span className="task-review__required" aria-label="必填">
+                          *
                         </span>
-                        <div>
-                          <p className="task-review__field-label">{field.label}</p>
-                          <p className="task-review__field-position">
-                            {getFieldPosition(task, field.fieldId)}
+                      ) : null}
+                    </div>
+                  </td>
+                  <td>
+                    <p className="task-review__target-cell">
+                      {getFieldPosition(task, field.fieldId)}
+                    </p>
+                  </td>
+                  <td>
+                    {field.finalValue?.trim() ? (
+                      <>
+                        <p className="task-review__final-value" title={field.finalValue}>
+                          {field.finalValue}
+                        </p>
+                        {field.userModified ? (
+                          <p className="task-review__modified">
+                            <PencilLine size={13} strokeWidth={2} aria-hidden="true" />
+                            人工修改
                           </p>
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      {field.finalValue?.trim() ? (
-                        <>
-                          <p className="task-review__final-value" title={field.finalValue}>
-                            {field.finalValue}
-                          </p>
-                          {field.userModified ? (
-                            <p className="task-review__modified">人工修改</p>
-                          ) : null}
-                        </>
-                      ) : (
-                        <p className="task-review__empty-value">保持为空</p>
-                      )}
-                    </td>
-                    <td>
-                      <StatusBadge status={field.status} />
-                    </td>
-                    <td>
-                      {fieldEvidence.length > 0 ? (
-                        <button
-                          className="task-review__source-button"
-                          type="button"
-                          onClick={() => onOpenEvidence(`${field.label} · 来源`, fieldEvidence)}
-                        >
-                          <ExternalLink size={14} strokeWidth={2} aria-hidden="true" />
-                          {fieldEvidence.length} 条证据
-                        </button>
-                      ) : (
-                        <span className="task-review__empty-value">无来源</span>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <p className="task-review__empty-value">保持为空</p>
+                    )}
+                  </td>
+                  <td>
+                    <StatusBadge status={field.status} />
+                  </td>
+                  <td>
+                    {fieldSources.length > 0 ? (
+                      <button
+                        className="task-review__source-button"
+                        type="button"
+                        onClick={() => onOpenSources(`${field.label} · 来源`, fieldSources)}
+                      >
+                        <Files size={14} strokeWidth={2} aria-hidden="true" />
+                        {getSourceSummary(fieldSources)}
+                      </button>
+                    ) : (
+                      <span
+                        className={
+                          field.userModified
+                            ? 'task-review__source-summary'
+                            : 'task-review__empty-value'
+                        }
+                      >
+                        {field.userModified ? '人工填写，无直接来源' : '未提供来源'}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
       )}
     </Wrapper>
   )

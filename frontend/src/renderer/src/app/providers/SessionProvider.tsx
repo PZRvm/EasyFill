@@ -5,7 +5,7 @@ import { easyfillApi } from '../../services/easyfill-api'
 import { toRendererError } from '../../services/error'
 import { SessionContext, type SessionContextValue, type SessionStatus } from './session-context'
 
-// SessionProvider 只管理会话生命周期，不承载资料库或任务等业务数据。
+// SessionProvider 只管理会话生命周期，不承载任务等业务数据。
 export function SessionProvider({ children }: PropsWithChildren): React.JSX.Element {
   const [session, setSession] = useState<Session | null>(null)
   const [status, setStatus] = useState<SessionStatus>('restoring')

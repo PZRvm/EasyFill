@@ -1,14 +1,34 @@
-import type { CreateTaskInput, FillTaskState, ReviewInput } from '@shared/contracts/task'
+import type {
+  ContextBudget,
+  CreateTaskDraftInput,
+  FillTaskState,
+  ReviewInput,
+  TaskFile
+} from '@shared/contracts/task'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { invokeEasyFill } from './invoke'
 
-// 任务 API 使用 taskId 对象封装边界参数，便于 Main 统一执行运行时校验。
+// 任务 API 只把结构化 ID 转发到固定 Channel；文件选择器及路径始终由 Main 掌控。
 export const tasksApi = Object.freeze({
-  create: (input: CreateTaskInput): Promise<FillTaskState> =>
-    invokeEasyFill(IPC_CHANNELS.tasks.create, input),
+  createDraft: (input: CreateTaskDraftInput): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.createDraft, input),
   list: (): Promise<FillTaskState[]> => invokeEasyFill(IPC_CHANNELS.tasks.list),
   get: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.get, { taskId }),
+  setTargetFile: (taskId: string): Promise<TaskFile> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.setTargetFile, { taskId }),
+  addSourceFiles: (taskId: string): Promise<TaskFile[]> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.addSourceFiles, { taskId }),
+  removeTaskFile: (taskId: string, taskFileId: string): Promise<void> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.removeTaskFile, { taskId, taskFileId }),
+  prepareFiles: (taskId: string): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.prepareFiles, { taskId }),
+  checkCapacity: (taskId: string): Promise<ContextBudget> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.checkCapacity, { taskId }),
+  analyze: (taskId: string): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.analyze, { taskId }),
+  cancel: (taskId: string): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.cancel, { taskId }),
   retry: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.retry, { taskId }),
   submitReview: (taskId: string, review: ReviewInput): Promise<FillTaskState> =>
@@ -17,7 +37,8 @@ export const tasksApi = Object.freeze({
     invokeEasyFill(IPC_CHANNELS.tasks.confirm, { taskId }),
   reopenReview: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.reopenReview, { taskId }),
-  writeback: (taskId: string, fieldIds: string[]): Promise<FillTaskState> =>
-    invokeEasyFill(IPC_CHANNELS.tasks.writeback, { taskId, fieldIds }),
-  export: (taskId: string): Promise<string> => invokeEasyFill(IPC_CHANNELS.tasks.export, { taskId })
+  // 导出必须携带已登记产物 ID；缺省导出已随旧结果页一并退役。
+  export: (taskId: string, artifactId: string): Promise<string> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.export, { taskId, artifactId }),
+  delete: (taskId: string): Promise<void> => invokeEasyFill(IPC_CHANNELS.tasks.delete, { taskId })
 })

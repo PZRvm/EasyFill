@@ -79,7 +79,7 @@ export function RegisterView(): React.JSX.Element {
     setSubmitting(true)
     try {
       await register({ ...input, acceptedTerms: true })
-      navigate('/library', { replace: true })
+      navigate('/tasks', { replace: true })
     } catch (error) {
       setSubmitError(handleApiError(error))
     } finally {
@@ -89,7 +89,7 @@ export function RegisterView(): React.JSX.Element {
 
   return (
     <AuthLayout
-      eyebrow="CREATE ACCOUNT"
+      eyebrow="创建账号"
       title="建立本地演示身份"
       description="阶段 1 只创建 Mock 会话，不保存真实密码或签发真实 Token。"
       footer={

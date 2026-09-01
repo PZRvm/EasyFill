@@ -3,33 +3,139 @@ import { easyFillErrorSchema } from '../errors'
 import { reportSummarySchema, validationIssueSchema } from './report'
 
 export const fieldStatusSchema = z.enum(['Confirmed', 'Inferred', 'Missing', 'Conflict'])
+// 阶段 1 状态机只覆盖直接上下文任务流；新增或调整状态必须同步 task-route 与页面映射。
 export const taskStatusSchema = z.enum([
-  'pending_analysis',
+  'draft',
+  'preparing_files',
+  'checking_context',
   'analyzing',
-  'retrieving',
   'awaiting_user_input',
   'awaiting_confirmation',
   'filling',
   'validating',
   'completed',
-  'failed'
+  'failed',
+  'cancelled'
 ])
 
-export const evidenceSchema = z
+export const taskFileRoleSchema = z.enum(['target_workbook', 'source'])
+export const taskFileStatusSchema = z.enum(['pending', 'reading', 'ready', 'failed'])
+export const contextBudgetStatusSchema = z.enum(['checking', 'fits', 'exceeded', 'unknown'])
+export const contentTransportSchema = z.enum(['native_file', 'full_text', 'full_workbook', 'image'])
+
+export const sourceLocationSchema = z
   .object({
-    kind: z.enum(['fact', 'document_unit', 'user_input']),
-    refId: z.string().min(1),
-    fileId: z.string().min(1).optional(),
-    fileName: z.string().min(1).optional(),
-    location: z.string().min(1).optional(),
-    excerpt: z.string().optional()
+    page: z.number().int().positive().optional(),
+    sheet: z.string().min(1).optional(),
+    range: z.string().min(1).optional(),
+    section: z.string().min(1).optional(),
+    paragraph: z.number().int().nonnegative().optional(),
+    lineStart: z.number().int().positive().optional(),
+    lineEnd: z.number().int().positive().optional(),
+    bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional()
+  })
+  .strict()
+  .superRefine((location, context) => {
+    if (
+      location.lineStart !== undefined &&
+      location.lineEnd !== undefined &&
+      location.lineEnd < location.lineStart
+    ) {
+      context.addIssue({ code: 'custom', message: '来源结束行不能早于开始行' })
+    }
+  })
+
+export const sourceReferenceSchema = z
+  .object({
+    sourceId: z.string().min(1),
+    fileName: z.string().min(1),
+    location: sourceLocationSchema.optional(),
+    excerpt: z.string().trim().min(1).max(500).optional()
   })
   .strict()
 
+// 公开 TaskFile 不包含 localRef 或绝对路径；文件系统引用只允许存在于 Main 内部模型。
+export const taskFileSchema = z
+  .object({
+    id: z.string().min(1),
+    taskId: z.string().min(1),
+    role: taskFileRoleSchema,
+    sourceId: z.string().min(1).optional(),
+    fileName: z.string().min(1),
+    extension: z.string().min(1),
+    mimeType: z.string().min(1),
+    sizeBytes: z.number().int().positive(),
+    contentHash: z.string().min(1),
+    status: taskFileStatusSchema,
+    adapterId: z.string().min(1).optional(),
+    adapterVersion: z.string().min(1).optional(),
+    estimatedInputUnits: z.number().int().nonnegative().optional(),
+    error: easyFillErrorSchema.optional()
+  })
+  .strict()
+  .superRefine((file, context) => {
+    if (file.role === 'source' && !file.sourceId) {
+      context.addIssue({ code: 'custom', message: '来源文件必须包含 sourceId' })
+    }
+    if (file.role === 'target_workbook' && file.sourceId) {
+      context.addIssue({ code: 'custom', message: '目标工作簿不能包含 sourceId' })
+    }
+    if (file.status === 'failed' && !file.error) {
+      context.addIssue({ code: 'custom', message: '读取失败文件必须包含统一错误' })
+    }
+  })
+
+export const contextBudgetSchema = z
+  .object({
+    providerId: z.string().min(1),
+    modelId: z.string().min(1),
+    capabilityVersion: z.string().min(1),
+    providerLimit: z.number().int().positive(),
+    estimatedInput: z.number().int().nonnegative(),
+    reservedOutput: z.number().int().nonnegative(),
+    safetyMargin: z.number().int().nonnegative(),
+    estimatedTotal: z.number().int().nonnegative(),
+    status: contextBudgetStatusSchema,
+    checkedAt: z.string().datetime(),
+    blockingReasons: z.array(z.string().min(1))
+  })
+  .strict()
+  .superRefine((budget, context) => {
+    const expectedTotal = budget.estimatedInput + budget.reservedOutput + budget.safetyMargin
+    if (budget.estimatedTotal !== expectedTotal) {
+      context.addIssue({
+        code: 'custom',
+        message: '上下文总量必须等于输入、输出预留与安全余量之和'
+      })
+    }
+    if (budget.status === 'fits' && budget.estimatedTotal > budget.providerLimit) {
+      context.addIssue({ code: 'custom', message: '容量通过时预计总量不能超过 Provider 上限' })
+    }
+    if (budget.status === 'fits' && budget.blockingReasons.length > 0) {
+      context.addIssue({ code: 'custom', message: '容量通过时不能包含阻断原因' })
+    }
+    if (budget.status === 'exceeded' && budget.blockingReasons.length === 0) {
+      context.addIssue({ code: 'custom', message: '容量超限时必须包含阻断原因' })
+    }
+  })
+
+export const wholeFileInputSchema = z
+  .object({
+    taskFileId: z.string().min(1),
+    sourceId: z.string().min(1).optional(),
+    fileName: z.string().min(1),
+    mimeType: z.string().min(1),
+    contentTransport: contentTransportSchema,
+    contentRef: z.string().min(1),
+    contentHash: z.string().min(1)
+  })
+  .strict()
+
+// 候选值只携带 SourceReference 来源引用，可信度由审核页结合来源展示。
 export const candidateSchema = z
   .object({
     value: z.string(),
-    evidence: z.array(evidenceSchema),
+    sources: z.array(sourceReferenceSchema),
     confidence: z.number().min(0).max(1).optional()
   })
   .strict()
@@ -41,19 +147,46 @@ export const fieldDecisionSchema = z
     required: z.boolean(),
     status: fieldStatusSchema,
     candidates: z.array(candidateSchema),
+    proposedValue: z.string().optional(),
+    sources: z.array(sourceReferenceSchema).optional(),
+    alternatives: z
+      .array(
+        z
+          .object({
+            value: z.string(),
+            sources: z.array(sourceReferenceSchema)
+          })
+          .strict()
+      )
+      .optional(),
+    reason: z.string().min(1).optional(),
     finalValue: z.string().optional(),
     selectedCandidateIndex: z.number().int().nonnegative().optional(),
+    selectedAlternativeIndex: z.number().int().nonnegative().optional(),
     userModified: z.boolean(),
     requiresReview: z.boolean(),
     inferenceReason: z.string().optional()
   })
   .strict()
+  .superRefine((decision, context) => {
+    if (decision.status !== 'Confirmed') return
+
+    // Confirmed 的可信度只来自 SourceReference：直接来源、所选候选或冲突备选均可。
+    const hasDirectSource = (decision.sources?.length ?? 0) > 0
+    const hasAlternativeSource =
+      decision.alternatives?.some((alternative) => alternative.sources.length > 0) ?? false
+    const hasCandidateSource = decision.candidates.some((candidate) => candidate.sources.length > 0)
+    if (!hasDirectSource && !hasAlternativeSource && !hasCandidateSource) {
+      context.addIssue({ code: 'custom', message: 'Confirmed 字段必须包含至少一个来源引用' })
+    }
+  })
 
 export const providerBindingSchema = z
   .object({
     providerId: z.string().min(1),
     modelId: z.string().min(1),
-    adapterVersion: z.string().min(1)
+    adapterVersion: z.string().min(1),
+    capabilityVersion: z.string().min(1).optional()
   })
   .strict()
 
@@ -84,6 +217,29 @@ export const formSchemaSchema = z
   })
   .strict()
 
+export const directAnalysisInputSchema = z
+  .object({
+    taskId: z.string().min(1),
+    analysisVersion: z.number().int().positive(),
+    target: wholeFileInputSchema,
+    sources: z.array(wholeFileInputSchema).min(1),
+    formSchema: formSchemaSchema,
+    contextBudget: contextBudgetSchema,
+    outputSchemaVersion: z.string().min(1)
+  })
+  .strict()
+  .superRefine((input, context) => {
+    if (input.target.sourceId) {
+      context.addIssue({ code: 'custom', message: '目标工作簿不能包含 sourceId' })
+    }
+    if (input.sources.some((source) => !source.sourceId)) {
+      context.addIssue({ code: 'custom', message: '每个来源文件必须包含 sourceId' })
+    }
+    if (input.contextBudget.status !== 'fits') {
+      context.addIssue({ code: 'custom', message: '只有容量通过的完整任务才能进入直接分析' })
+    }
+  })
+
 export const analysisStepSchema = z
   .object({
     id: z.string().min(1),
@@ -109,16 +265,11 @@ export const taskArtifactSchema = z
   })
   .strict()
 
+// 操作历史动作与 Main 登记的活动一一对应，Renderer 不解析动作以外的字段。
 export const taskActivitySchema = z
   .object({
     activityId: z.string().min(1),
-    action: z.enum([
-      'review_saved',
-      'review_reopened',
-      'result_generated',
-      'exported',
-      'writeback'
-    ]),
+    action: z.enum(['review_saved', 'review_reopened', 'result_generated', 'exported']),
     summary: z.string().min(1),
     fieldId: z.string().min(1).optional(),
     createdAt: z.string().datetime()
@@ -131,7 +282,11 @@ export const fillTaskStateSchema = z
     userId: z.string().min(1),
     name: z.string().min(1),
     status: taskStatusSchema,
+    analysisVersion: z.number().int().positive().optional(),
     providerBinding: providerBindingSchema,
+    targetFile: taskFileSchema.optional(),
+    sourceFiles: z.array(taskFileSchema).optional(),
+    contextBudget: contextBudgetSchema.optional(),
     originalFileName: z.string().min(1),
     progress: z.number().min(0).max(100),
     steps: z.array(analysisStepSchema),
@@ -139,33 +294,33 @@ export const fillTaskStateSchema = z
     decisions: z.array(fieldDecisionSchema),
     validationIssues: z.array(validationIssueSchema),
     report: fillReportSchema.optional(),
+    outputFileRef: z.string().min(1).optional(),
+    reportRef: z.string().min(1).optional(),
     outputFileName: z.string().min(1).optional(),
     artifacts: z.array(taskArtifactSchema).optional(),
     activities: z.array(taskActivitySchema).optional(),
-    writebackFieldIds: z.array(z.string().min(1)).optional(),
     error: easyFillErrorSchema.optional(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime()
   })
   .strict()
 
-export const createTaskInputSchema = z
+export const createTaskDraftInputSchema = z
   .object({
-    name: z.string().trim().min(1).max(80),
-    fileName: z
-      .string()
-      .trim()
-      .regex(/\.xlsx$/i, '仅支持 .xlsx 文件'),
-    sizeBytes: z.number().int().positive()
+    name: z.string().trim().min(1).max(80)
   })
   .strict()
+
+// 审核人工输入值的长度上限：阶段 5 会把该值写入 Excel 单元格，2000 字符已覆盖
+// 常见表单字段容量，同时阻断超长字符串进入写入链路；输入框 maxLength 与其共用。
+export const REVIEW_INPUT_MAX_LENGTH = 2_000
 
 export const reviewDecisionInputSchema = z
   .object({
     fieldId: z.string().min(1),
     action: z.enum(['accept', 'select_candidate', 'manual_input', 'keep_empty']),
     candidateIndex: z.number().int().nonnegative().optional(),
-    value: z.string().optional()
+    value: z.string().max(REVIEW_INPUT_MAX_LENGTH).optional()
   })
   .strict()
   .superRefine((decision, context) => {
@@ -178,24 +333,34 @@ export const reviewDecisionInputSchema = z
   })
 
 export const reviewInputSchema = z
-  .object({ decisions: z.array(reviewDecisionInputSchema).min(1) })
+  // 决策数量上限 500 对齐单任务表单字段规模：正常审核不会超过该值，
+  // 超大数组视为恶意或异常客户端提交，在 IPC 边界直接拒绝。
+  .object({ decisions: z.array(reviewDecisionInputSchema).min(1).max(500) })
   .strict()
 
 export const taskIdInputSchema = z.object({ taskId: z.string().min(1) }).strict()
+export const taskFileIdInputSchema = z
+  .object({ taskId: z.string().min(1), taskFileId: z.string().min(1) })
+  .strict()
+export const taskArtifactIdInputSchema = z
+  .object({ taskId: z.string().min(1), artifactId: z.string().min(1) })
+  .strict()
 export const submitReviewInputSchema = z
   .object({ taskId: z.string().min(1), review: reviewInputSchema })
   .strict()
 
-export const writebackTaskInputSchema = z
-  .object({
-    taskId: z.string().min(1),
-    fieldIds: z.array(z.string().min(1))
-  })
-  .strict()
-
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
-export type Evidence = z.infer<typeof evidenceSchema>
+export type TaskFileRole = z.infer<typeof taskFileRoleSchema>
+export type TaskFileStatus = z.infer<typeof taskFileStatusSchema>
+export type ContextBudgetStatus = z.infer<typeof contextBudgetStatusSchema>
+export type ContentTransport = z.infer<typeof contentTransportSchema>
+export type SourceLocation = z.infer<typeof sourceLocationSchema>
+export type SourceReference = z.infer<typeof sourceReferenceSchema>
+export type TaskFile = z.infer<typeof taskFileSchema>
+export type ContextBudget = z.infer<typeof contextBudgetSchema>
+export type WholeFileInput = z.infer<typeof wholeFileInputSchema>
+export type DirectAnalysisInput = z.infer<typeof directAnalysisInputSchema>
 export type Candidate = z.infer<typeof candidateSchema>
 export type FieldDecision = z.infer<typeof fieldDecisionSchema>
 export type AnalysisStep = z.infer<typeof analysisStepSchema>
@@ -203,9 +368,10 @@ export type FillReport = z.infer<typeof fillReportSchema>
 export type FillTaskState = z.infer<typeof fillTaskStateSchema>
 export type TaskArtifact = z.infer<typeof taskArtifactSchema>
 export type TaskActivity = z.infer<typeof taskActivitySchema>
-export type CreateTaskInput = z.infer<typeof createTaskInputSchema>
+export type CreateTaskDraftInput = z.infer<typeof createTaskDraftInputSchema>
 export type ReviewDecisionInput = z.infer<typeof reviewDecisionInputSchema>
 export type ReviewInput = z.infer<typeof reviewInputSchema>
 export type TaskIdInput = z.infer<typeof taskIdInputSchema>
+export type TaskFileIdInput = z.infer<typeof taskFileIdInputSchema>
+export type TaskArtifactIdInput = z.infer<typeof taskArtifactIdInputSchema>
 export type SubmitReviewInput = z.infer<typeof submitReviewInputSchema>
-export type WritebackTaskInput = z.infer<typeof writebackTaskInputSchema>

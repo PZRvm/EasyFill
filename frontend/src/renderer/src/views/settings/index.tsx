@@ -26,7 +26,6 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.xl};
   }
 
-  .settings-view__eyebrow,
   .settings-view__title,
   .settings-view__description,
   .settings-view__security-title,
@@ -34,32 +33,26 @@ const Wrapper = styled.div`
     margin: 0;
   }
 
-  .settings-view__eyebrow {
-    color: ${({ theme }) => theme.colors.text.link};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightBold};
-    letter-spacing: 0.08em;
-  }
-
   .settings-view__title {
-    margin-top: ${({ theme }) => theme.spacing.xs};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
   }
 
   .settings-view__description {
+    max-width: 70ch;
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
   .settings-view__header-mark {
-    width: 52px;
-    height: 52px;
+    width: 44px;
+    height: 44px;
     display: grid;
     place-items: center;
     color: ${({ theme }) => theme.colors.text.link};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
@@ -76,7 +69,8 @@ const Wrapper = styled.div`
     grid-template-columns: 38px 1fr;
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.lg};
-    border-radius: ${({ theme }) => theme.radii.lg};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
@@ -237,14 +231,13 @@ export function SettingsView(): React.JSX.Element {
     <Wrapper>
       <header className="settings-view__header">
         <div>
-          <p className="settings-view__eyebrow">CLIENT SETTINGS</p>
           <h1 className="settings-view__title">系统设置</h1>
           <p className="settings-view__description">
-            管理公开连接地址、本地存储摘要和 Provider 能力状态。
+            管理客户端公开配置，并核对直接分析所需的脱敏模型能力与任务诊断。
           </p>
         </div>
         <span className="settings-view__header-mark" aria-hidden="true">
-          <Settings2 size={25} strokeWidth={1.8} />
+          <Settings2 size={22} strokeWidth={1.9} />
         </span>
       </header>
 
@@ -276,7 +269,7 @@ export function SettingsView(): React.JSX.Element {
         <div>
           <p className="settings-view__security-title">敏感凭据不在此页面处理</p>
           <p className="settings-view__security-copy">
-            Provider Key、Token 和密码不会进入 Renderer、URL、日志或公开设置 DTO。
+            认证凭据由主进程安全管理，Renderer 只能读取脱敏状态，不能查看或编辑凭据内容。
           </p>
         </div>
       </aside>
