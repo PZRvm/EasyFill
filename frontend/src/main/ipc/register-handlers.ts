@@ -25,7 +25,8 @@ import {
 import { normalizeEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
 import { createIpcFailure, createIpcSuccess, type IpcResult } from '@shared/ipc-result'
-import type { MockEasyFillService } from '../mocks/mock-easyfill-service'
+import type { EasyFillService } from '../services/easyfill-service'
+import type { LibraryService } from '../services/library-service'
 
 type IpcAction<TInput, TOutput> = (input: TInput) => TOutput | Promise<TOutput>
 
@@ -48,8 +49,17 @@ function registerValidatedHandler<TInput, TOutput>(
   })
 }
 
+// IPC 注入的服务束：核心域（system/auth/tasks/settings/provider）与资料库域分离注入。
+// Channel 清单与输入输出 Schema 不随注入实现变化（步骤 7 只替换 library 实现）。
+export interface IpcServiceBundle {
+  core: EasyFillService
+  library: LibraryService
+}
+
 // 集中注册所有白名单 Channel，并返回清理函数供热重载和应用退出时使用。
-export function registerIpcHandlers(service: MockEasyFillService): () => void {
+export function registerIpcHandlers(services: IpcServiceBundle): () => void {
+  const service = services.core
+  const libraryService = services.library
   const voidSchema = z.undefined()
   const optionalSessionSchema = sessionSchema.nullable()
 
@@ -200,31 +210,31 @@ export function registerIpcHandlers(service: MockEasyFillService): () => void {
   // 资料库域：上传无 Renderer 入参（文件选择由 Main 掌控），list 允许可选筛选；
   // get/remove 只接受 entryId，update 输入/输出都走严格条目 Schema，错误统一信封。
   registerValidatedHandler(IPC_CHANNELS.library.addFiles, voidSchema, libraryConflictSchema, () =>
-    service.addLibraryFiles()
+    libraryService.addLibraryFiles()
   )
   registerValidatedHandler(
     IPC_CHANNELS.library.list,
     z.optional(libraryQuerySchema),
     z.array(libraryEntrySchema),
-    (query) => service.listLibraryEntries(query)
+    (query) => libraryService.listLibraryEntries(query)
   )
   registerValidatedHandler(
     IPC_CHANNELS.library.get,
     libraryEntryIdInputSchema,
     libraryEntrySchema,
-    ({ entryId }) => service.getLibraryEntry(entryId)
+    ({ entryId }) => libraryService.getLibraryEntry(entryId)
   )
   registerValidatedHandler(
     IPC_CHANNELS.library.update,
     libraryUpdateInputSchema,
     libraryEntrySchema,
-    (input) => service.updateLibraryEntry(input)
+    (input) => libraryService.updateLibraryEntry(input)
   )
   registerValidatedHandler(
     IPC_CHANNELS.library.remove,
     libraryEntryIdInputSchema,
     voidSchema,
-    ({ entryId }) => service.removeLibraryEntry(entryId)
+    ({ entryId }) => libraryService.removeLibraryEntry(entryId)
   )
 
   registerValidatedHandler(

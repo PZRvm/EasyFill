@@ -186,8 +186,8 @@ export function TaskResultView(): React.JSX.Element {
     let exportSucceeded = false
     try {
       const exportRef = await easyfillApi.tasks.export(taskId, artifactId)
-      // 如实标注 Mock：导出只是登记记录，不声称真实文件已写入本地。
-      setExportMessage(`Mock 导出已准备：${exportRef}（未写入真实文件）`)
+      // 阶段 2 起导出经系统保存对话框真实写盘；exportRef 是脱敏产物引用，不展示本地路径。
+      setExportMessage(`导出完成：${exportRef}（文件已保存到您选择的位置）`)
       exportSucceeded = true
     } catch (caughtError) {
       setScopedError({ scope: 'export', error: handleApiError(caughtError) })
@@ -351,7 +351,7 @@ export function TaskResultView(): React.JSX.Element {
           leadingIcon={<Download size={16} strokeWidth={2} aria-hidden="true" />}
           onClick={() => void handleExport(selectedArtifact?.artifactId ?? '')}
         >
-          Mock 导出结果{selectedArtifact ? ` v${selectedArtifact.version}` : ''}
+          导出结果{selectedArtifact ? ` v${selectedArtifact.version}` : ''}
         </Button>
       </div>
     </Wrapper>

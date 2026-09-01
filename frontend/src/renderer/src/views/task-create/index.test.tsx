@@ -199,6 +199,29 @@ describe('阶段 1 任务创建与完整上下文门禁', () => {
     expect(apiMocks.tasks.analyze).toHaveBeenCalledWith('task-draft')
   })
 
+  it('用户取消文件选择时静默处理：不触发错误面板，只提示未做任何更改', async () => {
+    const user = userEvent.setup()
+    const cancelledError = {
+      code: 'FILE_SELECTION_CANCELLED',
+      message: '已取消文件选择',
+      retryable: false
+    }
+    apiMocks.tasks.setTargetFile.mockRejectedValueOnce(cancelledError)
+    renderView()
+    await user.type(screen.getByRole('textbox', { name: /任务名称/ }), '测试填表任务')
+    await user.click(screen.getByRole('button', { name: '选择目标工作簿' }))
+
+    // 轻提示替代错误面板：页面没有 alert 级错误，草稿与门禁保持原状。
+    expect(await screen.findByText('已取消选择目标工作簿，任务文件未改变。')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(apiMocks.tasks.createDraft).toHaveBeenCalledTimes(1)
+
+    // 取消后可以立即重新选择（busyAction 已复位）。
+    apiMocks.tasks.setTargetFile.mockResolvedValue(targetFile)
+    await user.click(screen.getByRole('button', { name: '选择目标工作簿' }))
+    expect(await screen.findByText('奖学金申请.xlsx')).toBeInTheDocument()
+  })
+
   it('容量 exceeded 时展示阻断原因并保持完整分析不可用', async () => {
     const user = userEvent.setup()
     apiMocks.tasks.checkCapacity.mockResolvedValue({

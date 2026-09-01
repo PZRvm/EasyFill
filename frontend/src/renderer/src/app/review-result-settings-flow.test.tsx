@@ -224,10 +224,10 @@ describe('审核、结果与设置流程', () => {
       .mockResolvedValueOnce('mock-export://task-review-artifact-1')
 
     renderView(<TaskResultView />, '/tasks/task-review/result', '/tasks/:taskId/result')
-    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果 v1' }))
+    await user.click(await screen.findByRole('button', { name: '导出结果 v1' }))
     expect(await screen.findByText('导出失败')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '重试' }))
-    expect(await screen.findByText(/Mock 导出已准备/)).toBeInTheDocument()
+    expect(await screen.findByText(/导出完成/)).toBeInTheDocument()
     expect(apiMocks.tasks.export).toHaveBeenCalledTimes(2)
     expect(apiMocks.tasks.export).toHaveBeenCalledWith('task-review', 'task-review-artifact-1')
   })

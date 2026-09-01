@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 import {
   ArrowLeft,
   CheckCircle2,
@@ -15,30 +15,14 @@ import {
   Trash2,
   type LucideIcon
 } from 'lucide-react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type {
-  ContextBudget,
-  ContextBudgetStatus,
-  FillTaskState,
-  TaskFile,
-  TaskFileStatus
-} from '@shared/contracts/task'
-import type { EasyFillError } from '@shared/errors'
-import { getTaskRoute } from '@shared/task-route'
+import type { ContextBudgetStatus, TaskFile, TaskFileStatus } from '@shared/contracts/task'
 import { useAppShellContext } from '../../app/app-shell-context'
-import { useSession } from '../../app/providers/session-context'
 import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { TextField } from '../../components/TextField/TextField'
-import { easyfillApi } from '../../services/easyfill-api'
-
-type ErrorScope = 'resume' | 'draft' | 'target' | 'source' | 'files' | 'capacity' | 'analysis'
-
-interface ScopedError {
-  error: EasyFillError
-  scope: ErrorScope
-}
+import { useTaskDraft } from '../../features/task-create/use-task-draft'
 
 const fileStatusLabels: Record<TaskFileStatus, string> = {
   pending: '等待读取',
@@ -728,62 +712,31 @@ function TaskFileRow({
   )
 }
 
-// 新建页只编排 Preload 返回的可序列化 DTO；文件选择、路径、内容和 Hash 均由 Main 掌控。
+// 新建页只负责布局、文案与门禁展示；草稿生命周期编排（惰性建草稿、快照回填、
+// busyAction 互斥、取消静默处理）集中在 features/task-create/use-task-draft。
 export function TaskCreateView(): React.JSX.Element {
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const resumeTaskId = searchParams.get('taskId')
-  const { handleApiError } = useSession()
   const { aiTaskAvailable, provider } = useAppShellContext()
-  const [name, setName] = useState('')
-  const [nameError, setNameError] = useState<string>()
-  const [task, setTask] = useState<FillTaskState | null>(null)
-  const [targetFile, setTargetFile] = useState<TaskFile>()
-  const [sourceFiles, setSourceFiles] = useState<TaskFile[]>([])
-  const [budget, setBudget] = useState<ContextBudget>()
-  const [privacyConfirmed, setPrivacyConfirmed] = useState(false)
-  const [busyAction, setBusyAction] = useState<string | undefined>(
-    resumeTaskId ? 'resume' : undefined
-  )
-  const [notice, setNotice] = useState<string>()
-  const [scopedError, setScopedError] = useState<ScopedError>()
-
-  useEffect(() => {
-    if (!resumeTaskId) return
-    let active = true
-
-    void easyfillApi.tasks
-      .get(resumeTaskId)
-      .then((restoredTask) => {
-        if (!active) return
-        const editableStatuses: FillTaskState['status'][] = [
-          'draft',
-          'failed',
-          'cancelled',
-          'checking_context'
-        ]
-        if (!editableStatuses.includes(restoredTask.status)) {
-          navigate(getTaskRoute(restoredTask.taskId, restoredTask.status), { replace: true })
-          return
-        }
-        setTask(restoredTask)
-        setName(restoredTask.name)
-        setTargetFile(restoredTask.targetFile)
-        setSourceFiles(restoredTask.sourceFiles ?? [])
-        setBudget(restoredTask.contextBudget)
-        setNotice('已恢复本地任务草稿，可从上次文件状态继续。')
-      })
-      .catch((error: unknown) => {
-        if (active) setScopedError({ scope: 'resume', error: handleApiError(error) })
-      })
-      .finally(() => {
-        if (active) setBusyAction(undefined)
-      })
-
-    return () => {
-      active = false
-    }
-  }, [handleApiError, navigate, resumeTaskId])
+  const {
+    name,
+    updateName,
+    nameError,
+    task,
+    targetFile,
+    sourceFiles,
+    budget,
+    privacyConfirmed,
+    setPrivacyConfirmed,
+    busyAction,
+    notice,
+    scopedError,
+    handleSelectTarget,
+    handleAddSources,
+    handleRemoveFile,
+    handlePrepareAndCheck,
+    handleAnalyze,
+    retryAction
+  } = useTaskDraft()
 
   const allFiles = useMemo(
     () => [targetFile, ...sourceFiles].filter((file): file is TaskFile => Boolean(file)),
@@ -804,201 +757,6 @@ export function TaskCreateView(): React.JSX.Element {
     !busyAction
   const providerId = budget?.providerId ?? task?.providerBinding.providerId ?? provider?.providerId
   const modelId = budget?.modelId ?? task?.providerBinding.modelId ?? provider?.modelId
-
-  function syncTaskSnapshot(nextTask: FillTaskState): void {
-    setTask(nextTask)
-    setTargetFile(nextTask.targetFile)
-    setSourceFiles(nextTask.sourceFiles ?? [])
-    setBudget(nextTask.contextBudget)
-  }
-
-  async function ensureDraft(): Promise<FillTaskState | undefined> {
-    if (task) return task
-    const trimmedName = name.trim()
-    if (!trimmedName) {
-      setNameError('请先输入任务名称，再选择文件')
-      return undefined
-    }
-
-    setBusyAction('draft')
-    setScopedError(undefined)
-    try {
-      const createdTask = await easyfillApi.tasks.createDraft({ name: trimmedName })
-      syncTaskSnapshot(createdTask)
-      setName(createdTask.name)
-      setNameError(undefined)
-      setNotice('草稿已安全建立；文件选择由系统窗口完成，页面不会接收本机路径。')
-      return createdTask
-    } catch (error: unknown) {
-      setScopedError({ scope: 'draft', error: handleApiError(error) })
-      return undefined
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  async function handleSelectTarget(): Promise<void> {
-    const currentTask = await ensureDraft()
-    if (!currentTask) return
-    setBusyAction('target')
-    setScopedError(undefined)
-    try {
-      const selectedFile = await easyfillApi.tasks.setTargetFile(currentTask.taskId)
-      const reused = targetFile?.contentHash === selectedFile.contentHash
-      setTargetFile(selectedFile)
-      setTask((current) =>
-        current
-          ? reused
-            ? current
-            : { ...current, status: 'draft', targetFile: selectedFile, contextBudget: undefined }
-          : current
-      )
-      if (!reused) {
-        setBudget(undefined)
-        setPrivacyConfirmed(false)
-      }
-      setNotice(
-        reused
-          ? '检测到相同目标内容，已复用当前任务中的文件，不会重复计算容量。'
-          : '目标工作簿已登记；Main 仅返回安全元数据，不向页面暴露路径。'
-      )
-    } catch (error: unknown) {
-      setScopedError({ scope: 'target', error: handleApiError(error) })
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  async function handleAddSources(): Promise<void> {
-    const currentTask = await ensureDraft()
-    if (!currentTask) return
-    setBusyAction('source')
-    setScopedError(undefined)
-    try {
-      const selectedFiles = await easyfillApi.tasks.addSourceFiles(currentTask.taskId)
-      const previousHashes = new Set(sourceFiles.map((file) => file.contentHash))
-      const additions = selectedFiles.filter((file) => !previousHashes.has(file.contentHash))
-      setSourceFiles(selectedFiles)
-      setTask((current) =>
-        current
-          ? additions.length === 0
-            ? current
-            : { ...current, status: 'draft', sourceFiles: selectedFiles, contextBudget: undefined }
-          : current
-      )
-      if (additions.length > 0) {
-        setBudget(undefined)
-        setPrivacyConfirmed(false)
-        setNotice(`已加入 ${additions.length} 份来源材料；全部材料将作为不可拆分集合检查容量。`)
-      } else {
-        setNotice('所选内容已存在，已按内容 Hash 复用，未重复加入或累计容量。')
-      }
-    } catch (error: unknown) {
-      setScopedError({ scope: 'source', error: handleApiError(error) })
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  async function handleRemoveFile(file: TaskFile): Promise<void> {
-    if (!task) return
-    setBusyAction(`remove:${file.id}`)
-    setScopedError(undefined)
-    try {
-      await easyfillApi.tasks.removeTaskFile(task.taskId, file.id)
-      const nextTarget = file.role === 'target_workbook' ? undefined : targetFile
-      const nextSources = sourceFiles.filter((source) => source.id !== file.id)
-      setTargetFile(nextTarget)
-      setSourceFiles(nextSources)
-      setBudget(undefined)
-      setPrivacyConfirmed(false)
-      setTask({
-        ...task,
-        status: 'draft',
-        targetFile: nextTarget,
-        sourceFiles: nextSources,
-        contextBudget: undefined,
-        decisions: [],
-        error: undefined
-      })
-      setNotice(`已移除“${file.fileName}”；容量结果已失效，需要重新准备并检查。`)
-    } catch (error: unknown) {
-      setScopedError({ scope: 'files', error: handleApiError(error) })
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  async function checkCapacity(taskId: string): Promise<void> {
-    setBusyAction('capacity')
-    setScopedError(undefined)
-    try {
-      const nextBudget = await easyfillApi.tasks.checkCapacity(taskId)
-      setBudget(nextBudget)
-      setTask((current) => (current ? { ...current, contextBudget: nextBudget } : current))
-      setNotice(
-        nextBudget.status === 'fits'
-          ? '容量检查通过；确认完整发送范围后即可开始分析。'
-          : '容量未通过。请移除或替换材料后重新检查，系统不会摘要、截断或部分提交。'
-      )
-    } catch (error: unknown) {
-      setScopedError({ scope: 'capacity', error: handleApiError(error) })
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  async function handlePrepareAndCheck(): Promise<void> {
-    if (!task || !targetFile || sourceFiles.length === 0) return
-    setBusyAction('prepare')
-    setScopedError(undefined)
-    try {
-      const preparedTask = await easyfillApi.tasks.prepareFiles(task.taskId)
-      syncTaskSnapshot(preparedTask)
-      const failedFiles = [preparedTask.targetFile, ...(preparedTask.sourceFiles ?? [])].filter(
-        (file) => file?.status === 'failed'
-      )
-      if (failedFiles.length > 0 || preparedTask.status === 'failed') {
-        if (preparedTask.error) {
-          setScopedError({ scope: 'files', error: preparedTask.error })
-        }
-        setNotice('至少一份文件未准备完成；整批分析已阻止，请就地重试或移除失败材料。')
-        setBusyAction(undefined)
-        return
-      }
-      await checkCapacity(preparedTask.taskId)
-    } catch (error: unknown) {
-      setScopedError({ scope: 'files', error: handleApiError(error) })
-      setBusyAction(undefined)
-    }
-  }
-
-  async function handleAnalyze(): Promise<void> {
-    if (!task || !canAnalyze) return
-    setBusyAction('analysis')
-    setScopedError(undefined)
-    try {
-      const analyzedTask = await easyfillApi.tasks.analyze(task.taskId)
-      navigate(getTaskRoute(analyzedTask.taskId, analyzedTask.status))
-    } catch (error: unknown) {
-      setScopedError({ scope: 'analysis', error: handleApiError(error) })
-    } finally {
-      setBusyAction(undefined)
-    }
-  }
-
-  const retryAction =
-    scopedError?.scope === 'target'
-      ? () => void handleSelectTarget()
-      : scopedError?.scope === 'source'
-        ? () => void handleAddSources()
-        : scopedError?.scope === 'files'
-          ? () => void handlePrepareAndCheck()
-          : scopedError?.scope === 'capacity' && task
-            ? () => void checkCapacity(task.taskId)
-            : scopedError?.scope === 'analysis'
-              ? () => void handleAnalyze()
-              : undefined
 
   const gateMessage = !targetFile
     ? '先选择一张非空 .xlsx 目标表'
@@ -1057,10 +815,7 @@ export function TaskCreateView(): React.JSX.Element {
               required
               maxLength={80}
               disabled={Boolean(task) || busyAction === 'resume'}
-              onChange={(event) => {
-                setName(event.target.value)
-                if (event.target.value.trim()) setNameError(undefined)
-              }}
+              onChange={(event) => updateName(event.target.value)}
             />
             {scopedError?.scope === 'draft' ? (
               <div className="task-create__error">

@@ -6,6 +6,7 @@ import { runMigrations } from '../migrations/migrator'
 import {
   deleteTaskFile,
   getTaskFiles,
+  getTaskFilePathRef,
   insertTaskFile,
   listSourceFileIds,
   updateTaskFile
@@ -238,5 +239,21 @@ describe('deleteTaskFile', () => {
     insertTaskFile(db, makeSource('task-2', 'S-01'), 'tasks/task-2/files/file-S-01.pdf')
     expect(deleteTaskFile(db, 'task-1', 'file-S-01')).toBe(false)
     expect(getTaskFiles(db, 'task-2')).toHaveLength(1)
+  })
+})
+
+describe('getTaskFilePathRef', () => {
+  it('按文件行回查 path_ref；不存在或已删除返回 null', () => {
+    insertTaskRow('task-pathref')
+    insertTaskFile(db, makeTarget('task-pathref'), 'tasks/task-pathref/files/copy-1.xlsx')
+
+    expect(getTaskFilePathRef(db, 'task-pathref', 'file-target-1')).toBe(
+      'tasks/task-pathref/files/copy-1.xlsx'
+    )
+    // 跨任务作用域隔离：其他任务的同 ID 文件不可见。
+    expect(getTaskFilePathRef(db, 'task-other', 'file-target-1')).toBeNull()
+    // 行删除后引用无从回查（服务层必须在删除行前捕获）。
+    deleteTaskFile(db, 'task-pathref', 'file-target-1')
+    expect(getTaskFilePathRef(db, 'task-pathref', 'file-target-1')).toBeNull()
   })
 })

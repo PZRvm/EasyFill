@@ -1,0 +1,1167 @@
+import { createHash, randomUUID } from 'node:crypto'
+import type Database from 'better-sqlite3'
+import { statSync } from 'node:fs'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { basename, dirname, posix } from 'node:path'
+import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
+import type { ProviderDescriptor } from '@shared/contracts/provider'
+import type { AppSettings } from '@shared/contracts/settings'
+import type { StartupCheckResult } from '@shared/contracts/startup'
+import type { SystemDiagnostics } from '@shared/contracts/system'
+import type {
+  ContextBudget,
+  CreateTaskDraftInput,
+  FillTaskState,
+  ReviewInput,
+  TaskFile,
+  TaskStatus
+} from '@shared/contracts/task'
+import { createEasyFillError, type EasyFillError } from '@shared/errors'
+import { closeDatabase, openDatabase } from '../database'
+import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
+import {
+  MISSING_TARGET_FILE_NAME,
+  createTask,
+  deleteTaskById,
+  deriveFillReport,
+  getTaskById,
+  listTasksByOwner,
+  loadAggregate,
+  saveAggregate
+} from '../database/repositories/task-repository'
+import type {
+  ArtifactStorageFact,
+  SaveAggregateOptions,
+  TaskRecord
+} from '../database/repositories/task-repository'
+import { getTaskFiles, getTaskFilePathRef } from '../database/repositories/task-file-repository'
+import {
+  appendTaskEvent,
+  getArtifactPathRef,
+  listTaskArtifacts,
+  listTaskEvents
+} from '../database/repositories/task-record-repository'
+import { mockProvider, mockSession, mockSettings } from '../mocks/mock-fixtures'
+import {
+  analysisFailureForScenario,
+  applyAnalysisFailure,
+  applyFileCollectionChanged,
+  buildDecisions,
+  buildFormSchema,
+  completedAnalysisSteps,
+  computeCapacityOutcome,
+  computeFileSetHash,
+  deriveDraftTaskState,
+  initialAnalysisSteps,
+  retryableForErrorCode,
+  reviewStatusFor,
+  stepsAt,
+  stepsForReviewPhase,
+  unknownBudget,
+  validationIssuesFor
+} from './analysis-mock-engine'
+import type { MockScenario } from './analysis-mock-engine'
+import {
+  SOURCE_FILE_WHITELIST,
+  TARGET_WORKBOOK_WHITELIST,
+  createTaskFileStore
+} from './task-file-store'
+import type { TaskFileStore } from './task-file-store'
+
+// EasyFill 核心服务（阶段 2 步骤 6）：任务域从内存 Mock 切换为真实 SQLite 仓储 +
+// 任务文件存储 + 分析 Mock 引擎。SQLite 是任务数据唯一事实来源——本类不持有任何
+// 任务内存态字段，每次状态推进都是"load → 引擎计算 → saveAggregate → 读回"；
+// 文件选择走真实系统对话框，取消返回 FILE_SELECTION_CANCELLED 且不写任何行。
+//
+// IPC 边界零变化：方法名、入参与出参与退役前的内存 Mock 服务完全一致；文件/对话框
+// 相关方法因真实 I/O 改为 async（IPC Handler 本就 await action，Renderer 无感知）。
+//
+// 内存态边界（仅允许三类）：session（鉴权 Mock 至阶段 4）、settings（真实化在
+// 步骤 9）、scenario（场景开关）。任务与资料库数据一律查库。
+
+/** 打开对话框选项（与 electron OpenDialogOptions 的交集，properties 只取打开语义）。 */
+export interface EasyFillOpenDialogOptions {
+  title?: string
+  filters?: Array<{ name: string; extensions: string[] }>
+  properties?: Array<'openFile' | 'multiSelections'>
+}
+
+/** 保存对话框选项（与 electron SaveDialogOptions 的交集）。 */
+export interface EasyFillSaveDialogOptions {
+  title?: string
+  defaultPath?: string
+}
+
+/** 对话框适配器：生产使用 electron.dialog，单测注入桩以覆盖取消与选中路径。 */
+export interface EasyFillDialogs {
+  showOpenDialog(
+    options: EasyFillOpenDialogOptions
+  ): Promise<{ canceled: boolean; filePaths: string[] }>
+  showSaveDialog(
+    options: EasyFillSaveDialogOptions
+  ): Promise<{ canceled: boolean; filePath?: string }>
+}
+
+export interface EasyFillServiceOptions {
+  /** SQLite 数据库文件绝对路径（服务负责打开与关闭）。 */
+  dbPath: string
+  /** 任务文件存储根目录（任务目录布局为 <tasksRootDir>/tasks/<taskId>/）。 */
+  tasksRootDir: string
+  scenario?: MockScenario
+  dialogs?: EasyFillDialogs
+}
+
+/** 一次性文件读取失败注入的 task_event 标记（替代 mock 时代的内存去重集合）。 */
+const FILE_READ_FAILURE_EVENT = 'mock_file_read_failure_injected'
+
+/** 单个任务文件物理副本清理失败的审计事件类型。 */
+const FILE_CLEANUP_FAILED_EVENT = 'task_file_cleanup_failed'
+
+function clone<T>(value: T): T {
+  return structuredClone(value)
+}
+
+function taskError(code: string, message: string, retryable: boolean): EasyFillError {
+  return createEasyFillError(code, message, retryable)
+}
+
+function nowIso(): string {
+  return new Date().toISOString()
+}
+
+function collectTaskFiles(state: FillTaskState): TaskFile[] {
+  return [state.targetFile, ...(state.sourceFiles ?? [])].filter((file): file is TaskFile =>
+    Boolean(file)
+  )
+}
+
+/**
+ * 未读取文件内容前的确定性容量占位估算（每 8 字节 1 单位，至少 1）。
+ * 真实估算依赖阶段 3 的内容读取；此处仅保证 DTO 字段稳定可展示。
+ */
+function estimateInputUnits(sizeBytes: number): number {
+  return Math.max(1, Math.ceil(sizeBytes / 8))
+}
+
+function cancelledSelectionError(): EasyFillError {
+  return taskError('FILE_SELECTION_CANCELLED', '已取消文件选择', false)
+}
+
+function whitelistFilter(
+  name: string,
+  whitelist: Readonly<Record<string, string>>
+): { name: string; extensions: string[] } {
+  return { name, extensions: Object.keys(whitelist).map((ext) => ext.replace(/^\./, '')) }
+}
+
+function appendActivity(
+  state: FillTaskState,
+  action: NonNullable<FillTaskState['activities']>[number]['action'],
+  summary: string,
+  fieldId: string | undefined,
+  now: string
+): FillTaskState {
+  const activities = [
+    ...(state.activities ?? []),
+    {
+      activityId: `${state.taskId}-activity-${(state.activities?.length ?? 0) + 1}`,
+      action,
+      summary,
+      // 可选字段仅在有值时写入键，保证与契约缺省形状一致。
+      ...(fieldId ? { fieldId } : {}),
+      createdAt: now
+    }
+  ]
+  return { ...state, activities }
+}
+
+/** 仓储读回后还原 mock 语义的 error.retryable（任务级与文件级）。 */
+function repairStateFidelity(state: FillTaskState): FillTaskState {
+  if (state.error) {
+    state.error = { ...state.error, retryable: retryableForErrorCode(state.error.code) }
+  }
+  for (const file of collectTaskFiles(state)) {
+    if (file.error)
+      file.error = { ...file.error, retryable: retryableForErrorCode(file.error.code) }
+  }
+  return state
+}
+
+export class EasyFillService {
+  private readonly db: Database.Database
+  private readonly store: TaskFileStore
+  private readonly scenario: MockScenario
+  private readonly injectedDialogs?: EasyFillDialogs
+  private readonly dbPath: string
+  // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
+  private session: Session | null = null
+  private settings: AppSettings = clone(mockSettings)
+  private closed = false
+
+  constructor(options: EasyFillServiceOptions) {
+    this.scenario = options.scenario ?? 'success'
+    this.injectedDialogs = options.dialogs
+    this.dbPath = options.dbPath
+    // 服务自己打开数据库并执行迁移；close() 统一关闭连接。
+    // 重启持久化测试依赖"同一路径先后构造两次服务"验证跨实例可见性。
+    this.db = openDatabase(options.dbPath)
+    this.store = createTaskFileStore(options.tasksRootDir)
+  }
+
+  /** 幂等关闭数据库连接（应用 before-quit 时调用）。 */
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    closeDatabase(this.db)
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw taskError('INTERNAL_ERROR', '服务已关闭，不能再处理请求', false)
+    }
+  }
+
+  // ===== 启动检查 / 会话（Mock 语义迁移；startup 真实化在步骤 9）=====
+
+  checkStartup(): StartupCheckResult {
+    this.assertOpen()
+    const localFailed = this.scenario === 'local_startup_failure'
+    const remoteDegraded = ['ai_timeout', 'provider_rejected'].includes(this.scenario)
+    return {
+      services: [
+        {
+          id: 'app-data',
+          label: '应用数据目录',
+          status: localFailed ? 'failed' : 'ready',
+          message: localFailed ? '无法访问应用数据目录，请检查系统权限' : '本地数据目录已准备'
+        },
+        {
+          id: 'local-service',
+          label: '任务文件服务',
+          status: localFailed ? 'failed' : 'ready',
+          message: localFailed ? '任务服务初始化失败' : '任务附件与状态服务可用'
+        },
+        {
+          // Shared 枚举仍保留旧 ID；展示文案已改为本阶段实际客户端能力。
+          id: 'search-index',
+          label: '客户端能力',
+          status: localFailed ? 'failed' : 'ready',
+          message: localFailed ? '客户端能力检查未通过' : '容量检查与结构化校验可用'
+        },
+        {
+          id: 'remote-provider',
+          label: 'Flask / AI 服务',
+          status: remoteDegraded ? 'degraded' : 'ready',
+          message: remoteDegraded ? 'Mock Provider 暂不可用' : 'Mock Provider 连接正常'
+        }
+      ],
+      canContinue: !localFailed,
+      checkedAt: nowIso()
+    }
+  }
+
+  register(input: RegisterInput): Session {
+    this.assertOpen()
+    this.session = {
+      ...clone(mockSession),
+      user: { ...clone(mockSession.user), account: input.account, displayName: input.displayName }
+    }
+    return clone(this.session)
+  }
+
+  login(input: LoginInput): Session {
+    this.assertOpen()
+    if (this.scenario === 'auth_service_unavailable') {
+      throw taskError('AUTH_SERVICE_UNAVAILABLE', '登录服务暂时不可用，请检查连接后重试', true)
+    }
+    if (input.account === 'invalid@easyfill.local') {
+      throw taskError('AUTH_INVALID_CREDENTIALS', '账号或密码错误', false)
+    }
+    this.session = {
+      ...clone(mockSession),
+      user: { ...clone(mockSession.user), account: input.account }
+    }
+    return clone(this.session)
+  }
+
+  logout(): void {
+    this.assertOpen()
+    this.session = null
+  }
+
+  getSession(): Session | null {
+    this.assertOpen()
+    this.assertSessionScenario()
+    return this.session ? clone(this.session) : null
+  }
+
+  clearSession(): void {
+    this.assertOpen()
+    this.session = null
+  }
+
+  /**
+   * 会话断言（公开方法）：任务域方法入口与 LibraryService 共用，
+   * 未登录统一 AUTH_REQUIRED，token_expired 场景清理会话并抛 AUTH_TOKEN_EXPIRED。
+   */
+  assertSession(): Session {
+    this.assertOpen()
+    this.assertSessionScenario()
+    if (!this.session) throw taskError('AUTH_REQUIRED', '请先登录后继续操作', false)
+    return this.session
+  }
+
+  private assertSessionScenario(): void {
+    if (this.scenario === 'token_expired') {
+      this.session = null
+      throw taskError('AUTH_TOKEN_EXPIRED', '登录状态已过期，请重新登录', false)
+    }
+  }
+
+  // ===== 任务域：读取与草稿 =====
+
+  createTaskDraft(input: CreateTaskDraftInput): FillTaskState {
+    const session = this.assertSession()
+    // 草稿只落 fill_task 行（无版本行）；FillTaskState 由读取路径按引擎默认值派生，
+    // 避免"draft 无版本行"与聚合"保存完成即可完整恢复"约束的冲突。
+    const taskId = this.nextTaskId(session.user.id)
+    createTask(this.db, { taskId, ownerLocalId: session.user.id, name: input.name })
+    return clone(this.loadTaskState(taskId))
+  }
+
+  listTasks(): FillTaskState[] {
+    const session = this.assertSession()
+    return listTasksByOwner(this.db, session.user.id).map((record) =>
+      clone(this.assembleTaskState(record))
+    )
+  }
+
+  getTask(taskId: string): FillTaskState {
+    this.assertSession()
+    return clone(this.loadTaskState(taskId))
+  }
+
+  // ===== 任务域：真实文件选择 =====
+
+  async setTargetFile(taskId: string): Promise<TaskFile> {
+    this.assertSession()
+    const record = getTaskById(this.db, taskId)
+    this.assertFileCollectionEditable(record.status)
+
+    const picked = await (
+      await this.resolveDialogs()
+    ).showOpenDialog({
+      title: '选择目标工作簿',
+      filters: [whitelistFilter('Excel 工作簿', TARGET_WORKBOOK_WHITELIST)],
+      properties: ['openFile']
+    })
+    if (picked.canceled || picked.filePaths.length === 0) {
+      // 用户取消：不写任何行、不复制任何文件（契约约定的静默错误）。
+      throw cancelledSelectionError()
+    }
+    const sourcePath = picked.filePaths[0]
+    const copy = await this.store.copyIntoTask(taskId, sourcePath, 'target_workbook')
+
+    const current = this.loadTaskState(taskId)
+    if (current.targetFile && current.targetFile.contentHash === copy.contentHash) {
+      // 相同内容复用：清理刚复制的冗余副本，返回既有行（对齐 mock：不递增版本）。
+      await this.store.removeFile(copy.pathRef)
+      return clone(current.targetFile)
+    }
+
+    // 文件行 id 全任务递增（与来源同一序列）：替换目标表时旧行走删除、新行走插入，
+    // 拷贝期事实（hash/pathRef/大小）绝不会被原地覆盖（仓储的文件身份不可变约束）。
+    const file: TaskFile = {
+      id: `${taskId}-file-${this.nextFileSequence(current)}`,
+      taskId,
+      role: 'target_workbook',
+      fileName: basename(sourcePath),
+      extension: copy.extension,
+      mimeType: copy.mimeType,
+      sizeBytes: copy.sizeBytes,
+      contentHash: copy.contentHash,
+      status: 'pending',
+      estimatedInputUnits: estimateInputUnits(copy.sizeBytes)
+    }
+    const next = applyFileCollectionChanged(
+      { ...current, targetFile: file, originalFileName: file.fileName },
+      nowIso()
+    )
+    // 替换目标表前先捕获旧副本位置（聚合保存删除旧行后无法回查）。
+    const replacedTargetPathRef = current.targetFile
+      ? getTaskFilePathRef(this.db, taskId, current.targetFile.id)
+      : null
+    this.saveTaskState(next, new Map([[file.id, copy.pathRef]]))
+    // 被替换的旧目标副本不再被任何行引用，尽力清理（失败仅记录事件）。
+    if (replacedTargetPathRef) await this.removePhysicalCopies(taskId, [replacedTargetPathRef])
+    return clone(file)
+  }
+
+  async addSourceFiles(taskId: string): Promise<TaskFile[]> {
+    this.assertSession()
+    const record = getTaskById(this.db, taskId)
+    this.assertFileCollectionEditable(record.status)
+
+    const picked = await (
+      await this.resolveDialogs()
+    ).showOpenDialog({
+      title: '添加来源材料',
+      filters: [whitelistFilter('来源材料', SOURCE_FILE_WHITELIST)],
+      properties: ['openFile', 'multiSelections']
+    })
+    if (picked.canceled || picked.filePaths.length === 0) {
+      throw cancelledSelectionError()
+    }
+
+    const current = this.loadTaskState(taskId)
+    const existingHashes = new Set((current.sourceFiles ?? []).map((file) => file.contentHash))
+    const newFileRefs = new Map<string, string>()
+    const additions: TaskFile[] = []
+    let fileSeq = this.nextFileSequence(current)
+    let sourceSeq = this.nextSourceSequence(current)
+    for (const sourcePath of picked.filePaths) {
+      const copy = await this.store.copyIntoTask(taskId, sourcePath, 'source')
+      if (existingHashes.has(copy.contentHash)) {
+        // 重复内容即时清理副本并跳过：按内容 Hash 复用，容量不会二次累计。
+        await this.store.removeFile(copy.pathRef)
+        continue
+      }
+      existingHashes.add(copy.contentHash)
+      const file: TaskFile = {
+        id: `${taskId}-file-${fileSeq}`,
+        taskId,
+        role: 'source',
+        sourceId: `source-${sourceSeq}`,
+        fileName: basename(sourcePath),
+        extension: copy.extension,
+        mimeType: copy.mimeType,
+        sizeBytes: copy.sizeBytes,
+        contentHash: copy.contentHash,
+        status: 'pending',
+        estimatedInputUnits: estimateInputUnits(copy.sizeBytes)
+      }
+      fileSeq += 1
+      sourceSeq += 1
+      additions.push(file)
+      newFileRefs.set(file.id, copy.pathRef)
+    }
+
+    if (additions.length === 0) {
+      // 所选内容全部重复：返回复用后的唯一集合，不递增版本（对齐 mock）。
+      return clone(current.sourceFiles ?? [])
+    }
+    const next = applyFileCollectionChanged(
+      { ...current, sourceFiles: [...(current.sourceFiles ?? []), ...additions] },
+      nowIso()
+    )
+    this.saveTaskState(next, newFileRefs)
+    return clone(next.sourceFiles ?? [])
+  }
+
+  async removeTaskFile(taskId: string, taskFileId: string): Promise<void> {
+    this.assertSession()
+    const record = getTaskById(this.db, taskId)
+    this.assertFileCollectionEditable(record.status)
+
+    // 行删除前回查物理副本位置：聚合保存会删除文件行，行没了就无法定位副本。
+    const capturedPathRef = getTaskFilePathRef(this.db, taskId, taskFileId)
+    const current = this.loadTaskState(taskId)
+    if (current.targetFile?.id === taskFileId) {
+      // 移除目标表：回退占位文案（对齐 mock），版本 +1 并清空结果域。
+      const next = applyFileCollectionChanged(
+        { ...current, originalFileName: MISSING_TARGET_FILE_NAME },
+        nowIso()
+      )
+      delete next.targetFile
+      this.saveTaskState(next)
+      if (capturedPathRef) await this.removePhysicalCopies(taskId, [capturedPathRef])
+      return
+    }
+    const before = current.sourceFiles?.length ?? 0
+    const kept = (current.sourceFiles ?? []).filter((file) => file.id !== taskFileId)
+    if (kept.length === before) {
+      throw taskError('TASK_FILE_NOT_FOUND', '未找到要移除的任务文件', false)
+    }
+    const next = applyFileCollectionChanged({ ...current, sourceFiles: kept }, nowIso())
+    this.saveTaskState(next)
+    if (capturedPathRef) await this.removePhysicalCopies(taskId, [capturedPathRef])
+  }
+
+  // ===== 任务域：分析推进（load → 引擎 → save → 读回）=====
+
+  async prepareTaskFiles(taskId: string): Promise<FillTaskState> {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (!current.targetFile || (current.sourceFiles?.length ?? 0) === 0) {
+      throw taskError('TASK_FILES_INCOMPLETE', '请选择一个目标工作簿和至少一个来源文件', false)
+    }
+    if (!['draft', 'failed', 'cancelled', 'preparing_files'].includes(current.status)) {
+      throw taskError('TASK_STATE_MISMATCH', '当前任务状态不能准备文件', false)
+    }
+    const now = nowIso()
+    // 基础推进：进入 preparing_files，全部文件置 ready（对齐 mock）。
+    // targetFile 已由上方的完整性校验保证存在。
+    const target = current.targetFile
+    const base: FillTaskState = {
+      ...current,
+      status: 'preparing_files',
+      progress: 12,
+      error: undefined,
+      decisions: [],
+      targetFile: { ...target, status: 'ready', error: undefined },
+      sourceFiles: (current.sourceFiles ?? []).map((file) => ({
+        ...file,
+        status: 'ready',
+        error: undefined
+      })),
+      updatedAt: now
+    }
+
+    // 一次性读取失败注入：以 task_event 为持久标记（mock 时代是内存集合），
+    // 重启与 retry 后都不会重复注入，下一次 prepare 确定性恢复。
+    if (
+      this.scenario === 'file_read_failed' &&
+      !listTaskEvents(this.db, taskId).some((event) => event.eventType === FILE_READ_FAILURE_EVENT)
+    ) {
+      const sourceFiles = [...(base.sourceFiles ?? [])]
+      const failedIndex = Math.max(0, sourceFiles.length - 1)
+      sourceFiles[failedIndex] = {
+        ...sourceFiles[failedIndex],
+        status: 'failed',
+        error: taskError('TASK_FILE_READ_FAILED', '无法读取来源文件，请移除后重试', true)
+      }
+      const failed: FillTaskState = {
+        ...base,
+        sourceFiles,
+        status: 'failed',
+        progress: 18,
+        steps: stepsAt('prepare-files', 'failed'),
+        contextBudget: unknownBudget(now),
+        error: taskError('TASK_FILE_READ_FAILED', '至少一个来源文件读取失败', true),
+        updatedAt: now
+      }
+      this.saveTaskState(failed)
+      appendTaskEvent(this.db, {
+        taskId,
+        eventType: FILE_READ_FAILURE_EVENT,
+        status: 'failed',
+        errorCode: 'TASK_FILE_READ_FAILED'
+      })
+      return clone(failed)
+    }
+
+    const prepared: FillTaskState = {
+      ...base,
+      status: 'checking_context',
+      progress: 28,
+      steps: stepsAt('check-capacity', 'running'),
+      updatedAt: now
+    }
+    // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过）。
+    const { state, fact } = await this.registerOriginalArtifact(prepared, now)
+    this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
+    return this.loadTaskState(taskId)
+  }
+
+  checkTaskCapacity(taskId: string): ContextBudget {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'checking_context') {
+      throw taskError('TASK_STATE_MISMATCH', '只有等待容量复核的任务可以检查容量', false)
+    }
+    this.assertFilesReady(current)
+    const now = nowIso()
+    const outcome = computeCapacityOutcome(this.scenario, current.sourceFiles?.length ?? 0, now)
+    const next: FillTaskState = {
+      ...current,
+      contextBudget: outcome.budget,
+      progress: outcome.progress,
+      steps: outcome.steps,
+      updatedAt: now
+    }
+    // 聚合保存会刷新活动版本行的容量事实列（容量检查不产生新版本号）。
+    this.saveTaskState(next)
+    return clone(outcome.budget)
+  }
+
+  analyzeTask(taskId: string): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'checking_context') {
+      throw taskError('TASK_STATE_MISMATCH', '只有完成容量检查的任务可以开始分析', false)
+    }
+    this.assertFilesReady(current)
+    if (current.contextBudget?.status !== 'fits') {
+      throw taskError('TASK_CONTEXT_NOT_READY', '上下文容量未通过，不能开始分析', false)
+    }
+    const now = nowIso()
+    const started: FillTaskState = {
+      ...current,
+      status: 'analyzing',
+      progress: 56,
+      steps: stepsAt('direct-analysis', 'running'),
+      error: undefined,
+      decisions: [],
+      updatedAt: now
+    }
+
+    const failure = analysisFailureForScenario(this.scenario)
+    if (failure) {
+      // 场景失败先落库（失败状态可重试），再把原始错误抛给调用方。
+      this.saveTaskState(applyAnalysisFailure(started, failure, now))
+      throw failure.error
+    }
+
+    // 决策/FormSchema 的字段 id 按版本全新生成（form_field.id 全局主键约束）。
+    const version = current.analysisVersion ?? 1
+    const decisions = buildDecisions(current.sourceFiles ?? [], version)
+    const next: FillTaskState = {
+      ...started,
+      formSchema: buildFormSchema(taskId, current.originalFileName, version),
+      decisions,
+      status: reviewStatusFor(decisions),
+      progress: 82,
+      steps: stepsForReviewPhase(),
+      updatedAt: now
+    }
+    this.saveTaskState(next)
+    return this.loadTaskState(taskId)
+  }
+
+  cancelTask(taskId: string): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (!['preparing_files', 'checking_context', 'analyzing'].includes(current.status)) {
+      throw taskError('TASK_NOT_CANCELLABLE', '当前任务状态不能取消', false)
+    }
+    const next: FillTaskState = {
+      ...current,
+      status: 'cancelled',
+      error: taskError('TASK_CANCELLED', '任务已由用户取消', true),
+      decisions: [],
+      updatedAt: nowIso()
+    }
+    this.saveTaskState(next)
+    // 直接返回刚保存的状态（retryable 为真值；读回路径按错误码还原，见 repairStateFidelity）。
+    return clone(next)
+  }
+
+  retryTask(taskId: string): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    // retryable 语义按错误码还原（fill_task 只存 code/message，见引擎错误码表）。
+    if (
+      !['failed', 'cancelled'].includes(current.status) ||
+      (current.error && !retryableForErrorCode(current.error.code))
+    ) {
+      throw taskError('TASK_NOT_RETRYABLE', '当前任务没有可重试的失败阶段', false)
+    }
+    const version = current.analysisVersion
+    const targetId = current.targetFile?.id
+    const sourceIds = (current.sourceFiles ?? []).map((file) => file.id)
+    const hasFailedFile = collectTaskFiles(current).some((file) => file.status === 'failed')
+    const now = nowIso()
+    let next: FillTaskState
+    if (hasFailedFile) {
+      // 读取失败的重试：文件回 pending、回 draft，等待用户重新 prepare。
+      next = {
+        ...current,
+        targetFile: current.targetFile
+          ? { ...current.targetFile, status: 'pending', error: undefined }
+          : undefined,
+        sourceFiles: (current.sourceFiles ?? []).map((file) => ({
+          ...file,
+          status: 'pending',
+          error: undefined
+        })),
+        status: 'draft',
+        progress: 0,
+        steps: initialAnalysisSteps(),
+        decisions: [],
+        contextBudget: undefined,
+        error: undefined,
+        updatedAt: now
+      }
+    } else {
+      next = {
+        ...current,
+        status: 'checking_context',
+        progress: 42,
+        steps: initialAnalysisSteps(),
+        decisions: [],
+        error: undefined,
+        updatedAt: now
+      }
+    }
+    this.saveTaskState(next)
+    // 防御式自检：retry 绝不能偷偷替换输入集合或 analysisVersion。
+    if (
+      next.analysisVersion !== version ||
+      next.targetFile?.id !== targetId ||
+      (next.sourceFiles ?? []).some((file, index) => file.id !== sourceIds[index])
+    ) {
+      throw taskError('TASK_RETRY_INVARIANT_BROKEN', '重试输入集合发生意外变化', false)
+    }
+    return this.loadTaskState(taskId)
+  }
+
+  submitReview(taskId: string, review: ReviewInput): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (!['awaiting_user_input', 'awaiting_confirmation'].includes(current.status)) {
+      throw taskError('TASK_STATE_MISMATCH', '当前任务状态不能保存审核内容', false)
+    }
+    const now = nowIso()
+    let next = current
+    for (const input of review.decisions) {
+      const field = next.decisions.find((decision) => decision.fieldId === input.fieldId)
+      if (!field) throw taskError('TASK_FIELD_NOT_FOUND', '未找到要审核的字段', false)
+      if (input.action === 'select_candidate') {
+        const candidate = field.candidates[input.candidateIndex ?? -1]
+        if (!candidate) throw taskError('TASK_CANDIDATE_NOT_FOUND', '候选值不存在', false)
+        field.finalValue = candidate.value
+        field.selectedCandidateIndex = input.candidateIndex
+        field.selectedAlternativeIndex = input.candidateIndex
+      } else if (input.action === 'manual_input') {
+        field.finalValue = input.value ?? ''
+        field.userModified = true
+      } else if (input.action === 'keep_empty') {
+        field.finalValue = undefined
+        field.userModified = true
+      } else {
+        field.finalValue = field.finalValue ?? field.proposedValue ?? field.candidates[0]?.value
+      }
+      field.requiresReview = false
+      next = appendActivity(
+        next,
+        'review_saved',
+        `已保存“${field.label}”的人工处理结果`,
+        field.fieldId,
+        now
+      )
+    }
+    next = {
+      ...next,
+      status: reviewStatusFor(next.decisions),
+      progress: next.decisions.some((decision) => decision.requiresReview) ? 82 : 88,
+      updatedAt: now
+    }
+    this.saveTaskState(next)
+    return this.loadTaskState(taskId)
+  }
+
+  async confirmTask(taskId: string): Promise<FillTaskState> {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'awaiting_confirmation') {
+      throw taskError('TASK_STATE_MISMATCH', '任务尚未进入最终审核状态', false)
+    }
+    const blocked = current.decisions.find(
+      (decision) =>
+        (decision.required && !decision.finalValue?.trim()) ||
+        (decision.status === 'Conflict' && !decision.finalValue?.trim())
+    )
+    if (blocked) {
+      throw taskError('TASK_REVIEW_BLOCKED', `“${blocked.label}”尚未完成，不能生成结果`, false)
+    }
+    const now = nowIso()
+    if (this.scenario === 'write_failure') {
+      const error = taskError('TASK_WRITE_FAILED', 'Mock 写入失败，原始目标文件未被修改', true)
+      this.saveTaskState({ ...current, status: 'failed', error, updatedAt: now })
+      throw error
+    }
+
+    // 产物版本 = 输出产物序列 + 1（对齐 mock：第二次生成文件名带 _v2 后缀）。
+    const storedArtifacts = listTaskArtifacts(this.db, taskId)
+    const artifactVersion =
+      storedArtifacts.filter((artifact) => artifact.artifactType === 'output_excel').length + 1
+    const suffix = artifactVersion === 1 ? '' : `_v${artifactVersion}`
+    const outputFileName = current.originalFileName.replace(/\.xlsx$/i, `_已填写${suffix}.xlsx`)
+    const reportFileName = current.originalFileName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
+
+    // 输出 xlsx 占位：复制当前版本原件字节（真实 Excel 写入属阶段 5）。
+    // 优先取原件产物的存储引用，无产物行时按目标文件行回查副本位置。
+    const originalRef =
+      this.findOriginalPathRef(taskId) ??
+      (current.targetFile
+        ? (getTaskFilePathRef(this.db, taskId, current.targetFile.id) ?? null)
+        : null)
+    if (!originalRef) {
+      throw taskError('TASK_WRITE_FAILED', '找不到可用的原件副本，无法生成结果', true)
+    }
+    const outputCopy = await this.store.copyIntoTask(
+      taskId,
+      this.store.resolve(originalRef),
+      'target_workbook'
+    )
+
+    // 校验问题（validation_failure 场景注入）与报告 JSON 落盘。
+    const issues =
+      this.scenario === 'validation_failure'
+        ? validationIssuesFor(current.analysisVersion ?? 1)
+        : []
+    const report = deriveFillReport(taskId, current.decisions, issues)
+    const reportCopy = await this.writeReportFile(taskId, JSON.stringify(report, null, 2))
+
+    const outputDto = {
+      artifactId: `${taskId}-artifact-${artifactVersion}`,
+      version: artifactVersion,
+      fileName: outputFileName,
+      createdAt: now
+    }
+    const reportDto = {
+      artifactId: `${taskId}-report-${artifactVersion}`,
+      version: artifactVersion,
+      fileName: reportFileName,
+      createdAt: now
+    }
+    let next: FillTaskState = {
+      ...current,
+      status: 'completed',
+      progress: 100,
+      steps: completedAnalysisSteps(),
+      validationIssues: issues,
+      artifacts: [...(current.artifacts ?? []), outputDto, reportDto],
+      updatedAt: now
+    }
+    delete next.error
+    next = appendActivity(
+      next,
+      'result_generated',
+      `已生成结果文件 v${artifactVersion}`,
+      undefined,
+      now
+    )
+    this.saveTaskState(next, new Map(), {
+      artifactFacts: [
+        {
+          artifactId: outputDto.artifactId,
+          pathRef: outputCopy.pathRef,
+          artifactType: 'output_excel',
+          contentHash: outputCopy.contentHash
+        },
+        {
+          artifactId: reportDto.artifactId,
+          pathRef: reportCopy.pathRef,
+          artifactType: 'report',
+          contentHash: reportCopy.contentHash
+        }
+      ]
+    })
+    return this.loadTaskState(taskId)
+  }
+
+  reopenTaskReview(taskId: string): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'completed') {
+      throw taskError('TASK_STATE_MISMATCH', '只有已完成任务可以返回审核', false)
+    }
+    const now = nowIso()
+    const next = appendActivity(
+      { ...current, status: 'awaiting_confirmation', progress: 88, updatedAt: now },
+      'review_reopened',
+      '已返回审核，下一次生成将保留为新版本',
+      undefined,
+      now
+    )
+    this.saveTaskState(next)
+    return this.loadTaskState(taskId)
+  }
+
+  async exportTask(taskId: string, artifactId: string): Promise<string> {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'completed' || !current.artifacts?.length) {
+      throw taskError('TASK_NOT_EXPORTABLE', '任务尚未完成，暂时无法导出', false)
+    }
+    // 只允许导出当前任务已登记的产物，防止跨任务或伪造产物 ID。
+    const artifact = current.artifacts.find((item) => item.artifactId === artifactId)
+    if (!artifact) throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    // 场景注入必须晚于状态与归属校验（对齐 mock）：非法产物不会被"文件被占用"掩盖。
+    if (this.scenario === 'export_failure') {
+      throw taskError('EXPORT_FILE_BUSY', '目标文件正在被占用，请关闭 Excel 后重试', true)
+    }
+    const pathRef = getArtifactPathRef(this.db, taskId, artifactId)
+    if (!pathRef) throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+
+    const picked = await (
+      await this.resolveDialogs()
+    ).showSaveDialog({
+      title: '导出产物',
+      defaultPath: artifact.fileName
+    })
+    if (picked.canceled || !picked.filePath) throw cancelledSelectionError()
+    await copyFile(this.store.resolve(pathRef), picked.filePath)
+
+    const now = nowIso()
+    const next = appendActivity(current, 'exported', `已导出 ${artifact.fileName}`, undefined, now)
+    this.saveTaskState(next)
+    // 返回非本地路径引用：保存位置由系统对话框告知用户，Renderer 不接收路径。
+    return `export://${artifactId}`
+  }
+
+  async deleteTask(taskId: string): Promise<void> {
+    this.assertSession()
+    const removed = deleteTaskById(this.db, taskId)
+    if (!removed) throw taskError('TASK_NOT_FOUND', '未找到要删除的任务', false)
+    // 行删成功才清目录；目录清理失败受控处理（不抛错）。
+    // 注意：task_event 外键随任务行级联删除，已删除任务无法再追加事件，故仅记录日志。
+    try {
+      await this.store.removeTaskDir(taskId)
+    } catch (error) {
+      console.error(`[EasyFillService] 任务目录清理失败：${taskId}`, error)
+    }
+  }
+
+  // ===== 诊断 / 设置 / Provider（Mock 语义迁移；真实化在步骤 9）=====
+
+  getDiagnostics(): SystemDiagnostics {
+    this.assertSession()
+    return {
+      databaseSizeBytes: this.databaseSizeBytes(),
+      indexStatus: this.scenario === 'local_startup_failure' ? 'failed' : 'ready',
+      indexedFileCount: 0,
+      schemaVersion: 'direct-mock-v1',
+      checkedAt: nowIso()
+    }
+  }
+
+  exportDiagnostics(): string {
+    this.assertSession()
+    return 'mock-export://easyfill-diagnostics'
+  }
+
+  getSettings(): AppSettings {
+    this.assertSession()
+    return clone(this.settings)
+  }
+
+  updateSettings(input: AppSettings): void {
+    this.assertSession()
+    this.settings = clone(input)
+  }
+
+  getProviderStatus(): ProviderDescriptor {
+    this.assertOpen()
+    const provider = clone(mockProvider)
+    if (['ai_timeout', 'provider_rejected'].includes(this.scenario)) provider.health = 'degraded'
+    if (this.scenario === 'token_expired') provider.authStatus = 'expired'
+    return provider
+  }
+
+  // ===== 内部：状态装载与保存 =====
+
+  /**
+   * 读取任务状态：行不存在抛 TASK_NOT_FOUND；已保存过聚合的任务走 loadAggregate
+   * 完整重组；纯草稿（无版本行）由行数据 + 文件行 + 引擎默认值派生 draft 态。
+   */
+  private loadTaskState(taskId: string): FillTaskState {
+    const record = getTaskById(this.db, taskId)
+    return this.assembleTaskState(record)
+  }
+
+  private assembleTaskState(record: TaskRecord): FillTaskState {
+    const state = loadAggregate(this.db, record.id)
+    if (state) return repairStateFidelity(state)
+    return deriveDraftTaskState(record, getTaskFiles(this.db, record.id))
+  }
+
+  /**
+   * 保存聚合：files 的 pathRef 只有新复制文件携带真实值；已存在行传空串占位
+   * （saveAggregate 仅对库中不存在的行读取 pathRef 走插入，已存在行走更新）。
+   * fileSetHash 始终携带——文件集合变化产生新版本行时为必需项。
+   */
+  private saveTaskState(
+    state: FillTaskState,
+    newFileRefs: ReadonlyMap<string, string> = new Map(),
+    options?: SaveAggregateOptions
+  ): void {
+    const files = collectTaskFiles(state)
+    const existingIds = new Set(getTaskFiles(this.db, state.taskId).map((file) => file.id))
+    const entries = files.map((file) => {
+      const pathRef = newFileRefs.get(file.id)
+      if (pathRef) return { file, pathRef }
+      if (existingIds.has(file.id)) return { file, pathRef: '' }
+      throw taskError('INTERNAL_ERROR', `任务文件缺少存储引用：${file.id}`, false)
+    })
+    saveAggregate(this.db, state, entries, {
+      fileSetHash: computeFileSetHash(files),
+      ...options
+    })
+  }
+
+  // ===== 内部：任务 ID / 文件序号（从已有行推导，重启安全）=====
+
+  private nextTaskId(ownerLocalId: string): string {
+    // 任务 ID 沿用 task-direct-N 形态；序号取归属下最大已用值 + 1，避免重启后主键冲突。
+    let max = 0
+    for (const record of listTasksByOwner(this.db, ownerLocalId)) {
+      const match = /^task-direct-(\d+)$/.exec(record.id)
+      if (match) max = Math.max(max, Number(match[1]))
+    }
+    return `task-direct-${max + 1}`
+  }
+
+  private nextFileSequence(state: FillTaskState): number {
+    let max = 0
+    for (const file of collectTaskFiles(state)) {
+      const match = /-file-(\d+)$/.exec(file.id)
+      if (match) max = Math.max(max, Number(match[1]))
+    }
+    return max + 1
+  }
+
+  private nextSourceSequence(state: FillTaskState): number {
+    let max = 0
+    for (const file of state.sourceFiles ?? []) {
+      const match = /^source-(\d+)$/.exec(file.sourceId ?? '')
+      if (match) max = Math.max(max, Number(match[1]))
+    }
+    return max + 1
+  }
+
+  // ===== 内部：断言辅助 =====
+
+  private assertFileCollectionEditable(status: TaskStatus): void {
+    if (!['draft', 'failed', 'cancelled', 'checking_context'].includes(status)) {
+      throw taskError('TASK_FILES_LOCKED', '分析期间不能修改任务文件集合', false)
+    }
+  }
+
+  private assertFilesReady(state: FillTaskState): void {
+    const files = collectTaskFiles(state)
+    if (
+      !state.targetFile ||
+      (state.sourceFiles?.length ?? 0) === 0 ||
+      files.some((file) => file.status !== 'ready')
+    ) {
+      throw taskError('TASK_FILES_NOT_READY', '全部任务文件必须读取成功后才能继续', false)
+    }
+  }
+
+  private databaseSizeBytes(): number {
+    // 真实库文件大小（同步读元数据以保持 getDiagnostics 同步签名；文件缺失时回落 0）。
+    try {
+      return statSync(this.dbPath).size
+    } catch {
+      return 0
+    }
+  }
+
+  // ===== 内部：对话框与物理副本 =====
+
+  private async resolveDialogs(): Promise<EasyFillDialogs> {
+    if (this.injectedDialogs) return this.injectedDialogs
+    // 生产路径：延迟加载 electron，避免单测环境（node）解析原生模块；
+    // electron 返回值的 filePaths/filePath 为可选字段，这里归一为非空数组语义。
+    const { dialog } = await import('electron')
+    return {
+      showOpenDialog: async (options) => {
+        const result = await dialog.showOpenDialog(options)
+        return { canceled: result.canceled, filePaths: result.filePaths ?? [] }
+      },
+      showSaveDialog: async (options) => {
+        const result = await dialog.showSaveDialog(options)
+        return { canceled: result.canceled, filePath: result.filePath }
+      }
+    }
+  }
+
+  /**
+   * 尽力清理已从任务文件集合移除的物理副本；失败记录 task_event，不阻断主流程。
+   *
+   * pathRef 必须在文件行被聚合保存删除**之前**回查（行删除后无从定位），
+   * 因此入参是预先捕获的相对引用列表，而非文件 DTO。
+   */
+  private async removePhysicalCopies(taskId: string, pathRefs: string[]): Promise<void> {
+    for (const pathRef of pathRefs) {
+      try {
+        await this.store.removeFile(pathRef)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        appendTaskEvent(this.db, {
+          taskId,
+          eventType: FILE_CLEANUP_FAILED_EVENT,
+          errorCode: 'TASK_FILE_CLEANUP_FAILED',
+          detail: { pathRef, message }
+        })
+      }
+    }
+  }
+
+  // ===== 内部：产物物化 =====
+
+  /**
+   * prepare 完成时登记原件产物：从目标表受控副本再复制一份专属原件
+   * （不与文件行共享引用，文件集合变化后原件仍可独立导出）。
+   * 同版本重复 prepare 幂等跳过（产物行只增不改）。
+   */
+  private async registerOriginalArtifact(
+    state: FillTaskState,
+    now: string
+  ): Promise<{ state: FillTaskState; fact?: ArtifactStorageFact }> {
+    const version = state.analysisVersion ?? 1
+    const artifactId = `${state.taskId}-original-v${version}`
+    const alreadyRegistered = listTaskArtifacts(this.db, state.taskId).some(
+      (artifact) => artifact.artifactId === artifactId
+    )
+    if (alreadyRegistered || !state.targetFile) return { state }
+
+    const targetRef = getTaskFilePathRef(this.db, state.taskId, state.targetFile.id)
+    if (!targetRef) {
+      throw taskError('TASK_FILES_NOT_READY', '找不到目标工作簿副本，无法登记原件', false)
+    }
+    const copy = await this.store.copyIntoTask(
+      state.taskId,
+      this.store.resolve(targetRef),
+      'target_workbook'
+    )
+    return {
+      state: {
+        ...state,
+        artifacts: [
+          ...(state.artifacts ?? []),
+          { artifactId, version, fileName: state.targetFile.fileName, createdAt: now }
+        ]
+      },
+      fact: {
+        artifactId,
+        pathRef: copy.pathRef,
+        artifactType: 'original_excel',
+        contentHash: copy.contentHash
+      }
+    }
+  }
+
+  /** 定位当前活动版本的原件产物引用（输出 xlsx 的字节来源）。 */
+  private findOriginalPathRef(taskId: string): string | null {
+    const activeVersion = getActiveAnalysisVersion(this.db, taskId)
+    if (!activeVersion) return null
+    const original = listTaskArtifacts(this.db, taskId).find(
+      (artifact) =>
+        artifact.artifactType === 'original_excel' &&
+        artifact.analysisVersionId === activeVersion.id
+    )
+    return original ? getArtifactPathRef(this.db, taskId, original.artifactId) : null
+  }
+
+  /**
+   * 把报告写成任务目录内的 JSON 文本文件（reports/<uuid>.json）。
+   * 说明：task-file-store 本步骤仅允许追加 removeFile，报告写入由服务层直接
+   * 落盘——路径仍经 store.resolve 的安全校验与目录约定，不越出任务目录。
+   */
+  private async writeReportFile(
+    taskId: string,
+    content: string
+  ): Promise<{ pathRef: string; contentHash: string }> {
+    const pathRef = posix.join('tasks', taskId, 'reports', `${randomUUID()}.json`)
+    const absolute = this.store.resolve(pathRef)
+    await mkdir(dirname(absolute), { recursive: true })
+    await writeFile(absolute, content, 'utf8')
+    return {
+      pathRef,
+      contentHash: createHash('sha256').update(content, 'utf8').digest('hex')
+    }
+  }
+}

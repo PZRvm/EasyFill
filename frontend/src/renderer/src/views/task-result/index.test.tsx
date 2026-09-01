@@ -163,18 +163,18 @@ describe('任务结果与产物导出', () => {
     apiMocks.tasks.export.mockResolvedValue('mock-export://task-completed-artifact-2')
     renderResultView()
 
-    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果 v2' }))
+    await user.click(await screen.findByRole('button', { name: '导出结果 v2' }))
     await waitFor(() => {
       expect(apiMocks.tasks.export).toHaveBeenCalledWith(
         'task-completed',
         'task-completed-artifact-2'
       )
     })
-    expect(await screen.findByText(/Mock 导出已准备/)).toBeInTheDocument()
-    expect(screen.getByText(/未写入真实文件/)).toBeInTheDocument()
+    expect(await screen.findByText(/导出完成/)).toBeInTheDocument()
+    expect(screen.getByText(/文件已保存到您选择的位置/)).toBeInTheDocument()
 
     await user.click(screen.getByLabelText('导出版本 v1 奖学金申请_已填写.xlsx'))
-    await user.click(screen.getByRole('button', { name: 'Mock 导出结果 v1' }))
+    await user.click(screen.getByRole('button', { name: '导出结果 v1' }))
     await waitFor(() => {
       expect(apiMocks.tasks.export).toHaveBeenCalledWith(
         'task-completed',
@@ -194,7 +194,7 @@ describe('任务结果与产物导出', () => {
       .mockResolvedValueOnce('mock-export://task-completed-artifact-2')
     renderResultView()
 
-    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果 v2' }))
+    await user.click(await screen.findByRole('button', { name: '导出结果 v2' }))
     const alert = await screen.findByRole('alert')
     expect(within(alert).getByText('产物不存在或不属于当前任务')).toBeInTheDocument()
     expect(apiMocks.tasks.export).toHaveBeenCalledTimes(1)
@@ -249,8 +249,8 @@ describe('任务结果与产物导出', () => {
     })
     renderResultView()
 
-    await user.click(await screen.findByRole('button', { name: 'Mock 导出结果 v2' }))
-    expect(await screen.findByText(/Mock 导出已准备/)).toBeInTheDocument()
+    await user.click(await screen.findByRole('button', { name: '导出结果 v2' }))
+    expect(await screen.findByText(/导出完成/)).toBeInTheDocument()
     // 等到快照刷新已执行并失败后，页面仍不应出现错误面板，旧快照继续支撑展示。
     await waitFor(() => {
       expect(apiMocks.tasks.get).toHaveBeenCalledTimes(2)

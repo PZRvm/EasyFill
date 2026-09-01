@@ -1,12 +1,39 @@
+import { join } from 'node:path'
 import { app, BrowserWindow } from 'electron'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { APPLICATION_NAME, appIcon } from './app-brand'
 import { registerIpcHandlers } from './ipc/register-handlers'
-import { MockEasyFillService, parseMockScenario } from './mocks/mock-easyfill-service'
+import { parseMockScenario } from './services/analysis-mock-engine'
+import { EasyFillService } from './services/easyfill-service'
+import { LibraryService } from './services/library-service'
 import { createMainWindow } from './windows/main-window'
 
 // 提前设置原生应用名称，使开发运行时的菜单、Dock 和任务栏也显示“易填通”。
 app.setName(APPLICATION_NAME)
+
+// 组装真实服务：数据库与任务目录都落在 userData 之下（目录约定见阶段 2 计划：
+// userData/easyfill.db 与 userData/tasks/<taskId>/），应用退出时统一关闭连接。
+function createServices(): { core: EasyFillService; library: LibraryService } | null {
+  try {
+    const userDataPath = app.getPath('userData')
+    const core = new EasyFillService({
+      dbPath: join(userDataPath, 'easyfill.db'),
+      // tasksRootDir 是文件存储根；任务目录实际布局为 <tasksRootDir>/tasks/<taskId>/。
+      tasksRootDir: userDataPath,
+      // Mock 场景只由 Main 进程环境变量选择，Renderer 无法修改或伪造场景。
+      scenario: parseMockScenario(process.env['EASYFILL_MOCK_SCENARIO'])
+    })
+    // 资料库过渡实现复用核心服务的会话断言（未登录统一 AUTH_REQUIRED）。
+    const library = new LibraryService(core)
+    return { core, library }
+  } catch (error) {
+    // 数据库初始化失败（迁移损坏、目录不可写等）时不再拉起半可用应用；
+    // startup 检查的真实化降级展示在步骤 9 落地。
+    console.error('[EasyFill] 服务初始化失败，应用退出', error)
+    app.quit()
+    return null
+  }
+}
 
 // Electron 完成初始化后再创建窗口，避免在 app ready 之前调用原生窗口能力。
 app.whenReady().then(() => {
@@ -16,10 +43,18 @@ app.whenReady().then(() => {
   // macOS 的 Dock 图标不读取 BrowserWindow.icon，开发运行时必须在应用就绪后单独设置。
   if (process.platform === 'darwin') app.dock?.setIcon(appIcon)
 
-  // Mock 场景只由 Main 进程环境变量选择，Renderer 无法修改或伪造场景。
-  const mockScenario = parseMockScenario(process.env['EASYFILL_MOCK_SCENARIO'])
-  const disposeIpcHandlers = registerIpcHandlers(new MockEasyFillService(mockScenario))
-  app.once('before-quit', disposeIpcHandlers)
+  const services = createServices()
+  if (!services) return
+
+  const disposeIpcHandlers = registerIpcHandlers(services)
+  let disposed = false
+  app.once('before-quit', () => {
+    // 幂等清理：先移除 IPC Handler，再关闭数据库连接（保证 WAL 检查点完成）。
+    if (disposed) return
+    disposed = true
+    disposeIpcHandlers()
+    services.core.close()
+  })
 
   // 开发环境允许调试快捷键，生产环境由工具包拦截刷新等危险快捷键。
   app.on('browser-window-created', (_, window) => {

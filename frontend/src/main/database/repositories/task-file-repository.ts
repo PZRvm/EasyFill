@@ -155,6 +155,23 @@ export function getTaskFiles(db: Database.Database, taskId: string): TaskFile[] 
 }
 
 /**
+ * 按文件行读取其 path_ref（Main 内部相对引用），供服务层定位待清理的物理副本。
+ *
+ * 契约 DTO 刻意剥离路径，因此删除单个副本时必须经此只读接口回查存储位置；
+ * 不存在或已删除返回 null，调用方据此跳过物理清理（行删除是唯一真相）。
+ */
+export function getTaskFilePathRef(
+  db: Database.Database,
+  taskId: string,
+  taskFileId: string
+): string | null {
+  const row = db
+    .prepare('SELECT path_ref FROM task_file WHERE id = ? AND task_id = ?')
+    .get(taskFileId, taskId) as { path_ref: string } | undefined
+  return row?.path_ref ?? null
+}
+
+/**
  * 读取任务的来源文件 source_id 集合（role = 'source'）。
  *
  * 该集合是"任务来源文件命名空间"的唯一权威定义，字段决策仓储写入前的

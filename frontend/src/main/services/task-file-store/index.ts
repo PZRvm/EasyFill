@@ -64,6 +64,8 @@ export interface TaskFileStore {
   // 把 POSIX 相对引用解析为根目录内的平台绝对路径；只做路径与安全校验，
   // 不检查文件存在性。任何穿越形态统一抛 INVALID_INPUT。
   resolve(pathRef: string): string
+  // 删除单个已登记副本（按相对引用），幂等：文件不存在时静默成功。
+  removeFile(pathRef: string): Promise<void>
   // 递归删除整个任务目录（含全部副本），幂等：目录不存在时静默成功。
   removeTaskDir(taskId: string): Promise<void>
 }
@@ -186,6 +188,13 @@ export function createTaskFileStore(rootDir: string): TaskFileStore {
     resolve(pathRef: string): string {
       assertSafePathRef(pathRef)
       return absolutePathOf(pathRef)
+    },
+
+    async removeFile(pathRef: string) {
+      // 先通过完整安全校验（拒绝穿越与绝对路径），再按解析结果删除单个副本；
+      // force 保证幂等：引用指向的文件已被清理时静默成功，不向服务层抛错。
+      assertSafePathRef(pathRef)
+      await rm(absolutePathOf(pathRef), { force: true })
     },
 
     async removeTaskDir(taskId) {
