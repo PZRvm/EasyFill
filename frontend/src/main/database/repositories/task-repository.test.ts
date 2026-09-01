@@ -1,0 +1,779 @@
+import Database from 'better-sqlite3'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { runMigrations } from '../migrations/migrator'
+import { getActiveAnalysisVersion, listAnalysisVersions } from './analysis-version-repository'
+import { getFieldDecisions } from './field-decision-repository'
+import { getFormSchema } from './form-schema-repository'
+import { getTaskFiles } from './task-file-repository'
+import {
+  createTask,
+  deleteTaskById,
+  deriveFillReport,
+  deriveOriginalFileName,
+  deriveOutputFileName,
+  deriveOutputFileRef,
+  deriveReportRef,
+  getTaskById,
+  listTasksByOwner,
+  loadAggregate,
+  saveAggregate,
+  updateTaskCore
+} from './task-repository'
+import type { ArtifactStorageFact } from './task-repository'
+import type { TaskArtifactType } from './task-record-repository'
+import type { FieldDecision, FillTaskState, TaskFile } from '@shared/contracts/task'
+import type { ValidationIssue } from '@shared/contracts/report'
+import { isEasyFillError } from '@shared/errors'
+
+// 任务聚合仓储测试：内存库 + 外键开启（与叶子仓储测试同一写法，绝不触碰真实数据目录）。
+// 重点覆盖：完整态 round-trip（派生域一律用导出的派生函数构造夹具）、
+// 单事务中途失败整体回滚、版本不可变（文件集合变化新版本 + 旧版本原样保留）、
+// 同版本全量替换、fill_task 行级 CRUD 与 load 的缺失语义。
+
+let db: Database.Database
+
+beforeEach(() => {
+  db = new Database(':memory:')
+  db.pragma('foreign_keys = ON')
+  runMigrations(db, [initialSchemaMigration])
+})
+
+afterEach(() => {
+  db.close()
+})
+
+const TASK_ID = 'task-agg'
+const NOW = '2026-09-02T03:00:00.000Z'
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+// 产物所属版本的夹具哨兵：真实 analysisVersionId 是保存时生成的 UUID，夹具无法预知，
+// 派生函数只做相等比较，因此用哨兵字符串表达"属于当前版本 / 属于旧版本"。
+const CURRENT_VERSION = 'v-current'
+const OLD_VERSION = 'v-old'
+
+function countRows(table: string): number {
+  return (db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count
+}
+
+/** 统一错误断言：EasyFillError 且 code 匹配。 */
+function expectErrorCode(thrown: unknown, code: string): void {
+  expect(isEasyFillError(thrown)).toBe(true)
+  expect((thrown as { code: string }).code).toBe(code)
+}
+
+// ---------- 夹具（派生域一律用被测模块导出的派生函数构造）----------
+
+function makeTargetFile(taskId: string): TaskFile {
+  return {
+    id: `${taskId}-target`,
+    taskId,
+    role: 'target_workbook',
+    fileName: '奖学金申请.xlsx',
+    extension: '.xlsx',
+    mimeType: XLSX_MIME,
+    sizeBytes: 12800,
+    contentHash: 'hash-target',
+    status: 'ready',
+    adapterId: 'mock-xlsx',
+    adapterVersion: '1.0.0',
+    estimatedInputUnits: 2400
+  }
+}
+
+function makeSourceFiles(taskId: string): TaskFile[] {
+  return [
+    {
+      id: `${taskId}-file-S-01`,
+      taskId,
+      role: 'source',
+      sourceId: 'S-01',
+      fileName: '个人信息.xlsx',
+      extension: '.xlsx',
+      mimeType: XLSX_MIME,
+      sizeBytes: 8640,
+      contentHash: 'hash-S-01',
+      status: 'ready',
+      adapterId: 'mock-xlsx',
+      adapterVersion: '1.0.0',
+      estimatedInputUnits: 3600
+    },
+    {
+      id: `${taskId}-file-S-02`,
+      taskId,
+      role: 'source',
+      sourceId: 'S-02',
+      fileName: '个人简历.docx',
+      extension: '.docx',
+      mimeType: DOCX_MIME,
+      sizeBytes: 84120,
+      contentHash: 'hash-S-02',
+      status: 'ready',
+      adapterId: 'mock-docx',
+      adapterVersion: '1.0.0',
+      estimatedInputUnits: 5000
+    }
+  ]
+}
+
+/** 产物夹具：携带存储类型与所属版本（结果域派生判据），DTO 视图由构建器映射。 */
+interface TypedArtifact {
+  artifactId: string
+  version: number
+  fileName: string
+  artifactType: TaskArtifactType
+  analysisVersionId: string
+  createdAt: string
+}
+
+function makeOutputArtifact(
+  taskId: string,
+  version: number,
+  analysisVersionId: string = CURRENT_VERSION
+): TypedArtifact {
+  const suffix = version === 1 ? '' : `_v${version}`
+  return {
+    artifactId: `${taskId}-artifact-${version}`,
+    version,
+    fileName: `奖学金申请_已填写${suffix}.xlsx`,
+    artifactType: 'output_excel',
+    analysisVersionId,
+    createdAt: NOW
+  }
+}
+
+/** 产物夹具 → 契约 TaskArtifact DTO 视图（剥离存储事实，与聚合读回形状一致）。 */
+function toArtifactDto(artifact: TypedArtifact): NonNullable<FillTaskState['artifacts']>[number] {
+  return {
+    artifactId: artifact.artifactId,
+    version: artifact.version,
+    fileName: artifact.fileName,
+    createdAt: artifact.createdAt
+  }
+}
+
+function factsFor(artifacts: TypedArtifact[]): ArtifactStorageFact[] {
+  return artifacts.map((artifact) => ({
+    artifactId: artifact.artifactId,
+    pathRef: `tasks/${TASK_ID}/artifacts/${artifact.artifactId}.xlsx`,
+    artifactType: artifact.artifactType,
+    contentHash: `hash-${artifact.artifactId}`
+  }))
+}
+
+function filesOf(
+  targetFile: TaskFile,
+  sourceFiles: TaskFile[]
+): Array<{ file: TaskFile; pathRef: string }> {
+  return [
+    { file: targetFile, pathRef: `tasks/${TASK_ID}/files/${targetFile.id}.xlsx` },
+    ...sourceFiles.map((file) => ({
+      file,
+      pathRef: `tasks/${TASK_ID}/files/${file.id}${file.extension}`
+    }))
+  ]
+}
+
+const COMPLETED_STEPS: FillTaskState['steps'] = [
+  { id: 'prepare-files', label: '准备任务文件', status: 'completed' },
+  { id: 'check-capacity', label: '复核上下文容量', status: 'completed' },
+  { id: 'submit-batch', label: '整批提交文件', status: 'completed' },
+  { id: 'direct-analysis', label: '执行直接模型分析', status: 'completed' },
+  { id: 'validate-output', label: '校验结构化输出', status: 'completed' },
+  { id: 'human-review', label: '等待人工处理', status: 'completed' }
+]
+
+function pendingSteps(): FillTaskState['steps'] {
+  return COMPLETED_STEPS.map((step) => ({ ...step, status: 'pending' }))
+}
+
+/** 四条决策覆盖 Confirmed（富来源）/Conflict（备选+已选）/Missing（最小）/Inferred（推断原因）。 */
+function fixtureDecisions(): FieldDecision[] {
+  return [
+    {
+      fieldId: 'field-name',
+      label: '申请人姓名',
+      required: true,
+      status: 'Confirmed',
+      candidates: [
+        {
+          value: '张明远',
+          sources: [
+            {
+              sourceId: 'S-02',
+              fileName: '个人简历.docx',
+              location: { section: '基本信息' },
+              excerpt: '姓名：张明远'
+            }
+          ],
+          confidence: 0.98
+        }
+      ],
+      proposedValue: '张明远',
+      sources: [
+        {
+          sourceId: 'S-01',
+          fileName: '个人信息.xlsx',
+          location: { sheet: '个人信息', range: 'B4' }
+        }
+      ],
+      finalValue: '张明远',
+      selectedCandidateIndex: 0,
+      userModified: false,
+      requiresReview: false
+    },
+    {
+      fieldId: 'field-phone',
+      label: '联系电话',
+      required: true,
+      status: 'Conflict',
+      candidates: [
+        {
+          value: '13800000000',
+          sources: [{ sourceId: 'S-02', fileName: '个人简历.docx', excerpt: '电话：13800000000' }]
+        },
+        {
+          value: '13900000000',
+          sources: [
+            {
+              sourceId: 'S-01',
+              fileName: '个人信息.xlsx',
+              location: { sheet: '个人信息', range: 'B8' }
+            }
+          ]
+        }
+      ],
+      alternatives: [
+        { value: '13800000000', sources: [{ sourceId: 'S-02', fileName: '个人简历.docx' }] },
+        { value: '13900000000', sources: [{ sourceId: 'S-01', fileName: '个人信息.xlsx' }] }
+      ],
+      finalValue: '13900000000',
+      selectedCandidateIndex: 1,
+      selectedAlternativeIndex: 1,
+      userModified: true,
+      requiresReview: false
+    },
+    {
+      fieldId: 'field-emergency-contact',
+      label: '紧急联系人',
+      required: true,
+      status: 'Missing',
+      candidates: [],
+      userModified: false,
+      requiresReview: true
+    },
+    {
+      fieldId: 'field-project-summary',
+      label: '项目简介',
+      required: false,
+      status: 'Inferred',
+      candidates: [
+        {
+          value: '负责智能填表工具开发。',
+          sources: [
+            { sourceId: 'S-02', fileName: '个人简历.docx', excerpt: '参与智能填表工具开发' }
+          ],
+          confidence: 0.74
+        }
+      ],
+      proposedValue: '负责智能填表工具开发。',
+      reason: '根据项目经历摘要生成',
+      finalValue: '负责智能填表工具开发。',
+      selectedCandidateIndex: 0,
+      userModified: false,
+      requiresReview: true,
+      inferenceReason: '根据项目经历摘要生成'
+    }
+  ]
+}
+
+/** 版本 4 重新完成时的决策：只引用保留下来的 S-01（S-02 已随文件集合变化删除）。 */
+function versionFourDecisions(): FieldDecision[] {
+  return [
+    {
+      fieldId: 'v4-field-name',
+      label: '申请人姓名',
+      required: true,
+      status: 'Confirmed',
+      candidates: [
+        {
+          value: '张明远',
+          sources: [
+            {
+              sourceId: 'S-01',
+              fileName: '个人信息.xlsx',
+              location: { sheet: '个人信息', range: 'B4' }
+            }
+          ],
+          confidence: 0.9
+        }
+      ],
+      proposedValue: '张明远',
+      sources: [{ sourceId: 'S-01', fileName: '个人信息.xlsx' }],
+      finalValue: '张明远',
+      selectedCandidateIndex: 0,
+      userModified: false,
+      requiresReview: false
+    },
+    {
+      fieldId: 'v4-field-emergency-contact',
+      label: '紧急联系人',
+      required: true,
+      status: 'Missing',
+      candidates: [],
+      userModified: false,
+      requiresReview: true
+    }
+  ]
+}
+
+const FIXTURE_ISSUES: ValidationIssue[] = [
+  { fieldId: 'field-phone', type: 'format', severity: 'error', message: '联系电话格式不正确' },
+  { type: 'logic', severity: 'warning', message: '请复核跨字段逻辑关系' }
+]
+
+function fixtureActivities(taskId: string): FillTaskState['activities'] {
+  return [
+    {
+      activityId: `${taskId}-activity-1`,
+      action: 'review_saved',
+      summary: '已保存“申请人姓名”的人工处理结果',
+      fieldId: 'field-name',
+      createdAt: NOW
+    },
+    {
+      activityId: `${taskId}-activity-2`,
+      action: 'result_generated',
+      summary: '已生成结果文件 v1',
+      createdAt: NOW
+    },
+    {
+      activityId: `${taskId}-activity-3`,
+      action: 'exported',
+      summary: '已导出 奖学金申请_已填写.xlsx',
+      createdAt: NOW
+    }
+  ]
+}
+
+function fixtureFormSchema(taskId: string): NonNullable<FillTaskState['formSchema']> {
+  return {
+    taskId,
+    workbookName: '奖学金申请.xlsx',
+    fields: [
+      {
+        id: 'field-name',
+        label: '申请人姓名',
+        sheet: '申请表',
+        targetRange: 'C4',
+        dataType: 'string',
+        required: true,
+        generative: false
+      },
+      {
+        id: 'field-project-summary',
+        label: '项目简介',
+        sheet: '申请表',
+        targetRange: 'B14:F18',
+        dataType: 'string',
+        required: false,
+        maxLength: 300,
+        generative: true
+      }
+    ],
+    unrecognizedRegions: [{ sheet: '封面', range: 'A1:F2', reason: '封面区域不参与识别' }]
+  }
+}
+
+const FIXTURE_BINDING = {
+  providerId: 'mock',
+  modelId: 'easyfill-direct-mock-v1',
+  adapterVersion: '1.0.0',
+  capabilityVersion: 'direct-context-v1'
+}
+
+function fitsBudget(estimatedInput: number, checkedAt: string): FillTaskState['contextBudget'] {
+  const reservedOutput = 4000
+  const safetyMargin = 3000
+  return {
+    providerId: 'mock',
+    modelId: 'easyfill-direct-mock-v1',
+    capabilityVersion: 'direct-context-v1',
+    providerLimit: 32000,
+    estimatedInput,
+    reservedOutput,
+    safetyMargin,
+    estimatedTotal: estimatedInput + reservedOutput + safetyMargin,
+    status: 'fits',
+    checkedAt,
+    blockingReasons: []
+  }
+}
+
+interface CompleteFixture {
+  state: FillTaskState
+  files: Array<{ file: TaskFile; pathRef: string }>
+  facts: ArtifactStorageFact[]
+}
+
+/** 构建完整态夹具：结果域（report/输出引用/文件名）全部经派生函数生成。 */
+function buildCompleteState(
+  taskId: string,
+  overrides: {
+    analysisVersion?: number
+    sourceFiles?: TaskFile[]
+    artifacts?: TypedArtifact[]
+  } = {}
+): CompleteFixture {
+  const targetFile = makeTargetFile(taskId)
+  const sourceFiles = overrides.sourceFiles ?? makeSourceFiles(taskId)
+  const artifacts = overrides.artifacts ?? [makeOutputArtifact(taskId, 1)]
+  const decisions = fixtureDecisions()
+  const issues = structuredClone(FIXTURE_ISSUES)
+  const state: FillTaskState = {
+    taskId,
+    userId: 'user-agg',
+    name: '2026 奖学金申请',
+    status: 'completed',
+    analysisVersion: overrides.analysisVersion ?? 3,
+    providerBinding: { ...FIXTURE_BINDING },
+    targetFile,
+    sourceFiles,
+    contextBudget: fitsBudget(11000, NOW),
+    originalFileName: deriveOriginalFileName(targetFile),
+    progress: 100,
+    steps: structuredClone(COMPLETED_STEPS),
+    formSchema: fixtureFormSchema(taskId),
+    decisions,
+    validationIssues: issues,
+    artifacts: artifacts.map((artifact) => ({
+      artifactId: artifact.artifactId,
+      version: artifact.version,
+      fileName: artifact.fileName,
+      createdAt: artifact.createdAt
+    })),
+    activities: fixtureActivities(taskId),
+    createdAt: NOW,
+    updatedAt: NOW
+  }
+  // 结果域四键联动：活动版本存在输出产物才出现（夹具产物默认属于当前版本）。
+  const outputFileRef = deriveOutputFileRef(artifacts, CURRENT_VERSION)
+  if (outputFileRef !== undefined) {
+    state.outputFileRef = outputFileRef
+    state.reportRef = deriveReportRef(taskId, artifacts, CURRENT_VERSION)
+    state.outputFileName = deriveOutputFileName(artifacts, CURRENT_VERSION)
+    state.report = deriveFillReport(taskId, decisions, issues)
+  }
+  return { state, files: filesOf(targetFile, sourceFiles), facts: factsFor(artifacts) }
+}
+
+// ---------- 用例 ----------
+
+describe('fill_task 行级 CRUD', () => {
+  it('createTask 后按 owner 可见；updateTaskCore 更新可变列；delete 后读取抛 TASK_NOT_FOUND', () => {
+    createTask(db, { taskId: 'task-row-1', ownerLocalId: 'user-a', name: '行级任务一' })
+    createTask(db, { taskId: 'task-row-2', ownerLocalId: 'user-b', name: '行级任务二' })
+
+    const listed = listTasksByOwner(db, 'user-a')
+    expect(listed.map((task) => task.id)).toEqual(['task-row-1'])
+    expect(listed[0]).toMatchObject({
+      id: 'task-row-1',
+      ownerLocalId: 'user-a',
+      name: '行级任务一',
+      status: 'draft',
+      activeAnalysisVersion: null,
+      remoteTaskId: null,
+      completedAt: null,
+      errorCode: null,
+      errorMessage: null
+    })
+
+    updateTaskCore(db, 'task-row-1', {
+      status: 'failed',
+      errorCode: 'PROVIDER_TIMEOUT',
+      errorMessage: 'AI 服务响应超时'
+    })
+    expect(getTaskById(db, 'task-row-1').status).toBe('failed')
+    expect(getTaskById(db, 'task-row-1').errorCode).toBe('PROVIDER_TIMEOUT')
+
+    // 显式传 null 表示清空列，而不是跳过。
+    updateTaskCore(db, 'task-row-1', { status: 'draft', errorCode: null, errorMessage: null })
+    expect(getTaskById(db, 'task-row-1').errorCode).toBeNull()
+
+    let missing: unknown
+    try {
+      updateTaskCore(db, 'task-404', { name: '不存在' })
+    } catch (error) {
+      missing = error
+    }
+    expectErrorCode(missing, 'TASK_NOT_FOUND')
+
+    expect(deleteTaskById(db, 'task-row-1')).toBe(true)
+    expect(deleteTaskById(db, 'task-row-1')).toBe(false)
+    let deleted: unknown
+    try {
+      getTaskById(db, 'task-row-1')
+    } catch (error) {
+      deleted = error
+    }
+    expectErrorCode(deleted, 'TASK_NOT_FOUND')
+    expect(listTasksByOwner(db, 'user-a')).toEqual([])
+  })
+})
+
+describe('saveAggregate / loadAggregate 完整往返', () => {
+  it('完整态 round-trip：文件/版本/容量/表单/决策/校验/产物/活动/报告深度相等', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+
+    saveAggregate(db, state, files, { fileSetHash: 'fileset-v3', artifactFacts: facts })
+
+    expect(loadAggregate(db, TASK_ID)).toEqual(state)
+    // 审计事件随保存追加（不属于契约 DTO，但证明保存路径完整执行）。
+    expect(countRows('task_event')).toBe(1)
+  })
+
+  it('失败任务 round-trip：error、unknown 容量上下文与失败步骤完整恢复', () => {
+    const targetFile = makeTargetFile(TASK_ID)
+    const failedSource: TaskFile = {
+      ...makeSourceFiles(TASK_ID)[1],
+      status: 'failed',
+      error: {
+        code: 'TASK_FILE_READ_FAILED',
+        message: '无法读取来源文件，请移除后重试',
+        retryable: false
+      }
+    }
+    const state: FillTaskState = {
+      taskId: TASK_ID,
+      userId: 'user-agg',
+      name: '文件读取失败场景',
+      status: 'failed',
+      analysisVersion: 3,
+      providerBinding: { ...FIXTURE_BINDING },
+      targetFile,
+      sourceFiles: [failedSource],
+      contextBudget: {
+        providerId: 'mock',
+        modelId: 'easyfill-direct-mock-v1',
+        capabilityVersion: 'direct-context-v1',
+        providerLimit: 32000,
+        estimatedInput: 0,
+        reservedOutput: 4000,
+        safetyMargin: 3000,
+        estimatedTotal: 7000,
+        status: 'unknown',
+        checkedAt: NOW,
+        blockingReasons: ['尚未取得可确认的完整文件容量']
+      },
+      originalFileName: deriveOriginalFileName(targetFile),
+      progress: 18,
+      steps: [
+        { id: 'prepare-files', label: '准备任务文件', status: 'failed' },
+        { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
+        { id: 'submit-batch', label: '整批提交文件', status: 'pending' },
+        { id: 'direct-analysis', label: '执行直接模型分析', status: 'pending' },
+        { id: 'validate-output', label: '校验结构化输出', status: 'pending' },
+        { id: 'human-review', label: '等待人工处理', status: 'pending' }
+      ],
+      decisions: [],
+      validationIssues: [],
+      error: {
+        code: 'TASK_FILE_READ_FAILED',
+        message: '至少一个来源文件读取失败',
+        retryable: false
+      },
+      createdAt: NOW,
+      updatedAt: NOW
+    }
+
+    saveAggregate(db, state, filesOf(targetFile, [failedSource]), { fileSetHash: 'fileset-v3' })
+
+    expect(loadAggregate(db, TASK_ID)).toEqual(state)
+  })
+
+  it('同一版本重复保存：决策与容量事实按最新状态全量替换，版本行不新增', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+    saveAggregate(db, state, files, { fileSetHash: 'fileset-v3', artifactFacts: facts })
+
+    const updatedDecisions = structuredClone(state.decisions)
+    updatedDecisions[0].finalValue = '李四'
+    updatedDecisions[0].userModified = true
+    const state2: FillTaskState = {
+      ...state,
+      contextBudget: fitsBudget(12000, NOW),
+      decisions: updatedDecisions,
+      // 报告是派生域：决策变化后必须用同一派生函数重建。
+      report: deriveFillReport(TASK_ID, updatedDecisions, state.validationIssues),
+      updatedAt: '2026-09-02T04:00:00.000Z'
+    }
+
+    // 版本行已存在（无需 fileSetHash）、产物均已登记（无需 facts）。
+    saveAggregate(db, state2, files)
+
+    expect(loadAggregate(db, TASK_ID)).toEqual(state2)
+    expect(listAnalysisVersions(db, TASK_ID)).toHaveLength(1)
+  })
+})
+
+describe('聚合保存的事务边界', () => {
+  it('双目标表在聚合保存中被拒：事务回滚且 fill_task 不留半写', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+    const secondTarget: TaskFile = {
+      ...makeTargetFile(TASK_ID),
+      id: `${TASK_ID}-target-2`,
+      contentHash: 'hash-target-2'
+    }
+    const badFiles = [...files, { file: secondTarget, pathRef: `tasks/${TASK_ID}/t2.xlsx` }]
+
+    let thrown: unknown
+    try {
+      saveAggregate(db, state, badFiles, { fileSetHash: 'fileset-v3', artifactFacts: facts })
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toMatch(/UNIQUE constraint failed/)
+
+    // 任务行在文件写入之前已插入，必须随事务一并回滚。
+    let missing: unknown
+    try {
+      getTaskById(db, TASK_ID)
+    } catch (error) {
+      missing = error
+    }
+    expectErrorCode(missing, 'TASK_NOT_FOUND')
+    expect(countRows('fill_task')).toBe(0)
+    expect(countRows('task_file')).toBe(0)
+  })
+
+  it('聚合保存中途失败（决策引用越界 source_id）整体回滚，任何表无残留', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+    const badDecisions = structuredClone(state.decisions)
+    badDecisions[0].sources = [{ sourceId: 'S-404', fileName: '越界来源.pdf' }]
+    const badState: FillTaskState = { ...state, decisions: badDecisions }
+
+    let thrown: unknown
+    try {
+      saveAggregate(db, badState, files, { fileSetHash: 'fileset-v3', artifactFacts: facts })
+    } catch (error) {
+      thrown = error
+    }
+    expectErrorCode(thrown, 'INVALID_INPUT')
+    expect((thrown as { message: string }).message).toContain('S-404')
+
+    const taskTables = [
+      'fill_task',
+      'task_file',
+      'analysis_version',
+      'form_schema',
+      'form_field',
+      'field_decision',
+      'field_candidate',
+      'source_reference',
+      'user_action',
+      'validation_issue',
+      'task_artifact',
+      'task_event'
+    ]
+    for (const table of taskTables) {
+      expect(countRows(table)).toBe(0)
+    }
+  })
+})
+
+describe('版本不可变与文件集合变化', () => {
+  it('删除一个来源 + 版本 +1：旧版本/表单/决策原样保留，新版本生成且可再次完成', () => {
+    const first = buildCompleteState(TASK_ID)
+    saveAggregate(db, first.state, first.files, {
+      fileSetHash: 'fileset-v3',
+      artifactFacts: first.facts
+    })
+
+    // 旧版本快照：后续保存必须逐字段一致。
+    const [v3Row] = listAnalysisVersions(db, TASK_ID)
+    const v3Decisions = getFieldDecisions(db, v3Row.id)
+    const v3Schema = getFormSchema(db, v3Row.id)
+
+    // 版本 +1（对齐 markFileCollectionChanged）：决策/表单/容量/校验/结果域清空，
+    // 历史产物保留（所属版本仍是旧版本）。
+    const targetFile = makeTargetFile(TASK_ID)
+    const keptSource = makeSourceFiles(TASK_ID)[0]
+    const historicalArtifact = makeOutputArtifact(TASK_ID, 1, OLD_VERSION)
+    const bumped: FillTaskState = {
+      taskId: TASK_ID,
+      userId: 'user-agg',
+      name: '2026 奖学金申请',
+      status: 'draft',
+      analysisVersion: 4,
+      providerBinding: { ...FIXTURE_BINDING },
+      targetFile,
+      sourceFiles: [keptSource],
+      originalFileName: deriveOriginalFileName(targetFile),
+      progress: 0,
+      steps: pendingSteps(),
+      decisions: [],
+      validationIssues: [],
+      artifacts: [toArtifactDto(historicalArtifact)],
+      activities: fixtureActivities(TASK_ID),
+      createdAt: NOW,
+      updatedAt: '2026-09-02T05:00:00.000Z'
+    }
+    saveAggregate(db, bumped, filesOf(targetFile, [keptSource]), { fileSetHash: 'fileset-v4' })
+    // 结果域随版本切换消失：旧产物只作历史，不再派生 report/输出引用。
+    expect(loadAggregate(db, TASK_ID)).toEqual(bumped)
+
+    // 版本 4 重新完成：决策只引用保留的 S-01，新产物挂到当前版本，结果域恢复。
+    // form_field.id 直接使用契约字段 id 且为全局主键：新版本表单字段必须携带新 id。
+    const v4Schema = fixtureFormSchema(TASK_ID)
+    v4Schema.fields = v4Schema.fields.map((field) => ({ ...field, id: `v4-${field.id}` }))
+    const v4Decisions = versionFourDecisions()
+    const newArtifact = makeOutputArtifact(TASK_ID, 2, CURRENT_VERSION)
+    const allArtifacts = [historicalArtifact, newArtifact]
+    const recompleted: FillTaskState = {
+      ...bumped,
+      status: 'completed',
+      contextBudget: fitsBudget(8000, '2026-09-02T06:00:00.000Z'),
+      progress: 100,
+      steps: structuredClone(COMPLETED_STEPS),
+      formSchema: v4Schema,
+      decisions: v4Decisions,
+      report: deriveFillReport(TASK_ID, v4Decisions, []),
+      outputFileRef: deriveOutputFileRef(allArtifacts, CURRENT_VERSION),
+      reportRef: deriveReportRef(TASK_ID, allArtifacts, CURRENT_VERSION),
+      outputFileName: deriveOutputFileName(allArtifacts, CURRENT_VERSION),
+      artifacts: allArtifacts.map((artifact) => toArtifactDto(artifact)),
+      updatedAt: '2026-09-02T06:30:00.000Z'
+    }
+    saveAggregate(db, recompleted, filesOf(targetFile, [keptSource]), {
+      artifactFacts: factsFor([newArtifact])
+    })
+
+    // 旧版本三要素不可变；版本行只增不改。
+    const versions = listAnalysisVersions(db, TASK_ID)
+    expect(versions.map((row) => row.version)).toEqual([3, 4])
+    expect(versions.find((row) => row.version === 3)).toEqual(v3Row)
+    expect(getFieldDecisions(db, v3Row.id)).toEqual(v3Decisions)
+    expect(getFormSchema(db, v3Row.id)).toEqual(v3Schema)
+
+    // 活动版本已切换；文件集合以入参为准（S-02 行被删除）。
+    expect(getActiveAnalysisVersion(db, TASK_ID)?.version).toBe(4)
+    expect(getTaskFiles(db, TASK_ID).map((file) => file.id)).toEqual([
+      `${TASK_ID}-target`,
+      `${TASK_ID}-file-S-01`
+    ])
+    expect(loadAggregate(db, TASK_ID)).toEqual(recompleted)
+  })
+})
+
+describe('loadAggregate 缺失语义', () => {
+  it('任务不存在返回 null；只有 fill_task 行、从未保存聚合的任务同样返回 null', () => {
+    // 选定语义：返回 null（而非抛错）。任务行不存在是常规读路径；行存在但活动版本行
+    // 缺失意味着聚合从未整体保存、providerBinding 无从派生，两者统一交由服务层用
+    // getTaskById 区分后决定是否抛 TASK_NOT_FOUND。
+    expect(loadAggregate(db, 'task-404')).toBeNull()
+
+    createTask(db, { taskId: 'task-bare', ownerLocalId: 'user-a', name: '只有行没有聚合' })
+    expect(loadAggregate(db, 'task-bare')).toBeNull()
+  })
+})

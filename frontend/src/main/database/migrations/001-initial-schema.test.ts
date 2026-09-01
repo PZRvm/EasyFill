@@ -295,6 +295,27 @@ describe('资料库约束', () => {
   })
 })
 
+describe('聚合扩展列', () => {
+  it('fill_task.presentation_json 与 analysis_version.budget_context_json 存在且可空', () => {
+    // 两列均为聚合仓储专用的 JSON 快照列：未保存展示进度 / 未完成容量检查时不落值，
+    // 因此必须允许 NULL（既有 insert 辅助函数不传这两列即为合法性证明）。
+    const taskColumns = (
+      db.pragma('table_info(fill_task)') as { name: string; notnull: number }[]
+    ).map((column) => column)
+    expect(taskColumns.map((column) => column.name)).toContain('presentation_json')
+    expect(taskColumns.find((column) => column.name === 'presentation_json')?.notnull).toBe(0)
+
+    const versionColumns = (
+      db.pragma('table_info(analysis_version)') as { name: string; notnull: number }[]
+    ).map((column) => column)
+    expect(versionColumns.map((column) => column.name)).toContain('budget_context_json')
+    expect(versionColumns.find((column) => column.name === 'budget_context_json')?.notnull).toBe(0)
+
+    insertTask('task-ext-columns')
+    insertAnalysisVersion('ver-ext-columns', 'task-ext-columns', 1)
+  })
+})
+
 describe('任务聚合级联', () => {
   it('删除任务级联清理文件、版本与决策', () => {
     insertTask('task-1')

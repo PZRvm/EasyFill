@@ -51,6 +51,7 @@ erDiagram
 | `created_at` / `updated_at` | UTC 时间 |
 | `completed_at` | 可空，完成时间 |
 | `error_code` / `error_message` | 可空，失败摘要 |
+| `presentation_json` | 可空，最小 UI 表现快照 `{ progress, steps }`（阶段 2 落地；只允许存进度与步骤展示态，禁止存放业务字段） |
 
 任务状态：
 
@@ -105,6 +106,7 @@ cancelled
 | `reserved_output` | 输出预留 |
 | `safety_margin` | 安全余量 |
 | `budget_status` | checking/fits/exceeded/unknown |
+| `budget_context_json` | 可空，容量检查表现快照 `{ checkedAt, blockingReasons }`（阶段 2 落地；与容量数值列配套，禁止存放其他字段） |
 | `output_schema_version` | 模型输出 Schema 版本 |
 | `request_id` | 可空，Provider 请求 ID |
 | `started_at` / `finished_at` | 执行时间 |

@@ -29,7 +29,10 @@ CREATE TABLE fill_task (
   updated_at              INTEGER NOT NULL,
   completed_at            INTEGER,
   error_code              TEXT,
-  error_message           TEXT
+  error_message           TEXT,
+  -- 展示进度快照（JSON 文本列）：只允许存 { progress, steps }，其余展示态字段一律
+  -- 由任务聚合仓储在 load 时从库内事实派生，禁止把整份 FillTaskState 塞进本列。
+  presentation_json       TEXT
 );
 
 -- 任务文件表：目标表与来源文件的受控副本记录，path_ref 是应用目录内相对引用。
@@ -83,6 +86,10 @@ CREATE TABLE analysis_version (
   reserved_output      INTEGER NOT NULL CHECK (reserved_output >= 0),
   safety_margin        INTEGER NOT NULL CHECK (safety_margin >= 0),
   budget_status        TEXT NOT NULL CHECK (budget_status IN ('checking', 'fits', 'exceeded', 'unknown')),
+  -- 容量检查上下文（JSON 文本列）：只允许存 { checkedAt, blockingReasons }；
+  -- 数值部分（上限/估算/预留/余量/状态）已由上方独立列承载，本列仅补齐契约
+  -- ContextBudget 中的检查时间与阻断原因，缺失（NULL）表示该版本尚未完成容量检查。
+  budget_context_json  TEXT,
   output_schema_version TEXT NOT NULL,
   request_id           TEXT,
   started_at           INTEGER,
