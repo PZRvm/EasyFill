@@ -11,6 +11,11 @@ import { createMainWindow } from './windows/main-window'
 // 提前设置原生应用名称，使开发运行时的菜单、Dock 和任务栏也显示“易填通”。
 app.setName(APPLICATION_NAME)
 
+// E2E 与本地联调可用环境变量重定向数据目录（数据库与受控副本都落在 userData 下），
+// 保证真实持久化时代每次测试运行的数据隔离；生产环境不设置该变量，行为不变。
+const dataDirOverride = process.env['EASYFILL_DATA_DIR']
+if (dataDirOverride) app.setPath('userData', dataDirOverride)
+
 // 组装真实服务：数据库与任务/资料库目录都落在 userData 之下（目录约定见阶段 2
 // 计划：userData/easyfill.db、userData/tasks/<taskId>/ 与
 // userData/library/<yyyy>/<mm>/<uuid><ext>），应用退出时统一关闭连接。

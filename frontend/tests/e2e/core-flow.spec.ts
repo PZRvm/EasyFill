@@ -5,18 +5,59 @@ import {
   type ElectronApplication,
   type Page
 } from '@playwright/test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-async function launchApp(scenario = 'success'): Promise<{
+// E2E 夹具为占位字节 + 正确扩展名：阶段 2 的文件链路只复制与计算 Hash，不读取内容。
+const fixturesDir = join(__dirname, 'fixtures')
+const fixture = (name: string): string => join(fixturesDir, name)
+
+interface LaunchResult {
   app: ElectronApplication
   page: Page
-}> {
+  dataDir: string
+}
+
+// 真实持久化时代数据跨启动保留：每次运行（可复用目录的用例除外）使用独立 userData。
+async function launchApp(
+  options: { scenario?: string; dataDir?: string } = {}
+): Promise<LaunchResult> {
+  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'easyfill-e2e-'))
   const app = await electron.launch({
     args: ['.'],
-    env: { ...process.env, EASYFILL_MOCK_SCENARIO: scenario }
+    env: {
+      ...process.env,
+      EASYFILL_MOCK_SCENARIO: options.scenario ?? 'success',
+      EASYFILL_DATA_DIR: dataDir
+    }
   })
   const page = await app.firstWindow()
   await page.waitForLoadState('domcontentloaded')
-  return { app, page }
+  return { app, page, dataDir }
+}
+
+/**
+ * 在 Main 进程覆写系统对话框：showOpenDialog 按调用次序返回预设批次（耗尽视为取消），
+ * showSaveDialog 固定写入指定路径。服务层在调用时才读取 dialog 方法，覆写全程生效。
+ */
+async function stubDialogs(
+  app: ElectronApplication,
+  openBatches: string[][],
+  savePath: string
+): Promise<void> {
+  await app.evaluate(
+    ({ dialog }, plan) => {
+      let index = 0
+      dialog.showOpenDialog = async () => {
+        const batch = plan.openBatches[index] ?? []
+        index += 1
+        return { canceled: batch.length === 0, filePaths: batch }
+      }
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: plan.savePath })
+    },
+    { openBatches, savePath }
+  )
 }
 
 // 登录页账号已预置演示账号，键盘路径验证焦点顺序与 Enter 提交。
@@ -30,7 +71,7 @@ async function loginWithKeyboard(page: Page): Promise<void> {
   await expect(page.getByRole('button', { name: '新建填表任务' })).toBeVisible()
 }
 
-// 直接上下文闭环的公共前置：建立草稿并选好一张目标表与多份来源材料。
+// 直接上下文闭环的公共前置：真实对话框返回夹具文件，建立目标表 + 两份来源材料。
 async function prepareTaskFiles(page: Page, taskName: string): Promise<void> {
   await page.getByRole('button', { name: '新建填表任务' }).click()
   await page.getByRole('textbox', { name: '任务名称' }).fill(taskName)
@@ -42,16 +83,23 @@ async function prepareTaskFiles(page: Page, taskName: string): Promise<void> {
   await expect(page.getByText('容量可用')).toBeVisible()
 }
 
-// 该用例从真实 Electron Preload 入口验证登录、任务文件、容量门禁、直接分析、
-// 风险处理、审核、产物版本和 Mock 导出的完整链路。
+// 该用例从真实 Electron Preload 入口验证登录、真实文件选择与副本、容量门禁、
+// 直接分析、风险处理、审核、产物版本和真实导出写盘的完整链路。
 test('用户可完成直接上下文填表闭环并生成第二版结果', async () => {
-  const { app, page } = await launchApp()
+  const { app, page, dataDir } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   page.on('console', (message) => {
     if (message.type() === 'error') runtimeErrors.push(message.text())
   })
   try {
+    // 对话框脚本：目标表一次、来源多选一次；导出保存到数据目录下的临时文件。
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx'), fixture('成绩单.pdf')]],
+      join(dataDir, 'e2e-export.xlsx')
+    )
+
     // 原生窗口和 Renderer 标题统一使用中文软件名称。
     await expect(page).toHaveTitle('易填通')
     const nativeAppName = await app.evaluate(({ app }) => app.getName())
@@ -67,7 +115,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
 
     await prepareTaskFiles(page, 'E2E 奖学金申请')
 
-    // 隐私确认后才能开始完整分析；Mock 同步返回并按共享状态路由到风险处理。
+    // 隐私确认后才能开始完整分析；分析引擎同步返回并按共享状态路由到风险处理。
     const privacyConfirmation = page.getByRole('checkbox', {
       name: /全部 2 份来源材料完整发送/
     })
@@ -80,7 +128,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     // 最后一项保存后页面按共享状态自动进入填写审核。
     await page.getByRole('radio').first().click()
     const missingField = page.locator('article').filter({ hasText: '紧急联系人' })
-    await missingField.locator('#draft-field-emergency-contact').fill('李老师')
+    await missingField.locator('input[id$="-emergency-contact"]').fill('李老师')
     await missingField.getByRole('button', { name: '保存内容' }).click()
     await page.getByRole('button', { name: '接受推断' }).click()
 
@@ -89,9 +137,10 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
     await expect(page.getByTitle('奖学金申请_已填写.xlsx')).toBeVisible()
 
-    // 导出按 artifactId 进行并明确这是 Mock 记录，不声称写入真实文件。
-    await page.getByRole('button', { name: /Mock 导出结果/ }).click()
-    await expect(page.getByText(/Mock 导出已准备/)).toBeVisible()
+    // 导出经系统保存对话框真实写盘，反馈不声称本地路径。
+    await page.getByRole('button', { name: /导出结果/ }).click()
+    await expect(page.getByText(/导出完成/)).toBeVisible()
+    await expect(page.getByText(/文件已保存到您选择的位置/)).toBeVisible()
 
     // 返回审核再生成一次结果，产物按版本累积。
     await page.getByRole('button', { name: '返回审核并生成新版本' }).click()
@@ -111,7 +160,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
 
 // AI 服务降级时本地历史仍可查看，但所有创建任务入口必须保持禁用。
 test('AI 服务离线时禁止创建任务', async () => {
-  const { app, page } = await launchApp('ai_timeout')
+  const { app, page } = await launchApp({ scenario: 'ai_timeout' })
   try {
     await loginWithKeyboard(page)
     await expect(page.getByRole('button', { name: '新建填表任务' })).toBeDisabled()
@@ -123,8 +172,13 @@ test('AI 服务离线时禁止创建任务', async () => {
 // 容量超限必须整批阻断：不提供继续、摘要或部分提交入口；
 // 移除一份来源后重新检查，可确定性恢复到容量可用。
 test('容量超限时阻断完整分析并可在移除材料后恢复', async () => {
-  const { app, page } = await launchApp('context_exceeded')
+  const { app, page } = await launchApp({ scenario: 'context_exceeded' })
   try {
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx'), fixture('成绩单.pdf')]],
+      join(tmpdir(), 'e2e-capacity-export.xlsx')
+    )
     await loginWithKeyboard(page)
     await page.getByRole('button', { name: '新建填表任务' }).click()
     await page.getByRole('textbox', { name: '任务名称' }).fill('容量超限场景')
@@ -152,8 +206,13 @@ test('容量超限时阻断完整分析并可在移除材料后恢复', async ()
 // 单个来源读取失败时整批准备失败且不进入容量检查；
 // 失败是一次性的，就地重试可恢复。
 test('来源文件读取失败时可就地恢复', async () => {
-  const { app, page } = await launchApp('file_read_failed')
+  const { app, page } = await launchApp({ scenario: 'file_read_failed' })
   try {
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx'), fixture('成绩单.pdf')]],
+      join(tmpdir(), 'e2e-read-failure-export.xlsx')
+    )
     await loginWithKeyboard(page)
     await page.getByRole('button', { name: '新建填表任务' }).click()
     await page.getByRole('textbox', { name: '任务名称' }).fill('文件读取失败场景')
@@ -172,16 +231,21 @@ test('来源文件读取失败时可就地恢复', async () => {
   }
 })
 
-// AI 超时错误可重试且不产生部分结果：页面停留在创建页并展示统一错误。
+// Provider 启动健康（可创建任务）时，来源文件名标记触发分析中途 AI 超时：
+// 可重试错误、停留创建页、不产生部分结果。
 test('AI 超时失败展示可重试错误且不产生部分结果', async () => {
   const { app, page } = await launchApp()
   try {
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('实习证明-模拟AI超时.pdf')]],
+      join(tmpdir(), 'e2e-ai-timeout-export.xlsx')
+    )
     await loginWithKeyboard(page)
-    // 夹具任务已处于失败态；恢复草稿后需先重新准备并检查容量。
-    await page.evaluate(() => {
-      window.location.hash = '#/tasks/new?taskId=task-ai-timeout'
-    })
-    await expect(page.getByText(/已恢复本地任务草稿/)).toBeVisible()
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('AI 超时场景')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
     await page.getByRole('button', { name: '准备文件并检查容量' }).click()
     await expect(page.getByText('容量可用')).toBeVisible()
 
@@ -196,16 +260,12 @@ test('AI 超时失败展示可重试错误且不产生部分结果', async () =>
 
 // Token 过期：会话统一清理，路由守卫带回登录页并保留本地任务提示。
 test('Token 过期返回登录页并保留本地任务', async () => {
-  const { app, page } = await launchApp()
+  const { app, page } = await launchApp({ scenario: 'token_expired' })
   try {
-    await loginWithKeyboard(page)
-    await page.evaluate(() => {
-      window.location.hash = '#/tasks/new?taskId=task-auth-expired'
-    })
-    await expect(page.getByText(/已恢复本地任务草稿/)).toBeVisible()
-
-    await page.getByRole('checkbox', { name: /完整发送/ }).click()
-    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await page.getByRole('textbox', { name: '账号' }).fill('demo@easyfill.local')
+    await page.getByLabel('密码').fill('password123')
+    await page.getByRole('button', { name: '登录并查看任务' }).click()
+    // 登录后首个任务域调用即触发 AUTH_TOKEN_EXPIRED：会话清理并回到登录页。
     await expect(page).toHaveURL(/#\/login/)
     await expect(page.getByText('登录状态已失效，请重新登录')).toBeVisible()
   } finally {
@@ -217,11 +277,18 @@ test('Token 过期返回登录页并保留本地任务', async () => {
 test('Provider 实际拒绝完整文件集合', async () => {
   const { app, page } = await launchApp()
   try {
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('推荐信-模拟Provider拒绝.docx')]],
+      join(tmpdir(), 'e2e-provider-rejected-export.xlsx')
+    )
     await loginWithKeyboard(page)
-    await page.evaluate(() => {
-      window.location.hash = '#/tasks/new?taskId=task-provider-rejected'
-    })
-    await expect(page.getByText(/已恢复本地任务草稿/)).toBeVisible()
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('Provider 拒绝场景')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
+    await expect(page.getByText('容量可用')).toBeVisible()
 
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始完整分析' }).click()
@@ -232,36 +299,32 @@ test('Provider 实际拒绝完整文件集合', async () => {
   }
 })
 
-// 资料库（仅元数据）Mock 闭环：上传 → 筛选/搜索 → 编辑元数据 → 删除；
-// 页面全程不出现任何通向任务分析的入口。
+// 资料库（仅元数据）真实存储闭环：上传副本 → 重复提示 → 编辑元数据与标签 →
+// 标签筛选/名称搜索 → 删除清理；页面全程不出现任何通向任务分析的入口。
 test('用户可在资料库完成上传、筛选、编辑与删除闭环', async () => {
   const { app, page } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   try {
+    await stubDialogs(
+      app,
+      [[fixture('本科成绩单.pdf'), fixture('个人简历.docx')], [fixture('本科成绩单.pdf')]],
+      join(tmpdir(), 'e2e-library-export.xlsx')
+    )
     await loginWithKeyboard(page)
     await page.getByRole('link', { name: '资料库' }).click()
-    await expect(page.getByRole('heading', { name: '资料库' })).toBeVisible()
-    // 固定夹具四条目与边界说明。
-    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '资料库', exact: true })).toBeVisible()
+    // 新库从空开始：空态引导上传，页面保留“不参与任务分析”边界说明。
+    await expect(page.getByRole('button', { name: '上传第一份资料' })).toBeVisible()
     await expect(page.getByText('不参与任何任务分析')).toBeVisible()
 
-    // 演示上传：新增与重复提示并存，且列表刷新。
+    // 真实上传：新增与重复提示并存（第二次选择相同内容触发 Hash 查重）。
     await page.getByRole('button', { name: '上传资料' }).click()
-    await expect(page.getByText(/演示上传完成：新增 2 份资料/)).toBeVisible()
+    await expect(page.getByText(/上传完成：新增 2 份资料/)).toBeVisible()
+    await page.getByRole('button', { name: '上传资料' }).click()
     await expect(page.getByText(/1 份内容重复，已跳过：本科成绩单/)).toBeVisible()
 
-    // 标签筛选与名称搜索。
-    await page.getByLabel('按标签筛选').selectOption('成绩')
-    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
-    await expect(page.getByRole('article', { name: '个人简历资料' })).toHaveCount(0)
-    await page.getByLabel('按标签筛选').selectOption('')
-    await page.getByLabel('搜索资料名称').fill('简历')
-    await expect(page.getByRole('article', { name: '个人简历资料' })).toBeVisible()
-    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toHaveCount(0)
-
-    // 进入编辑页：修改名称与标签并保存。
-    await page.getByLabel('搜索资料名称').fill('')
+    // 进入编辑页：修改名称并新增标签（真实库初始无标签，筛选靠编辑补齐）。
     await page
       .getByRole('article', { name: '个人简历资料' })
       .getByRole('button', { name: '编辑' })
@@ -275,10 +338,20 @@ test('用户可在资料库完成上传、筛选、编辑与删除闭环', async
     await page.getByRole('button', { name: '保存修改' }).click()
     await expect(page.getByText('修改已保存')).toBeVisible()
 
-    // 返回列表并删除该条目：确认后清理且不再出现。
+    // 返回列表：标签筛选与名称搜索走服务端参数。
     await page.getByRole('button', { name: '返回资料库' }).click()
+    await expect(page.getByRole('article', { name: '个人简历（最新版）资料' })).toBeVisible()
+    await page.getByLabel('按标签筛选').selectOption('求职')
+    await expect(page.getByRole('article', { name: '个人简历（最新版）资料' })).toBeVisible()
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toHaveCount(0)
+    await page.getByLabel('按标签筛选').selectOption('')
+    await page.getByLabel('搜索资料名称').fill('成绩单')
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+    await expect(page.getByRole('article', { name: '个人简历（最新版）资料' })).toHaveCount(0)
+
+    // 清空筛选后删除重命名条目：确认后清理且不再出现。
+    await page.getByLabel('搜索资料名称').fill('')
     const renamedRow = page.getByRole('article', { name: '个人简历（最新版）资料' })
-    await expect(renamedRow).toBeVisible()
     await renamedRow.getByRole('button', { name: '删除' }).click()
     const dialog = page.getByRole('dialog', { name: '删除资料' })
     await expect(dialog).toBeVisible()
@@ -291,19 +364,35 @@ test('用户可在资料库完成上传、筛选、编辑与删除闭环', async
   }
 })
 
-// 分页闭环：资料库与任务列表共用分页组件——每页条数下拉、四按钮禁用态、
+// 分页闭环（服务端分页）：资料库与任务列表共用分页组件——每页条数下拉、四按钮禁用态、
 // 翻页与筛选重置语义在两个列表上各验证一遍。
 test('资料库与任务列表支持分页浏览', async () => {
   const { app, page } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   try {
+    // 对话框脚本：第 1 批一次性多选 6 份不同资料（形成每页 5 条的两页），
+    // 随后 6 批目标工作簿供任务创建循环消费。
+    await stubDialogs(
+      app,
+      [
+        [
+          fixture('本科成绩单.pdf'),
+          fixture('个人简历.docx'),
+          fixture('成绩单.pdf'),
+          fixture('家庭情况说明.pdf'),
+          fixture('实习证明.docx'),
+          fixture('奖学金申请.xlsx')
+        ],
+        ...Array.from({ length: 6 }, () => [fixture('奖学金申请.xlsx')])
+      ],
+      join(tmpdir(), 'e2e-pagination-export.xlsx')
+    )
     await loginWithKeyboard(page)
 
-    // 资料库：上传后 6 条，每页 5 条形成两页。
     await page.getByRole('link', { name: '资料库' }).click()
     await page.getByRole('button', { name: '上传资料' }).click()
-    await expect(page.getByText(/演示上传完成：新增 2 份资料/)).toBeVisible()
+    await expect(page.getByText(/上传完成：新增 6 份资料/)).toBeVisible()
     await page.getByLabel('每页显示条数').selectOption('5')
     await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
     await expect(page.locator('article[aria-label$="资料"]')).toHaveCount(5)
@@ -319,21 +408,71 @@ test('资料库与任务列表支持分页浏览', async () => {
     await page.getByRole('button', { name: '第一页' }).click()
     await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
 
-    // 任务列表：9 条夹具，每页 5 条形成两页。
+    // 任务列表：循环创建 6 个草稿（选目标表触发建草稿），每页 5 条形成两页。
     // 先等任务列表自身分页栏就绪（默认单页态），避免 selectOption 抢在页面切换前
     // 匹配到资料库残留的同名下拉。
     await page.getByRole('link', { name: '填表任务' }).click()
-    await expect(page.getByText('第 1 / 1 页 · 共 9 条')).toBeVisible()
+    for (let index = 1; index <= 6; index += 1) {
+      await page.getByRole('button', { name: '新建填表任务' }).click()
+      await page.getByRole('textbox', { name: '任务名称' }).fill(`分页任务 ${index}`)
+      await page.getByRole('button', { name: '选择目标工作簿' }).click()
+      await expect(page.getByText('奖学金申请.xlsx')).toBeVisible()
+      await page.getByRole('link', { name: '填表任务' }).click()
+      await expect(page.getByText(`第 1 / 1 页 · 共 ${index} 条`)).toBeVisible()
+    }
     await page.getByLabel('每页显示条数').selectOption('5')
-    await expect(page.getByText('第 1 / 2 页 · 共 9 条')).toBeVisible()
+    await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
     await expect(page.getByRole('button', { name: '第一页' })).toBeDisabled()
     await page.getByRole('button', { name: '最后一页' }).click()
-    await expect(page.getByText('第 2 / 2 页 · 共 9 条')).toBeVisible()
+    await expect(page.getByText('第 2 / 2 页 · 共 6 条')).toBeVisible()
     await page.getByRole('button', { name: '上一页' }).click()
-    await expect(page.getByText('第 1 / 2 页 · 共 9 条')).toBeVisible()
+    await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
 
     expect(runtimeErrors).toEqual([])
   } finally {
     await app.close()
+  }
+})
+
+// 重启持久化（阶段 2 核心验收）：同一数据目录二次启动后，
+// 任务与资料库条目完整保留（单层重启持久化已在服务层单测覆盖，此处走真实进程）。
+test('任务与资料库数据跨应用重启持久保留', async () => {
+  const first = await launchApp()
+  try {
+    await stubDialogs(
+      first.app,
+      [[fixture('奖学金申请.xlsx')], [fixture('本科成绩单.pdf')]],
+      join(first.dataDir, 'e2e-persistence-export.xlsx')
+    )
+    await loginWithKeyboard(first.page)
+    // 创建任务并选择目标表（真实副本入库）。
+    await first.page.getByRole('button', { name: '新建填表任务' }).click()
+    await first.page.getByRole('textbox', { name: '任务名称' }).fill('重启持久化任务')
+    await first.page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await expect(first.page.getByText('奖学金申请.xlsx')).toBeVisible()
+    // 上传一份资料（真实副本 + 元数据入库）。
+    await first.page.getByRole('link', { name: '资料库' }).click()
+    await first.page.getByRole('button', { name: '上传资料' }).click()
+    await expect(first.page.getByText(/上传完成：新增 1 份资料/)).toBeVisible()
+    await expect(first.page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+  } finally {
+    await first.app.close()
+  }
+
+  // 同一数据目录重启：任务与资料库条目均从 SQLite 恢复。
+  const second = await launchApp({ dataDir: first.dataDir })
+  try {
+    await stubDialogs(
+      second.app,
+      [[fixture('奖学金申请.xlsx')]],
+      join(second.dataDir, 'e2e-persistence-export-2.xlsx')
+    )
+    await loginWithKeyboard(second.page)
+    await expect(second.page.getByText('重启持久化任务')).toBeVisible()
+    await second.page.getByRole('link', { name: '资料库' }).click()
+    await expect(second.page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+  } finally {
+    await second.app.close()
+    rmSync(first.dataDir, { recursive: true, force: true })
   }
 })

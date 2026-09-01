@@ -213,8 +213,8 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(
       screen.getByText('资料库只在本地保存副本和备注，不参与任何任务分析。')
     ).toBeInTheDocument()
-    // 上传入口如实标注 Mock 演示边界。
-    expect(screen.getByText('演示上传 · 不读取真实文件')).toBeInTheDocument()
+    // 上传入口如实标注副本边界。
+    expect(screen.getByText('上传保存副本 · 不读取文件内容')).toBeInTheDocument()
   })
 
   it('首次读取期间展示加载态骨架屏', () => {
@@ -280,10 +280,10 @@ describe('阶段 1.5 资料库列表页', () => {
     await screen.findAllByRole('article')
     await user.click(screen.getByRole('button', { name: '上传资料' }))
 
-    expect(await screen.findByText(/演示上传完成：新增 2 份资料/)).toBeInTheDocument()
+    expect(await screen.findByText(/上传完成：新增 2 份资料/)).toBeInTheDocument()
     expect(screen.getByText(/内容重复，已跳过：本科成绩单/)).toBeInTheDocument()
     expect(screen.getByText(/本地已有相同内容，未重复保存/)).toBeInTheDocument()
-    expect(screen.getByText('Mock 演示：未读取真实文件，仅登记演示元数据。')).toBeInTheDocument()
+    expect(screen.getByText('已保存文件副本与元数据，未读取文件内容。')).toBeInTheDocument()
     expect(apiMocks.addFiles).toHaveBeenCalledTimes(1)
     // 挂载（当前页 + 标签池）与上传后刷新（当前页 + 标签池）各两次列表请求。
     expect(apiMocks.list).toHaveBeenCalledTimes(4)
@@ -293,7 +293,7 @@ describe('阶段 1.5 资料库列表页', () => {
 
     // 反馈面板可手动关闭。
     await user.click(screen.getByRole('button', { name: '关闭上传反馈' }))
-    expect(screen.queryByText(/演示上传完成：新增 2 份资料/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/上传完成：新增 2 份资料/)).not.toBeInTheDocument()
   })
 
   it('删除需先确认：取消不调用移除，确认后调用 remove 并刷新列表', async () => {
@@ -348,7 +348,7 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(screen.getByText('当前 4 份')).toBeInTheDocument()
   })
 
-  it('资料库为空时引导演示上传', async () => {
+  it('资料库为空时引导上传', async () => {
     const user = userEvent.setup()
     mockLibraryServer(() => [])
     apiMocks.addFiles.mockResolvedValue({ added: [], duplicates: [] })
@@ -357,7 +357,7 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(await screen.findByText('资料库还是空的')).toBeInTheDocument()
     expect(screen.getByText(/当前为演示环境，上传不会读取真实文件/)).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: '演示上传资料' }))
+    await user.click(screen.getByRole('button', { name: '上传第一份资料' }))
     expect(apiMocks.addFiles).toHaveBeenCalledTimes(1)
   })
 

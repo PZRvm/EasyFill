@@ -38,7 +38,7 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
-  /* 上传入口右侧对齐，副文案如实标注 Mock 演示边界。 */
+  /* 上传入口右侧对齐，副文案如实标注副本边界：保存副本但不读取内容。 */
   .library-page__upload-area {
     display: grid;
     justify-items: end;
@@ -96,7 +96,7 @@ export function LibraryView(): React.JSX.Element {
           >
             上传资料
           </Button>
-          <p className="library-page__upload-note">演示上传 · 不读取真实文件</p>
+          <p className="library-page__upload-note">上传保存副本 · 不读取文件内容</p>
         </div>
       </header>
 

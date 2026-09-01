@@ -718,7 +718,11 @@ export class EasyFillService {
       updatedAt: now
     }
 
-    const failure = analysisFailureForScenario(this.scenario)
+    // 触发条件含来源文件名标记：在 Provider 启动健康时也能复现分析中途失败。
+    const failure = analysisFailureForScenario(
+      this.scenario,
+      (current.sourceFiles ?? []).map((file) => file.fileName)
+    )
     if (failure) {
       // 场景失败先落库（失败状态可重试），再把原始错误抛给调用方。
       this.saveTaskState(applyAnalysisFailure(started, failure, now))

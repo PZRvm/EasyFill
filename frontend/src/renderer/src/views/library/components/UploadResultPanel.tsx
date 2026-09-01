@@ -86,7 +86,7 @@ const Wrapper = styled.div`
   }
 `
 
-// 上传反馈如实区分 added 与 duplicates：重复内容不静默去重，Mock 演示边界同步标注。
+// 上传反馈如实区分 added 与 duplicates：重复内容不静默去重，副本边界同步标注。
 export function UploadResultPanel({
   result,
   onDismiss
@@ -101,7 +101,7 @@ export function UploadResultPanel({
           {result.added.length > 0 ? (
             <p className="upload-result__row upload-result__row--added">
               <CircleCheck size={16} strokeWidth={2.1} aria-hidden="true" />
-              演示上传完成：新增 {result.added.length} 份资料（{addedNames}）
+              上传完成：新增 {result.added.length} 份资料（{addedNames}）
             </p>
           ) : null}
           {result.duplicates.length > 0 ? (
@@ -111,7 +111,7 @@ export function UploadResultPanel({
               （本地已有相同内容，未重复保存）
             </p>
           ) : null}
-          <p className="upload-result__note">Mock 演示：未读取真实文件，仅登记演示元数据。</p>
+          <p className="upload-result__note">已保存文件副本与元数据，未读取文件内容。</p>
         </div>
         <button
           className="upload-result__dismiss"

@@ -240,7 +240,7 @@ export function LibraryCardList({
         action={
           libraryIsEmpty ? (
             <Button variant="primary" disabled={uploading} onClick={onUpload}>
-              演示上传资料
+              上传第一份资料
             </Button>
           ) : undefined
         }

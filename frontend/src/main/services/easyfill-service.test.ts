@@ -715,3 +715,32 @@ describe('EasyFillService 诊断与设置真实化', () => {
     expect(() => providerDescriptorSchema.parse(provider)).not.toThrow()
   })
 })
+
+describe('EasyFillService 文件名标记注入（Provider 启动健康时的中途失败）', () => {
+  it('来源文件名包含"模拟AI超时"标记：analyze 抛 PROVIDER_TIMEOUT（success 场景）', async () => {
+    const base = await setup()
+    // 构造带标记的来源文件与对应对话框脚本（场景保持 success，Provider 健康可建任务）。
+    const markerPath = await createFile(
+      join(base.rootDir, 'user-files'),
+      '实习证明-模拟AI超时.pdf',
+      'marker-bytes'
+    )
+    const ws = {
+      ...base,
+      service: base.reopen(scriptedDialogs({ open: [[base.targetPath], [markerPath]] }))
+    }
+    ws.service.login(validLogin)
+    const taskId = await driveFiles(ws.service)
+    await ws.service.prepareTaskFiles(taskId)
+    ws.service.checkTaskCapacity(taskId)
+
+    let analyzeError: unknown
+    try {
+      ws.service.analyzeTask(taskId)
+    } catch (error) {
+      analyzeError = error
+    }
+    expectError(analyzeError)
+    expect(analyzeError).toMatchObject({ code: 'PROVIDER_TIMEOUT', retryable: true })
+  })
+})

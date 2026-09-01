@@ -281,12 +281,25 @@ export interface AnalysisFailure {
   stepId: string
 }
 
+// 演示与 E2E 用的确定性触发标记：来源文件名包含对应标记时按同名场景错误注入。
+// 用途：在 Provider 启动健康（可创建任务）的前提下复现"分析中途失败"路径，
+// 替代阶段 1 依赖预置任务 ID 的注入分支；阶段 4 接真实 Provider 后随引擎一并退役。
+const AI_TIMEOUT_FILE_MARKER = '模拟AI超时'
+const PROVIDER_REJECTED_FILE_MARKER = '模拟Provider拒绝'
+const INVALID_OUTPUT_FILE_MARKER = '模拟结构化异常'
+
 /**
  * 分析阶段失败注入（校验顺序与 mock 一致：provider_rejected → ai_timeout →
  * invalid_output）。token_expired/auth 过期由会话层处理，不在本表。
+ * 触发条件 = 全局场景命中 或 任一来源文件名包含对应标记。
  */
-export function analysisFailureForScenario(scenario: MockScenario): AnalysisFailure | null {
-  if (scenario === 'provider_rejected') {
+export function analysisFailureForScenario(
+  scenario: MockScenario,
+  sourceFileNames: readonly string[] = []
+): AnalysisFailure | null {
+  const markerHit = (marker: string): boolean =>
+    sourceFileNames.some((name) => name.includes(marker))
+  if (scenario === 'provider_rejected' || markerHit(PROVIDER_REJECTED_FILE_MARKER)) {
     return {
       error: createEasyFillError(
         'PROVIDER_CONTEXT_REJECTED',
@@ -296,13 +309,13 @@ export function analysisFailureForScenario(scenario: MockScenario): AnalysisFail
       stepId: 'submit-batch'
     }
   }
-  if (scenario === 'ai_timeout') {
+  if (scenario === 'ai_timeout' || markerHit(AI_TIMEOUT_FILE_MARKER)) {
     return {
       error: createEasyFillError('PROVIDER_TIMEOUT', 'AI 服务响应超时，请重试同一输入集', true),
       stepId: 'direct-analysis'
     }
   }
-  if (scenario === 'invalid_output') {
+  if (scenario === 'invalid_output' || markerHit(INVALID_OUTPUT_FILE_MARKER)) {
     return {
       error: createEasyFillError(
         'PROVIDER_OUTPUT_INVALID',
