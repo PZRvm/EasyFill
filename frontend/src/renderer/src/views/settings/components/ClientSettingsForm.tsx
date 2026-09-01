@@ -107,7 +107,7 @@ export function ClientSettingsForm({
 }: ClientSettingsFormProps): React.JSX.Element {
   const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
 
-  // 仅复制已经展示的脱敏路径，并通过白名单 Preload 能力交给 Main 写入剪贴板。
+  // 仅复制已经展示的只读路径（由 Main 派生），并通过白名单 Preload 能力交给 Main 写入剪贴板。
   async function copyLocalDataPath(): Promise<void> {
     try {
       await easyfillApi.system.copyText(settings.localDataPath)
@@ -154,7 +154,7 @@ export function ClientSettingsForm({
           <TextField
             label="本地存储位置"
             value={settings.localDataPath}
-            description="路径由 Main 管理，Renderer 只展示脱敏摘要。"
+            description="由主进程按应用数据目录派生，此处只读展示。"
             readOnly
             trailingAction={
               <Button

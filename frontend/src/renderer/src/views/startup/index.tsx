@@ -36,35 +36,36 @@ const statusIcons: Record<StartupServiceStatus, LucideIcon> = {
   failed: CircleX
 }
 
+// 服务标签与 Shared 契约 ID 一一对应；文案如实反映当前实现（本地真实、远程 Mock）。
 const startupServiceLabels: Record<StartupService['id'], string> = {
   'app-data': '应用数据目录',
-  'local-service': '任务存储',
-  'search-index': '客户端能力',
+  'task-storage': '任务存储',
+  'client-capability': '客户端能力',
   'remote-provider': 'Flask / Provider'
 }
 
 function getStartupServiceMessage(service: StartupService): string {
-  if (service.id === 'local-service') {
-    return service.status === 'failed'
-      ? 'Main 进程 Mock 无法建立任务状态，请重试启动检查。'
-      : '当前由 Main 进程的确定性 Mock 维护任务；真实本地持久化尚未接入。'
-  }
-
-  if (service.id === 'search-index') {
-    return service.status === 'failed'
-      ? '阶段 1 Mock 客户端能力未能载入，请重试启动检查。'
-      : '当前只提供阶段 1 Mock；真实文件读取与上下文估算尚未接入。'
-  }
-
-  if (service.id === 'remote-provider') {
+  if (service.id === 'app-data') {
     return service.status === 'ready'
-      ? '当前返回脱敏 Mock 状态；真实 Flask 与 Provider 分析尚未接入。'
-      : 'Provider 当前不可用于新分析，已有任务与本地草稿仍可查看。'
+      ? '应用数据目录写入探针通过，本地数据可正常保存。'
+      : '应用数据目录不可写，请检查磁盘与系统权限后重试。'
+  }
+
+  if (service.id === 'task-storage') {
+    return service.status === 'ready'
+      ? '任务数据库已就绪，任务与文件记录在本地持久保存。'
+      : '任务数据库初始化失败，请重启应用或检查数据目录。'
+  }
+
+  if (service.id === 'client-capability') {
+    return service.status === 'ready'
+      ? '本地容量检查与结构化校验能力可用。'
+      : '本地客户端能力自检未通过，请重试启动检查。'
   }
 
   return service.status === 'ready'
-    ? '应用数据目录检查通过；当前阶段不代表真实任务数据库已经接入。'
-    : '应用数据目录状态受限，请检查环境后重试。'
+    ? '当前返回脱敏 Mock 状态；真实 Flask 与 Provider 分析尚未接入。'
+    : 'Provider 当前不可用于新分析，已有任务与本地草稿仍可查看。'
 }
 
 function StartupStatusIcon({ status }: { status: StartupServiceStatus }): React.JSX.Element {
@@ -323,7 +324,7 @@ export function StartupView(): React.JSX.Element {
           </div>
           <h1 className="startup-view__title">先确认环境，再开始填写。</h1>
           <p className="startup-view__description">
-            易填通会在进入工作台前检查应用目录、任务存储、客户端 Mock 能力与 Flask / Provider 状态。
+            易填通会在进入工作台前检查应用数据目录、任务存储、客户端能力与 Flask / Provider 状态。
           </p>
           <p className="startup-view__privacy">检查不会上传原始文件、密码或本地绝对路径。</p>
         </section>

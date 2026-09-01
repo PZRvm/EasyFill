@@ -189,7 +189,12 @@ export function SettingsView(): React.JSX.Element {
     setError(null)
     setSavedMessage('')
     try {
-      await easyfillApi.settings.update(settings)
+      // 更新输入契约只接受两项可编辑设置（步骤 9 拆分）；localDataPath 为 Main
+      // 派生的只读展示项，绝不随表单提交。
+      await easyfillApi.settings.update({
+        flaskBaseUrl: settings.flaskBaseUrl,
+        autoCheckUpdates: settings.autoCheckUpdates
+      })
       setSavedMessage('公开客户端设置已保存')
     } catch (caughtError) {
       setError(handleApiError(caughtError))

@@ -36,9 +36,9 @@ describe('类型化 Preload API', () => {
     const review = {
       decisions: [{ fieldId: 'field-1', action: 'keep_empty' as const }]
     }
-    const settings = {
+    // 步骤 9 契约拆分：更新输入只携带两项可编辑设置（localDataPath 由 Main 派生只读）。
+    const settingsUpdateInput = {
       flaskBaseUrl: 'http://127.0.0.1:5000',
-      localDataPath: '/mock/EasyFill',
       autoCheckUpdates: true
     }
 
@@ -73,7 +73,7 @@ describe('类型化 Preload API', () => {
     await libraryApi.update({ entryId: 'library-entry-1', name: '新名称' })
     await libraryApi.remove('library-entry-1')
     await settingsApi.get()
-    await settingsApi.update(settings)
+    await settingsApi.update(settingsUpdateInput)
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
@@ -110,7 +110,7 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.library.update, { entryId: 'library-entry-1', name: '新名称' }],
       [IPC_CHANNELS.library.remove, { entryId: 'library-entry-1' }],
       [IPC_CHANNELS.settings.get, undefined],
-      [IPC_CHANNELS.settings.update, settings],
+      [IPC_CHANNELS.settings.update, settingsUpdateInput],
       [IPC_CHANNELS.provider.getStatus, undefined]
     ])
   })

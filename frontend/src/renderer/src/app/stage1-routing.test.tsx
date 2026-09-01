@@ -55,14 +55,9 @@ const libraryEntryNotFound = {
 
 const startupResult = {
   services: [
-    { id: 'app-data', label: '应用数据目录', status: 'ready', message: '安全目录已准备' },
-    {
-      id: 'local-service',
-      label: '本地资料服务',
-      status: 'ready',
-      message: '文件与任务服务可用'
-    },
-    { id: 'search-index', label: '检索索引', status: 'ready', message: '索引结构已就绪' },
+    { id: 'app-data', label: '应用数据目录', status: 'ready', message: '写入探针通过' },
+    { id: 'task-storage', label: '任务存储', status: 'ready', message: '数据库已就绪' },
+    { id: 'client-capability', label: '客户端能力', status: 'ready', message: '能力可用' },
     {
       id: 'remote-provider',
       label: 'Flask / AI 服务',
@@ -233,7 +228,7 @@ describe('阶段 1 入口与资料库路由', () => {
     expect(screen.queryByText('任务列表已进入')).not.toBeInTheDocument()
   })
 
-  it('启动页把旧服务标识翻译为现行 Mock 能力并进入任务列表', async () => {
+  it('启动页按新服务标识展示环境检查并进入任务列表', async () => {
     const user = userEvent.setup()
     apiMocks.auth.getSession.mockResolvedValue(mockSession)
     renderApp(
@@ -244,9 +239,11 @@ describe('阶段 1 入口与资料库路由', () => {
       '/startup'
     )
 
-    expect(await screen.findByText('任务存储')).toBeInTheDocument()
+    expect(await screen.findByText('应用数据目录')).toBeInTheDocument()
+    expect(screen.getByText('任务存储')).toBeInTheDocument()
     expect(screen.getByText('客户端能力')).toBeInTheDocument()
     expect(screen.getByText('Flask / Provider')).toBeInTheDocument()
+    // 旧服务标识（本地资料服务 / 检索索引）不再出现在启动页。
     expect(screen.queryByText('本地资料服务')).not.toBeInTheDocument()
     expect(screen.queryByText('检索索引')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '进入任务列表' }))

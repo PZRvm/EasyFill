@@ -272,9 +272,6 @@ export function ProviderStatusPanel({
   const health = healthPresentation[provider.health]
   const HealthIcon = health.icon
   const capabilities = provider.capabilities
-  const contextUnit =
-    capabilities.contextUnit ?? (capabilities.maxContextTokens !== undefined ? 'token' : undefined)
-  const maxContext = capabilities.maxContext ?? capabilities.maxContextTokens
   const flags: CapabilityFlag[] = [
     {
       id: 'native-file-input',
@@ -411,13 +408,13 @@ export function ProviderStatusPanel({
             <div className="provider-status-panel__row">
               <p className="provider-status-panel__row-label">上下文上限</p>
               <p className="provider-status-panel__row-value">
-                {formatCapacity(maxContext, contextUnit)}
+                {formatCapacity(capabilities.maxContext, capabilities.contextUnit)}
               </p>
             </div>
             <div className="provider-status-panel__row">
               <p className="provider-status-panel__row-label">输出预留上限</p>
               <p className="provider-status-panel__row-value">
-                {formatCapacity(capabilities.maxOutput, contextUnit)}
+                {formatCapacity(capabilities.maxOutput, capabilities.contextUnit)}
               </p>
             </div>
           </div>

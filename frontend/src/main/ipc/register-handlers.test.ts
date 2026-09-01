@@ -199,4 +199,45 @@ describe('Main IPC 严格边界', () => {
       error: { code: 'INVALID_INPUT', retryable: false }
     })
   })
+
+  // 步骤 9 契约拆分：settings.update 输入只允许两项可编辑设置，路径字段在边界被拒。
+  it('settings.update 只接受两项可编辑设置，localDataPath 在边界被拒且 get 输出真实数据根', async () => {
+    login()
+    registerIpcHandlers(services)
+    const updateSpy = vi.spyOn(core, 'updateSettings')
+
+    const updateHandler = electronMocks.handlers.get(IPC_CHANNELS.settings.update)
+    const rejected = await updateHandler?.(
+      {},
+      {
+        flaskBaseUrl: 'http://127.0.0.1:5000',
+        autoCheckUpdates: true,
+        localDataPath: '/private/other-path'
+      }
+    )
+    expect(updateSpy).not.toHaveBeenCalled()
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT', retryable: false }
+    })
+
+    const accepted = await updateHandler?.(
+      {},
+      {
+        flaskBaseUrl: 'http://127.0.0.1:6000',
+        autoCheckUpdates: false
+      }
+    )
+    expect(updateSpy).toHaveBeenCalledWith({
+      flaskBaseUrl: 'http://127.0.0.1:6000',
+      autoCheckUpdates: false
+    })
+    expect(accepted).toMatchObject({ ok: true })
+
+    // settings.get 输出携带 Main 派生的真实数据根（库文件所在目录，测试中即临时根）。
+    const getHandler = electronMocks.handlers.get(IPC_CHANNELS.settings.get)
+    const settingsResult = await getHandler?.({}, undefined)
+    expect(settingsResult).toMatchObject({ ok: true })
+    expect((settingsResult as { data: { localDataPath: string } }).data.localDataPath).toBe(rootDir)
+  })
 })

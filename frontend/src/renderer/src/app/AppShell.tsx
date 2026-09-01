@@ -371,7 +371,8 @@ export function AppShell(): React.JSX.Element {
   }
 
   const providerHealth = provider?.health ?? 'unknown'
-  const localService = startup?.services.find((service) => service.id === 'local-service')
+  // 任务存储（startup 服务 ID 已随阶段 2 契约切换语义化）：其健康度决定本地任务可用性。
+  const localService = startup?.services.find((service) => service.id === 'task-storage')
   const localServiceHealthy = localService?.status === 'ready'
   const taskStorageHealth: ProviderDescriptor['health'] = localService
     ? localService.status === 'ready'

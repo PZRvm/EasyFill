@@ -3,8 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { loginInputSchema, type LoginInput } from '@shared/contracts/auth'
+import { providerDescriptorSchema } from '@shared/contracts/provider'
+import { appSettingsSchema } from '@shared/contracts/settings'
+import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
 import { fillTaskStateSchema, reviewInputSchema } from '@shared/contracts/task'
 import { isEasyFillError } from '@shared/errors'
+import { closeDatabase, openDatabase } from '../database'
+import { insertLibraryEntry } from '../database/repositories/library-repository'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
 import type { MockScenario } from './analysis-mock-engine'
@@ -589,5 +594,124 @@ describe('EasyFillService 鉴权边界', () => {
       expectError(captured)
       expect(captured).toMatchObject({ code: 'AUTH_REQUIRED', retryable: false })
     }
+  })
+})
+
+// 步骤 9 真实化：启动检查探针、诊断存储统计与 settings 只读路径契约。
+describe('EasyFillService 启动检查真实化', () => {
+  it('默认场景：新 ID 枚举四项真实探针全部 ready，canContinue 为真', async () => {
+    const ws = await setup()
+    const result = ws.service.checkStartup()
+
+    // 严格契约通过：ID 枚举为 app-data / task-storage / client-capability / remote-provider。
+    expect(() => startupCheckResultSchema.parse(result)).not.toThrow()
+    expect(result.services.map((service) => service.id)).toEqual([
+      'app-data',
+      'task-storage',
+      'client-capability',
+      'remote-provider'
+    ])
+    expect(result.services.every((service) => service.status === 'ready')).toBe(true)
+    expect(result.canContinue).toBe(true)
+    // 文案如实：不出现 Mock 数据目录等遗留措辞。
+    expect(result.services.every((service) => !service.message.includes('Mock 数据目录'))).toBe(
+      true
+    )
+  })
+
+  it('local_startup_failure 场景：三项本地服务 failed，canContinue 为假', async () => {
+    const ws = await setup({ scenario: 'local_startup_failure' })
+    const result = ws.service.checkStartup()
+
+    const statusOf = (id: string): StartupServiceStatus | undefined =>
+      result.services.find((service) => service.id === id)?.status
+    expect(statusOf('app-data')).toBe('failed')
+    expect(statusOf('task-storage')).toBe('failed')
+    expect(statusOf('client-capability')).toBe('failed')
+    // 远程 Provider 不受本地注入影响。
+    expect(statusOf('remote-provider')).toBe('ready')
+    expect(result.canContinue).toBe(false)
+  })
+
+  it('ai_timeout 场景：仅 remote-provider 降级，canContinue 不受影响', async () => {
+    const ws = await setup({ scenario: 'ai_timeout' })
+    const result = ws.service.checkStartup()
+
+    expect(result.services.find((service) => service.id === 'remote-provider')?.status).toBe(
+      'degraded'
+    )
+    expect(
+      result.services
+        .filter((service) => service.id !== 'remote-provider')
+        .every((service) => service.status === 'ready')
+    ).toBe(true)
+    expect(result.canContinue).toBe(true)
+  })
+})
+
+describe('EasyFillService 诊断与设置真实化', () => {
+  it('getDiagnostics 从仓储与文件系统真实统计（任务数 / 条目数 / 存储占用）', async () => {
+    const ws = await setup()
+    await driveFiles(ws.service)
+
+    // 通过同库文件的第二连接注入一条资料条目（WAL 支持同进程双连接）。
+    const libraryDb = openDatabase(join(ws.rootDir, 'easyfill.db'))
+    try {
+      insertLibraryEntry(libraryDb, {
+        ownerLocalId: 'user-mock-001',
+        name: '本科成绩单',
+        fileName: '成绩单.pdf',
+        extension: '.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 348_160,
+        contentHash: 'sha256-diagnostics-1',
+        storageKey: 'library/2026/09/uuid.pdf'
+      })
+    } finally {
+      closeDatabase(libraryDb)
+    }
+
+    const diagnostics = ws.service.getDiagnostics()
+    expect(diagnostics.taskCount).toBe(1)
+    expect(diagnostics.libraryEntryCount).toBe(1)
+    // schemaVersion 来自迁移链末位版本。
+    expect(diagnostics.schemaVersion).toBe('sqlite-v1')
+    // 任务副本目录非空：storageBytes 必大于纯库文件大小。
+    expect(diagnostics.databaseSizeBytes).toBeGreaterThan(0)
+    expect(diagnostics.storageBytes).toBeGreaterThan(diagnostics.databaseSizeBytes)
+  })
+
+  it('getSettings 返回真实数据根，updateSettings 只接受两项输入且不改路径', async () => {
+    const ws = await setup()
+
+    const settings = ws.service.getSettings()
+    // localDataPath 从库文件所在目录（= 数据根）派生，且始终通过输出契约。
+    expect(settings.localDataPath).toBe(ws.rootDir)
+    expect(() => appSettingsSchema.parse(settings)).not.toThrow()
+
+    ws.service.updateSettings({ flaskBaseUrl: 'http://127.0.0.1:9000', autoCheckUpdates: false })
+    expect(ws.service.getSettings()).toEqual({
+      flaskBaseUrl: 'http://127.0.0.1:9000',
+      autoCheckUpdates: false,
+      localDataPath: ws.rootDir
+    })
+
+    // 纵深防御：直接调用携带 localDataPath 的输入在服务层同样被拒。
+    const smuggled = {
+      flaskBaseUrl: 'http://127.0.0.1:9000',
+      autoCheckUpdates: false,
+      localDataPath: '/private/other-path'
+    } as unknown as Parameters<typeof ws.service.updateSettings>[0]
+    expect(() => ws.service.updateSettings(smuggled)).toThrow()
+    // 拒绝后路径真相不受影响。
+    expect(ws.service.getSettings().localDataPath).toBe(ws.rootDir)
+  })
+
+  it('getProviderStatus 输出不含已退役的 maxContextTokens 且通过契约', async () => {
+    const ws = await setup()
+    const provider = ws.service.getProviderStatus()
+
+    expect('maxContextTokens' in provider.capabilities).toBe(false)
+    expect(() => providerDescriptorSchema.parse(provider)).not.toThrow()
   })
 })

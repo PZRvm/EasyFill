@@ -12,8 +12,15 @@ import {
   libraryTagSchema,
   libraryUpdateInputSchema
 } from './library'
-import { directProviderDescriptorSchema, providerDescriptorSchema } from './provider'
+import {
+  directProviderDescriptorSchema,
+  providerCapabilitiesSchema,
+  providerDescriptorSchema
+} from './provider'
 import { pageQuerySchema, pagedResultSchema } from './pagination'
+import { appSettingsSchema, appSettingsUpdateInputSchema } from './settings'
+import { startupCheckResultSchema } from './startup'
+import { systemDiagnosticsSchema } from './system'
 import type { ReviewDecisionInput } from './task'
 import {
   contextBudgetSchema,
@@ -362,5 +369,99 @@ describe('列表分页契约', () => {
     ])
     expect(taskStatusesForFilter('recoverable')).toEqual(['failed', 'cancelled'])
     expect(taskStatusesForFilter('completed')).toEqual(['completed'])
+  })
+})
+
+// 阶段 2 步骤 9 契约双轨清零：startup 新 ID 枚举、system 存储统计、provider 退役字段
+// 与 settings 拆分的正负边界。
+describe('阶段 2 契约切换（startup / system / provider / settings）', () => {
+  /** 构造第二项服务 ID 可替换的启动检查结果（其余三项固定为新枚举）。 */
+  function buildStartupResult(secondServiceId: string): object {
+    return {
+      services: [
+        { id: 'app-data', label: '应用数据目录', status: 'ready', message: '写入探针通过' },
+        { id: secondServiceId, label: '任务存储', status: 'ready', message: '数据库已就绪' },
+        { id: 'client-capability', label: '客户端能力', status: 'ready', message: '能力可用' },
+        { id: 'remote-provider', label: 'Flask / AI 服务', status: 'ready', message: '连接正常' }
+      ],
+      canContinue: true,
+      checkedAt: '2026-09-02T00:00:00.000Z'
+    }
+  }
+
+  it('startup 服务 ID 只接受新枚举，旧 ID（local-service / search-index）被拒', () => {
+    expect(startupCheckResultSchema.safeParse(buildStartupResult('task-storage')).success).toBe(
+      true
+    )
+    expect(startupCheckResultSchema.safeParse(buildStartupResult('local-service')).success).toBe(
+      false
+    )
+    expect(startupCheckResultSchema.safeParse(buildStartupResult('search-index')).success).toBe(
+      false
+    )
+  })
+
+  it('system 诊断只接受存储统计字段，旧 indexStatus / indexedFileCount 与负数被拒', () => {
+    const diagnostics = {
+      databaseSizeBytes: 8_912_896,
+      taskCount: 2,
+      libraryEntryCount: 3,
+      storageBytes: 12_646_400,
+      schemaVersion: 'sqlite-v1',
+      checkedAt: '2026-09-02T00:00:00.000Z'
+    }
+    expect(systemDiagnosticsSchema.safeParse(diagnostics).success).toBe(true)
+    expect(systemDiagnosticsSchema.safeParse({ ...diagnostics, taskCount: -1 }).success).toBe(false)
+    expect(
+      systemDiagnosticsSchema.safeParse({ ...diagnostics, libraryEntryCount: -1 }).success
+    ).toBe(false)
+    expect(systemDiagnosticsSchema.safeParse({ ...diagnostics, storageBytes: 1.5 }).success).toBe(
+      false
+    )
+    expect(
+      systemDiagnosticsSchema.safeParse({ ...diagnostics, indexStatus: 'ready' }).success
+    ).toBe(false)
+    expect(systemDiagnosticsSchema.safeParse({ ...diagnostics, indexedFileCount: 3 }).success).toBe(
+      false
+    )
+  })
+
+  it('Provider 能力严格拒绝已退役的 maxContextTokens 字段', () => {
+    const capabilities = {
+      structuredOutput: true,
+      textInput: true,
+      imageInput: true,
+      authModes: ['api_key']
+    }
+    expect(providerCapabilitiesSchema.safeParse(capabilities).success).toBe(true)
+    expect(
+      providerCapabilitiesSchema.safeParse({ ...capabilities, maxContextTokens: 32_000 }).success
+    ).toBe(false)
+  })
+
+  it('设置输出必含 localDataPath，更新输入拒绝 localDataPath 与非 HTTP 协议', () => {
+    const output = {
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      localDataPath: '/Users/demo/Library/Application Support/易填通',
+      autoCheckUpdates: true
+    }
+    expect(appSettingsSchema.safeParse(output).success).toBe(true)
+    expect(appSettingsSchema.safeParse({ ...output, localDataPath: '' }).success).toBe(false)
+    expect(appSettingsSchema.safeParse({ ...output, localDataPath: undefined }).success).toBe(false)
+
+    const updateInput = { flaskBaseUrl: 'http://127.0.0.1:5000', autoCheckUpdates: true }
+    expect(appSettingsUpdateInputSchema.safeParse(updateInput).success).toBe(true)
+    expect(
+      appSettingsUpdateInputSchema.safeParse({
+        ...updateInput,
+        localDataPath: '/private/other-path'
+      }).success
+    ).toBe(false)
+    expect(
+      appSettingsUpdateInputSchema.safeParse({
+        ...updateInput,
+        flaskBaseUrl: 'ftp://127.0.0.1:5000'
+      }).success
+    ).toBe(false)
   })
 })

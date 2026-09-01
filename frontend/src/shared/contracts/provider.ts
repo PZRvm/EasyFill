@@ -21,7 +21,8 @@ export const directProviderCapabilitiesSchema = z
   })
   .strict()
 
-// 旧字段兼容层仅保留设置页仍在读取的 maxContextTokens；其余历史字段已随迁移删除。
+// 兼容层能力快照：全部历史遗留字段已随阶段 2 契约双轨清零退役，
+// 容量一律以 maxContext + contextUnit 表达。
 export const providerCapabilitiesSchema = z
   .object({
     structuredOutput: z.boolean(),
@@ -36,7 +37,6 @@ export const providerCapabilitiesSchema = z
     contextUnit: contextUnitSchema.optional(),
     supportsCancellation: z.boolean().optional(),
     supportsTemporaryFileDelete: z.boolean().optional(),
-    maxContextTokens: z.number().int().positive().optional(),
     authModes: z.array(z.enum(['api_key', 'service_token', 'delegated_user_token']))
   })
   .strict()

@@ -235,16 +235,18 @@ describe('审核、结果与设置流程', () => {
   it('设置页只展示公开配置，并允许复制只读的本地存储位置', async () => {
     const user = userEvent.setup()
     apiMocks.system.copyText.mockResolvedValue(undefined)
+    // 步骤 9 契约切换：诊断为存储统计字段；localDataPath 为 Main 派生的真实数据根。
     apiMocks.system.getDiagnostics.mockResolvedValue({
       databaseSizeBytes: 8_912_896,
-      indexStatus: 'ready',
-      indexedFileCount: 0,
-      schemaVersion: 'client-schema-v1',
+      taskCount: 2,
+      libraryEntryCount: 1,
+      storageBytes: 12_646_400,
+      schemaVersion: 'sqlite-v1',
       checkedAt: '2026-08-17T00:00:00.000Z'
     })
     apiMocks.settings.get.mockResolvedValue({
       flaskBaseUrl: 'http://127.0.0.1:5000',
-      localDataPath: '/mock/EasyFill',
+      localDataPath: '/Users/demo/Library/Application Support/EasyFill',
       autoCheckUpdates: true
     })
     apiMocks.provider.getStatus.mockResolvedValue({
@@ -276,9 +278,13 @@ describe('审核、结果与设置流程', () => {
     renderView(<SettingsView />, '/settings', '/settings')
     expect(await screen.findByRole('textbox', { name: '服务器地址' })).toBeInTheDocument()
     expect(screen.getByRole('checkbox', { name: /自动检查应用更新/ })).toBeChecked()
-    expect(screen.getByRole('textbox', { name: '本地存储位置' })).toHaveAttribute('readonly')
+    const localDataPathField = screen.getByRole('textbox', { name: '本地存储位置' })
+    expect(localDataPathField).toHaveAttribute('readonly')
+    expect(localDataPathField).toHaveValue('/Users/demo/Library/Application Support/EasyFill')
     await user.click(screen.getByRole('button', { name: '复制本地存储位置' }))
-    expect(apiMocks.system.copyText).toHaveBeenCalledWith('/mock/EasyFill')
+    expect(apiMocks.system.copyText).toHaveBeenCalledWith(
+      '/Users/demo/Library/Application Support/EasyFill'
+    )
     expect(screen.getByText('已复制')).toBeInTheDocument()
     expect(screen.queryByLabelText(/Key|Token|密码/)).not.toBeInTheDocument()
   })

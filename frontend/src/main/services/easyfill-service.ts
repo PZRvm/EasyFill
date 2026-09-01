@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { statSync } from 'node:fs'
+import { type Dirent, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { copyFile, mkdir, writeFile } from 'node:fs/promises'
-import { basename, dirname, posix } from 'node:path'
+import { basename, dirname, join, posix } from 'node:path'
 import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
-import type { AppSettings } from '@shared/contracts/settings'
+import type { AppSettings, AppSettingsUpdateInput } from '@shared/contracts/settings'
+import { appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import type { StartupCheckResult } from '@shared/contracts/startup'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
@@ -20,8 +21,9 @@ import type {
 import { taskListQuerySchema, taskStatusesForFilter } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
-import { closeDatabase, openDatabase } from '../database'
+import { MIGRATIONS, closeDatabase, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
+import { listLibraryEntries } from '../database/repositories/library-repository'
 import {
   MISSING_TARGET_FILE_NAME,
   createTask,
@@ -55,6 +57,7 @@ import {
   completedAnalysisSteps,
   computeCapacityOutcome,
   computeFileSetHash,
+  defaultProviderBinding,
   deriveDraftTaskState,
   initialAnalysisSteps,
   retryableForErrorCode,
@@ -80,8 +83,8 @@ import type { TaskFileStore } from './task-file-store'
 // IPC 边界零变化：方法名、入参与出参与退役前的内存 Mock 服务完全一致；文件/对话框
 // 相关方法因真实 I/O 改为 async（IPC Handler 本就 await action，Renderer 无感知）。
 //
-// 内存态边界（仅允许三类）：session（鉴权 Mock 至阶段 4）、settings（真实化在
-// 步骤 9）、scenario（场景开关）。任务与资料库数据一律查库。
+// 内存态边界（仅允许三类）：session（鉴权 Mock 至阶段 4）、settings（仅两项可编辑值，
+// localDataPath 由数据根实时派生）、scenario（场景开关）。任务与资料库数据一律查库。
 
 /** 打开对话框选项（与 electron OpenDialogOptions 的交集，properties 只取打开语义）。 */
 export interface EasyFillOpenDialogOptions {
@@ -151,6 +154,43 @@ function cancelledSelectionError(): EasyFillError {
   return taskError('FILE_SELECTION_CANCELLED', '已取消文件选择', false)
 }
 
+/** 当前数据库已应用的最新迁移版本（迁移链唯一入口 MIGRATIONS 的末项）。 */
+function latestSchemaVersion(): number {
+  return MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0
+}
+
+/** 当前 Schema 版本标识（诊断与启动检查展示用，如 sqlite-v1）。 */
+function schemaVersionLabel(): string {
+  return `sqlite-v${latestSchemaVersion()}`
+}
+
+/**
+ * 递归统计目录字节总数（同步执行以保持诊断方法同步签名）。
+ * 目录不存在（新装用户尚无任务副本）返回 0；单个文件读取失败跳过，统计尽力而为。
+ */
+function directorySizeBytes(dir: string): number {
+  let entries: Dirent[]
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  let total = 0
+  for (const entry of entries) {
+    const child = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      total += directorySizeBytes(child)
+    } else if (entry.isFile()) {
+      try {
+        total += statSync(child).size
+      } catch {
+        // 权限或并发删除导致的读取失败只影响该文件计数，不中断整体统计。
+      }
+    }
+  }
+  return total
+}
+
 function whitelistFilter(
   name: string,
   whitelist: Readonly<Record<string, string>>
@@ -197,15 +237,26 @@ export class EasyFillService {
   private readonly scenario: MockScenario
   private readonly injectedDialogs?: EasyFillDialogs
   private readonly dbPath: string
+  /** 应用数据根（库文件所在目录；生产即 userData）：可写探针与 localDataPath 派生依据。 */
+  private readonly dataRootDir: string
+  /** 任务文件存储根：任务副本目录 <tasksRootDir>/tasks/ 的容量统计依据。 */
+  private readonly tasksRootDir: string
   // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
   private session: Session | null = null
-  private settings: AppSettings = clone(mockSettings)
+  // 设置内存态只保留两项可编辑值；localDataPath 由 Main 从数据根实时派生（只读）。
+  // mockSettings 夹具仅提供默认值，其 localDataPath 字段不再被消费。
+  private settings: AppSettingsUpdateInput = {
+    flaskBaseUrl: mockSettings.flaskBaseUrl,
+    autoCheckUpdates: mockSettings.autoCheckUpdates
+  }
   private closed = false
 
   constructor(options: EasyFillServiceOptions) {
     this.scenario = options.scenario ?? 'success'
     this.injectedDialogs = options.dialogs
     this.dbPath = options.dbPath
+    this.dataRootDir = dirname(options.dbPath)
+    this.tasksRootDir = options.tasksRootDir
     // 服务自己打开数据库并执行迁移；close() 统一关闭连接。
     // 重启持久化测试依赖"同一路径先后构造两次服务"验证跨实例可见性。
     this.db = openDatabase(options.dbPath)
@@ -225,43 +276,80 @@ export class EasyFillService {
     }
   }
 
-  // ===== 启动检查 / 会话（Mock 语义迁移；startup 真实化在步骤 9）=====
+  // ===== 启动检查（步骤 9 真实化）/ 会话（鉴权 Mock 至阶段 4）=====
 
+  /**
+   * 启动检查（真实探针）：
+   * - app-data：数据根目录写删临时文件探针；
+   * - task-storage：数据库连接与迁移结果——服务构造成功即代表 openDatabase（含迁移）
+   *   已通过，故正常路径恒 ready；真实初始化失败发生在构造期（Main 据此退出应用），
+   *   failed 路径由 local_startup_failure 场景注入保留；
+   * - client-capability：本地能力自检（分析引擎能力清单可解析即 ready）；
+   * - remote-provider：维持场景口径（ai_timeout / provider_rejected → degraded）。
+   * canContinue 规则：app-data / task-storage 任一 failed 即 false（remote 降级不阻断）。
+   */
   checkStartup(): StartupCheckResult {
     this.assertOpen()
-    const localFailed = this.scenario === 'local_startup_failure'
+    const injected = this.scenario === 'local_startup_failure'
     const remoteDegraded = ['ai_timeout', 'provider_rejected'].includes(this.scenario)
-    return {
-      services: [
-        {
-          id: 'app-data',
-          label: '应用数据目录',
-          status: localFailed ? 'failed' : 'ready',
-          message: localFailed ? '无法访问应用数据目录，请检查系统权限' : '本地数据目录已准备'
-        },
-        {
-          id: 'local-service',
-          label: '任务文件服务',
-          status: localFailed ? 'failed' : 'ready',
-          message: localFailed ? '任务服务初始化失败' : '任务附件与状态服务可用'
-        },
-        {
-          // Shared 枚举仍保留旧 ID；展示文案已改为本阶段实际客户端能力。
-          id: 'search-index',
-          label: '客户端能力',
-          status: localFailed ? 'failed' : 'ready',
-          message: localFailed ? '客户端能力检查未通过' : '容量检查与结构化校验可用'
-        },
-        {
-          id: 'remote-provider',
-          label: 'Flask / AI 服务',
-          status: remoteDegraded ? 'degraded' : 'ready',
-          message: remoteDegraded ? 'Mock Provider 暂不可用' : 'Mock Provider 连接正常'
-        }
-      ],
-      canContinue: !localFailed,
-      checkedAt: nowIso()
+    const appDataWritable = !injected && this.probeDataRootWritable()
+    const taskStorageReady = !injected && this.db.open
+    const capabilityReady = !injected && this.localCapabilitiesReady()
+    const services: StartupCheckResult['services'] = [
+      {
+        id: 'app-data',
+        label: '应用数据目录',
+        status: appDataWritable ? 'ready' : 'failed',
+        message: appDataWritable ? '数据目录写入探针通过' : '无法访问应用数据目录，请检查系统权限'
+      },
+      {
+        id: 'task-storage',
+        label: '任务存储',
+        status: taskStorageReady ? 'ready' : 'failed',
+        message: taskStorageReady
+          ? `本地数据库已就绪，Schema 版本 ${schemaVersionLabel()}`
+          : '本地数据库初始化失败，请重启应用或检查数据目录'
+      },
+      {
+        id: 'client-capability',
+        label: '客户端能力',
+        status: capabilityReady ? 'ready' : 'failed',
+        message: capabilityReady
+          ? '容量检查与结构化校验能力可用'
+          : '客户端能力检查未通过，请重试启动检查'
+      },
+      {
+        id: 'remote-provider',
+        label: 'Flask / AI 服务',
+        status: remoteDegraded ? 'degraded' : 'ready',
+        message: remoteDegraded ? 'Mock Provider 暂不可用' : 'Mock Provider 连接正常'
+      }
+    ]
+    const canContinue = services
+      .filter((service) => ['app-data', 'task-storage'].includes(service.id))
+      .every((service) => service.status !== 'failed')
+    return { services, canContinue, checkedAt: nowIso() }
+  }
+
+  /** 数据根目录可写探针：写入并删除一个带时间戳的临时文件，任何一步失败都视为不可写。 */
+  private probeDataRootWritable(): boolean {
+    try {
+      const probeFile = join(this.dataRootDir, `.easyfill-probe-${process.pid}-${Date.now()}`)
+      writeFileSync(probeFile, 'easyfill-startup-probe', 'utf8')
+      rmSync(probeFile, { force: true })
+      return true
+    } catch {
+      return false
     }
+  }
+
+  /** 本地能力自检：分析引擎依赖的能力清单（Provider 绑定与容量上限）可解析即视为可用。 */
+  private localCapabilitiesReady(): boolean {
+    const binding = defaultProviderBinding()
+    return (
+      Boolean(binding.providerId && binding.modelId) &&
+      (mockProvider.capabilities.maxContext ?? 0) > 0
+    )
   }
 
   register(input: RegisterInput): Session {
@@ -934,15 +1022,27 @@ export class EasyFillService {
     }
   }
 
-  // ===== 诊断 / 设置 / Provider（Mock 语义迁移；真实化在步骤 9）=====
+  // ===== 诊断 / 设置 / Provider（步骤 9 真实化）=====
 
+  /**
+   * 系统诊断（真实统计）：
+   * - 计数走仓储（owner 隔离：只统计当前登录用户的任务与资料库条目）；
+   * - databaseSizeBytes 为库文件字节数；storageBytes 为库文件 + 任务受控副本目录
+   *   （<tasksRootDir>/tasks）合计（资料库副本目录由 LibraryService 管辖，不在
+   *   核心服务注入边界内，暂不并入）；
+   * - schemaVersion 取自迁移链末位版本（MIGRATIONS 唯一入口，不在服务层执行 SQL）。
+   */
   getDiagnostics(): SystemDiagnostics {
-    this.assertSession()
+    const ownerLocalId = this.assertSession().user.id
+    const taskCount = listTasksByOwner(this.db, ownerLocalId).length
+    const libraryEntryCount = listLibraryEntries(this.db, ownerLocalId).total
+    const databaseSizeBytes = this.databaseSizeBytes()
     return {
-      databaseSizeBytes: this.databaseSizeBytes(),
-      indexStatus: this.scenario === 'local_startup_failure' ? 'failed' : 'ready',
-      indexedFileCount: 0,
-      schemaVersion: 'direct-mock-v1',
+      databaseSizeBytes,
+      taskCount,
+      libraryEntryCount,
+      storageBytes: databaseSizeBytes + directorySizeBytes(join(this.tasksRootDir, 'tasks')),
+      schemaVersion: schemaVersionLabel(),
       checkedAt: nowIso()
     }
   }
@@ -954,12 +1054,16 @@ export class EasyFillService {
 
   getSettings(): AppSettings {
     this.assertSession()
-    return clone(this.settings)
+    // localDataPath 由 Main 从真实数据根（库文件所在目录）派生，只读输出；
+    // 内存态仅保留两项可编辑设置，Renderer 无法通过任何途径改写路径。
+    return { ...this.settings, localDataPath: this.dataRootDir }
   }
 
-  updateSettings(input: AppSettings): void {
+  updateSettings(input: AppSettingsUpdateInput): void {
     this.assertSession()
-    this.settings = clone(input)
+    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过更新输入契约，
+    // 严格模式拒绝 localDataPath 与任何未知字段。
+    this.settings = appSettingsUpdateInputSchema.parse(input)
   }
 
   getProviderStatus(): ProviderDescriptor {

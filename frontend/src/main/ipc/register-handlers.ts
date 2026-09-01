@@ -10,7 +10,7 @@ import {
 } from '@shared/contracts/library'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { pagedResultSchema } from '@shared/contracts/pagination'
-import { appSettingsSchema } from '@shared/contracts/settings'
+import { appSettingsSchema, appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
 import {
@@ -210,8 +210,13 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   registerValidatedHandler(IPC_CHANNELS.settings.get, voidSchema, appSettingsSchema, () =>
     service.getSettings()
   )
-  registerValidatedHandler(IPC_CHANNELS.settings.update, appSettingsSchema, voidSchema, (input) =>
-    service.updateSettings(input)
+  // settings.update 只接受两项可编辑设置（步骤 9 契约拆分）：localDataPath 等路径
+  // 字段在严格模式边界被拒，路径真相始终由 Main 派生。
+  registerValidatedHandler(
+    IPC_CHANNELS.settings.update,
+    appSettingsUpdateInputSchema,
+    voidSchema,
+    (input) => service.updateSettings(input)
   )
 
   // 资料库域：上传无 Renderer 入参（文件选择由 Main 掌控），list 允许可选筛选与分页

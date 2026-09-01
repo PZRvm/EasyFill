@@ -1,4 +1,4 @@
-import { Activity, CircleAlert, CircleCheck, Download, FileClock, HardDrive } from 'lucide-react'
+import { Activity, Database, Download, FolderOpen, HardDrive, ListChecks } from 'lucide-react'
 import styled from 'styled-components'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import { Button } from '../../../components/Button/Button'
@@ -11,16 +11,6 @@ interface SystemDiagnosticsPanelProps {
   onExport: () => void
 }
 
-const diagnosticStatusLabels: Record<
-  SystemDiagnostics['indexStatus'],
-  { label: string; tone: 'success' | 'processing' | 'warning' | 'danger' }
-> = {
-  ready: { label: '任务服务可用', tone: 'success' },
-  indexing: { label: '正在刷新客户端状态', tone: 'processing' },
-  degraded: { label: '任务诊断需关注', tone: 'warning' },
-  failed: { label: '任务诊断不可用', tone: 'danger' }
-}
-
 const Wrapper = styled.div`
   padding: ${({ theme }) => theme.spacing.lg};
   border: 1px solid ${({ theme }) => theme.colors.border.subtle};
@@ -29,8 +19,7 @@ const Wrapper = styled.div`
 
   .system-diagnostics__header,
   .system-diagnostics__metric,
-  .system-diagnostics__footer,
-  .system-diagnostics__status {
+  .system-diagnostics__footer {
     display: flex;
     align-items: center;
   }
@@ -67,7 +56,7 @@ const Wrapper = styled.div`
 
   .system-diagnostics__grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: ${({ theme }) => theme.spacing.md};
     margin-top: ${({ theme }) => theme.spacing.lg};
   }
@@ -95,36 +84,6 @@ const Wrapper = styled.div`
     white-space: nowrap;
   }
 
-  .system-diagnostics__status {
-    width: fit-content;
-    gap: ${({ theme }) => theme.spacing.xs};
-    min-height: 26px;
-    padding: 0 ${({ theme }) => theme.spacing.sm};
-    border-radius: ${({ theme }) => theme.radii.sm};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    font-weight: ${({ theme }) => theme.typography.weightMedium};
-  }
-
-  .system-diagnostics__status--success {
-    color: ${({ theme }) => theme.colors.fileStatus.parsed};
-    background: ${({ theme }) => theme.colors.fileStatus.parsedSurface};
-  }
-
-  .system-diagnostics__status--processing {
-    color: ${({ theme }) => theme.colors.fileStatus.processing};
-    background: ${({ theme }) => theme.colors.fileStatus.processingSurface};
-  }
-
-  .system-diagnostics__status--warning {
-    color: ${({ theme }) => theme.colors.text.warning};
-    background: ${({ theme }) => theme.colors.statusSurface.inferred};
-  }
-
-  .system-diagnostics__status--danger {
-    color: ${({ theme }) => theme.colors.text.danger};
-    background: ${({ theme }) => theme.colors.statusSurface.conflict};
-  }
-
   .system-diagnostics__footer {
     margin-top: ${({ theme }) => theme.spacing.lg};
   }
@@ -143,16 +102,13 @@ const Wrapper = styled.div`
   }
 `
 
-// 旧诊断字段只在此翻译为客户端与任务兼容语义，不向现行界面泄漏旧业务模型。
+// 诊断面板只渲染 Main 统计的真实存储摘要；计数为当前登录用户的任务与资料条目数。
 export function SystemDiagnosticsPanel({
   diagnostics,
   exporting,
   exportMessage,
   onExport
 }: SystemDiagnosticsPanelProps): React.JSX.Element {
-  const taskStatus = diagnosticStatusLabels[diagnostics.indexStatus]
-  const TaskStatusIcon = taskStatus.tone === 'success' ? CircleCheck : CircleAlert
-
   return (
     <Wrapper>
       <section aria-labelledby="system-diagnostics-title">
@@ -171,30 +127,34 @@ export function SystemDiagnosticsPanel({
           <article className="system-diagnostics__metric">
             <HardDrive size={17} strokeWidth={1.9} aria-hidden="true" />
             <div className="system-diagnostics__metric-copy">
-              <p className="system-diagnostics__metric-label">任务存储占用</p>
+              <p className="system-diagnostics__metric-label">本地存储占用</p>
               <p className="system-diagnostics__metric-value">
-                {formatBytes(diagnostics.databaseSizeBytes)}
+                {formatBytes(diagnostics.storageBytes)}
               </p>
             </div>
           </article>
           <article className="system-diagnostics__metric">
-            <Activity size={17} strokeWidth={1.9} aria-hidden="true" />
+            <ListChecks size={17} strokeWidth={1.9} aria-hidden="true" />
             <div className="system-diagnostics__metric-copy">
-              <p className="system-diagnostics__metric-label">客户端状态</p>
-              <p
-                className={`system-diagnostics__status system-diagnostics__status--${taskStatus.tone}`}
-              >
-                <TaskStatusIcon size={14} strokeWidth={2.1} aria-hidden="true" />
-                {taskStatus.label}
+              <p className="system-diagnostics__metric-label">任务数量</p>
+              <p className="system-diagnostics__metric-value">{diagnostics.taskCount} 个任务</p>
+            </div>
+          </article>
+          <article className="system-diagnostics__metric">
+            <FolderOpen size={17} strokeWidth={1.9} aria-hidden="true" />
+            <div className="system-diagnostics__metric-copy">
+              <p className="system-diagnostics__metric-label">资料条目</p>
+              <p className="system-diagnostics__metric-value">
+                {diagnostics.libraryEntryCount} 个条目
               </p>
             </div>
           </article>
           <article className="system-diagnostics__metric">
-            <FileClock size={17} strokeWidth={1.9} aria-hidden="true" />
+            <Database size={17} strokeWidth={1.9} aria-hidden="true" />
             <div className="system-diagnostics__metric-copy">
-              <p className="system-diagnostics__metric-label">兼容记录摘要</p>
+              <p className="system-diagnostics__metric-label">数据库</p>
               <p className="system-diagnostics__metric-value">
-                {diagnostics.indexedFileCount} 条 · {diagnostics.schemaVersion}
+                {formatBytes(diagnostics.databaseSizeBytes)} · {diagnostics.schemaVersion}
               </p>
             </div>
           </article>

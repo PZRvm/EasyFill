@@ -153,9 +153,9 @@ describe('鉴权与启动流程', () => {
   it('启动页允许远程降级时继续，但清楚标注受限状态', async () => {
     apiMocks.system.checkStartup.mockResolvedValue({
       services: [
-        { id: 'app-data', label: '应用数据目录', status: 'ready', message: '安全目录已准备' },
-        { id: 'local-service', label: '任务存储', status: 'ready', message: '任务服务可用' },
-        { id: 'search-index', label: '客户端能力', status: 'ready', message: '容量检查可用' },
+        { id: 'app-data', label: '应用数据目录', status: 'ready', message: '写入探针通过' },
+        { id: 'task-storage', label: '任务存储', status: 'ready', message: '数据库已就绪' },
+        { id: 'client-capability', label: '客户端能力', status: 'ready', message: '能力可用' },
         {
           id: 'remote-provider',
           label: 'Flask / AI 服务',

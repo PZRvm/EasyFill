@@ -6,7 +6,7 @@ import type {
   LibraryUpdateInput
 } from './contracts/library'
 import type { PagedResult } from './contracts/pagination'
-import type { AppSettings } from './contracts/settings'
+import type { AppSettings, AppSettingsUpdateInput } from './contracts/settings'
 import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
 import type { SystemDiagnostics } from './contracts/system'
@@ -65,7 +65,8 @@ export interface EasyFillAPI {
   }
   settings: {
     get(): Promise<AppSettings>
-    update(input: AppSettings): Promise<void>
+    // 更新输入只含两项可编辑设置；localDataPath 由 Main 派生只读输出（步骤 9 拆分）。
+    update(input: AppSettingsUpdateInput): Promise<void>
   }
   provider: {
     getStatus(): Promise<ProviderDescriptor>

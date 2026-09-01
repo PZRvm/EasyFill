@@ -40,14 +40,15 @@ const provider: ProviderDescriptor = {
 
 const diagnostics: SystemDiagnostics = {
   databaseSizeBytes: 8_912_896,
-  indexStatus: 'ready',
-  indexedFileCount: 3,
-  schemaVersion: 'client-schema-v1',
+  taskCount: 3,
+  libraryEntryCount: 2,
+  storageBytes: 12_646_400,
+  schemaVersion: 'sqlite-v1',
   checkedAt: '2026-08-17T00:00:00.000Z'
 }
 
 describe('阶段 1 设置能力', () => {
-  it('展示脱敏直接能力和 Mock 边界，并翻译旧诊断字段', () => {
+  it('展示脱敏直接能力、Mock 边界与真实存储统计', () => {
     const { container } = render(
       <StyleProvider>
         <ProviderStatusPanel provider={provider} checking={false} onCheck={vi.fn()} />
@@ -69,8 +70,13 @@ describe('阶段 1 设置能力', () => {
     expect(screen.getByText('10.0 MB')).toBeInTheDocument()
     expect(screen.getByText('32,000 token')).toBeInTheDocument()
     expect(screen.getByText('4,000 token')).toBeInTheDocument()
-    expect(screen.getByText('任务服务可用')).toBeInTheDocument()
-    expect(screen.getByText('兼容记录摘要')).toBeInTheDocument()
+    // 诊断面板：存储统计来自 Main 真实计数（任务数 / 条目数 / 占用 / 库版本）。
+    expect(screen.getByText('本地存储占用')).toBeInTheDocument()
+    expect(screen.getByText('12.1 MB')).toBeInTheDocument()
+    expect(screen.getByText('3 个任务')).toBeInTheDocument()
+    expect(screen.getByText('2 个条目')).toBeInTheDocument()
+    expect(screen.getByText(/8\.5 MB · sqlite-v1/)).toBeInTheDocument()
+    // 旧知识库诊断语义（索引）不出现在现行界面。
     expect(container.textContent).not.toContain(`${'索'}${'引'}`)
     expect(
       screen.queryByRole('textbox', { name: /Provider|Secret|Token/i })
