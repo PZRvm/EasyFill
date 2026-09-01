@@ -95,7 +95,8 @@ describe('阶段 1 入口与资料库路由', () => {
     apiMocks.auth.logout.mockResolvedValue(undefined)
     apiMocks.auth.clearSession.mockResolvedValue(undefined)
     apiMocks.system.checkStartup.mockResolvedValue(startupResult)
-    apiMocks.library.list.mockResolvedValue([])
+    // 步骤 8 起资料库列表为服务端分页信封（空库第 1 页）。
+    apiMocks.library.list.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 })
     apiMocks.library.get.mockRejectedValue(libraryEntryNotFound)
     apiMocks.provider.getStatus.mockResolvedValue({
       providerId: 'mock',

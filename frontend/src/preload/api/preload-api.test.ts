@@ -127,20 +127,29 @@ describe('类型化 Preload API', () => {
 
     await libraryApi.addFiles()
     await libraryApi.list()
-    await libraryApi.list({ tag: '成绩', keyword: '成绩单' })
+    await libraryApi.list({ tag: '成绩', keyword: '成绩单', page: 2, pageSize: 10 })
     await libraryApi.get('library-entry-1')
     await libraryApi.update({ entryId: 'library-entry-1', tags: ['成绩'] })
     await libraryApi.remove('library-entry-1')
 
     expect(electronMocks.invoke.mock.calls).toEqual([
-      // addFiles 无参数；list 无参调用传 undefined、携带筛选时原样转发查询对象；
+      // addFiles 无参数；list 无参调用传 undefined、携带筛选与分页时原样转发查询对象；
       // update 携带输入对象；remove 只携带 entryId，不含任何路径字段。
       [IPC_CHANNELS.library.addFiles, undefined],
       [IPC_CHANNELS.library.list, undefined],
-      [IPC_CHANNELS.library.list, { tag: '成绩', keyword: '成绩单' }],
+      [IPC_CHANNELS.library.list, { tag: '成绩', keyword: '成绩单', page: 2, pageSize: 10 }],
       [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],
       [IPC_CHANNELS.library.update, { entryId: 'library-entry-1', tags: ['成绩'] }],
       [IPC_CHANNELS.library.remove, { entryId: 'library-entry-1' }]
+    ])
+  })
+
+  it('任务列表查询携带筛选与分页参数原样转发', async () => {
+    await tasksApi.list({ filter: 'active', page: 2, pageSize: 5 })
+
+    expect(electronMocks.invoke.mock.calls).toEqual([
+      // 筛选与分页参数不经 Preload 改写，全部交由 Main 按分页契约校验执行。
+      [IPC_CHANNELS.tasks.list, { filter: 'active', page: 2, pageSize: 5 }]
     ])
   })
 

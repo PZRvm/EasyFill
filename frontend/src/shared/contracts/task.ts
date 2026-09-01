@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { easyFillErrorSchema } from '../errors'
+import { pageQuerySchema } from './pagination'
 import { reportSummarySchema, validationIssueSchema } from './report'
 
 export const fieldStatusSchema = z.enum(['Confirmed', 'Inferred', 'Missing', 'Conflict'])
@@ -56,6 +57,13 @@ export function taskStatusesForFilter(filter: TaskFilter): readonly TaskStatus[]
       return null
   }
 }
+
+// tasks.list 入参（步骤 8 服务端分页切换）：filter 可选，page/pageSize 复用分页契约的
+// 规则与默认值（省略时等价于第 1 页、每页 20 条）。筛选与分页全部由 Main 执行，
+// Renderer 不再本地过滤切片；严格对象，额外字段在 IPC 边界直接拒绝。
+export const taskListQuerySchema = pageQuerySchema
+  .extend({ filter: taskFilterSchema.optional() })
+  .strict()
 
 export const taskFileRoleSchema = z.enum(['target_workbook', 'source'])
 export const taskFileStatusSchema = z.enum(['pending', 'reading', 'ready', 'failed'])
@@ -391,6 +399,8 @@ export const submitReviewInputSchema = z
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
 export type TaskFilter = z.infer<typeof taskFilterSchema>
+// 入参类型取 z.input：page/pageSize 有默认值，调用方可以省略（省略即契约默认页）。
+export type TaskListQuery = z.input<typeof taskListQuerySchema>
 export type TaskFileRole = z.infer<typeof taskFileRoleSchema>
 export type TaskFileStatus = z.infer<typeof taskFileStatusSchema>
 export type ContextBudgetStatus = z.infer<typeof contextBudgetStatusSchema>

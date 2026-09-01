@@ -5,6 +5,7 @@ import type {
   LibraryQuery,
   LibraryUpdateInput
 } from './contracts/library'
+import type { PagedResult } from './contracts/pagination'
 import type { AppSettings } from './contracts/settings'
 import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
@@ -14,7 +15,8 @@ import type {
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
-  TaskFile
+  TaskFile,
+  TaskListQuery
 } from './contracts/task'
 
 // Renderer 可调用的能力必须在此显式声明，Preload 不暴露 ipcRenderer 或任意 Channel。
@@ -34,7 +36,8 @@ export interface EasyFillAPI {
   }
   tasks: {
     createDraft(input: CreateTaskDraftInput): Promise<FillTaskState>
-    list(): Promise<FillTaskState[]>
+    // 列表为服务端筛选与分页（步骤 8）：入参省略时等价于“全部”第 1 页、每页 20 条。
+    list(query?: TaskListQuery): Promise<PagedResult<FillTaskState>>
     get(taskId: string): Promise<FillTaskState>
     setTargetFile(taskId: string): Promise<TaskFile>
     addSourceFiles(taskId: string): Promise<TaskFile[]>
@@ -54,7 +57,8 @@ export interface EasyFillAPI {
   library: {
     // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。
     addFiles(): Promise<LibraryConflict>
-    list(query?: LibraryQuery): Promise<LibraryEntry[]>
+    // 列表为服务端筛选与分页（步骤 8）：入参省略时等价于第 1 页、每页 20 条。
+    list(query?: LibraryQuery): Promise<PagedResult<LibraryEntry>>
     get(entryId: string): Promise<LibraryEntry>
     update(input: LibraryUpdateInput): Promise<LibraryEntry>
     remove(entryId: string): Promise<void>

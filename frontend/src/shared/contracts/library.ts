@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { pageQuerySchema } from './pagination'
 
 // 资料库（仅元数据）契约：条目只携带名称、描述、标签和只读文件信息；
 // 副本存储位置（storageKey/路径）只存在于 Main 内部模型，永不进入 Renderer。
@@ -50,8 +51,11 @@ export const libraryConflictSchema = z
   })
   .strict()
 
-export const libraryQuerySchema = z
-  .object({
+// library.list 入参（步骤 8 服务端分页切换）：tag/keyword 筛选 + 分页字段，
+// page/pageSize 复用分页契约的规则与默认值（省略时等价于第 1 页、每页 20 条）。
+// 筛选与分页全部由 Main 执行，Renderer 不再本地过滤切片；严格对象拒绝额外字段。
+export const libraryQuerySchema = pageQuerySchema
+  .extend({
     tag: libraryTagSchema.optional(),
     keyword: z.string().trim().max(LIBRARY_KEYWORD_MAX_LENGTH).optional()
   })
@@ -71,6 +75,7 @@ export const libraryEntryIdInputSchema = z.object({ entryId: z.string().min(1) }
 export type LibraryEntry = z.infer<typeof libraryEntrySchema>
 export type LibraryAddInput = z.infer<typeof libraryAddInputSchema>
 export type LibraryConflict = z.infer<typeof libraryConflictSchema>
-export type LibraryQuery = z.infer<typeof libraryQuerySchema>
+// 入参类型取 z.input：page/pageSize 有默认值，调用方可以省略（省略即契约默认页）。
+export type LibraryQuery = z.input<typeof libraryQuerySchema>
 export type LibraryUpdateInput = z.infer<typeof libraryUpdateInputSchema>
 export type LibraryEntryIdInput = z.infer<typeof libraryEntryIdInputSchema>

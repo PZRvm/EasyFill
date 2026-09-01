@@ -133,7 +133,7 @@ describe('Main IPC 严格边界', () => {
     })
   })
 
-  it('资料库 list 输出通过条目 Schema，错误统一信封', async () => {
+  it('资料库 list 输出通过分页条目 Schema，错误统一信封', async () => {
     registerIpcHandlers(services)
 
     const listHandler = electronMocks.handlers.get(IPC_CHANNELS.library.list)
@@ -148,9 +148,55 @@ describe('Main IPC 严格边界', () => {
       error: { code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false }
     })
 
-    // 步骤 7 起资料库为真实存储：新库从空开始，tag 精确筛选在空库上返回空列表。
+    // 步骤 7 起资料库为真实存储、步骤 8 起为服务端分页：新库从空开始，
+    // tag 精确筛选在空库上返回第 1 页空列表与零总数（分页信封形状）。
     const listed = await listHandler?.({}, { tag: '个人信息' })
     expect(listed).toMatchObject({ ok: true })
-    expect((listed as { data: unknown[] }).data).toEqual([])
+    expect((listed as { data: unknown }).data).toEqual({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 20
+    })
+  })
+
+  it('任务 list 接受筛选分页入参返回分页信封，非法分页在边界被拒', async () => {
+    login()
+    for (let index = 0; index < 3; index += 1) {
+      core.createTaskDraft({ name: `分页边界任务 ${index + 1}` })
+    }
+    registerIpcHandlers(services)
+
+    const listHandler = electronMocks.handlers.get(IPC_CHANNELS.tasks.list)
+
+    // 草稿属于 'pending' 筛选：第 1 页 5 条容量下 3 条草稿全部返回，total 如实计数。
+    const listed = await listHandler?.({}, { filter: 'pending', page: 1, pageSize: 5 })
+    expect(listed).toMatchObject({ ok: true })
+    const data = (
+      listed as {
+        data: { items: Array<{ name: string }>; total: number; page: number; pageSize: number }
+      }
+    ).data
+    expect(data.items.map((task) => task.name)).toEqual([
+      '分页边界任务 3',
+      '分页边界任务 2',
+      '分页边界任务 1'
+    ])
+    expect(data).toMatchObject({ total: 3, page: 1, pageSize: 5 })
+
+    // 无参调用等价于“全部”第 1 页、每页 20 条（分页契约默认值）。
+    const defaulted = await listHandler?.({}, undefined)
+    expect((defaulted as { data: { page: number; pageSize: number; total: number } }).data).toEqual(
+      { items: expect.any(Array), total: 3, page: 1, pageSize: 20 }
+    )
+
+    // 额外字段（如越权的路径）在输入 Schema 边界被拒，不触达 Service。
+    const listSpy = vi.spyOn(core, 'listTasks')
+    const rejected = await listHandler?.({}, { filter: 'all', page: 1, pageSize: 20, extra: true })
+    expect(listSpy).not.toHaveBeenCalled()
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT', retryable: false }
+    })
   })
 })

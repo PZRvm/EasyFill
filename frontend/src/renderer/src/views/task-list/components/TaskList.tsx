@@ -1,22 +1,21 @@
 import { ArrowRight, Ban, FileSpreadsheet, RotateCcw } from 'lucide-react'
 import styled from 'styled-components'
-import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
+import type { FillTaskState, TaskFilter, TaskStatus } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
 import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { formatBytes, formatTaskTimestamp } from '../../../features/format'
 import { taskStatusMeta } from '../../../features/task-status'
 
-// 状态筛选值导出给页面持有：筛选与分页都属页面状态，列表组件保持纯展示。
-export type TaskFilter = 'all' | 'active' | 'pending' | 'completed' | 'recoverable'
 type TaskActionKind = 'cancel' | 'retry'
 
 interface TaskListProps {
-  // 当前页切片：页面已完成状态筛选与 paginate 分页，组件不再自行过滤。
+  // 当前页任务：服务端已按筛选与分页返回，组件不再自行过滤或切片。
   tasks: FillTaskState[]
-  // 全量任务数：区分“还没有填表任务”与“当前筛选没有任务”两种空态。
-  totalCount: number
-  // 筛选后总条数：工具栏“当前 N 个”计数基于筛选结果而非当前页切片。
-  filteredCount: number
+  // 筛选后总条数（服务端 total）：工具栏“当前 N 个”计数基于筛选结果而非当前页切片。
+  total: number
+  // 当前是否为“全部”筛选：区分“还没有填表任务”与“当前筛选没有任务”两种空态
+  // （服务端筛选后页面只掌握筛选总数，是否启用筛选由该标志表达）。
+  unfiltered: boolean
   // 受控筛选值与变更回调：切换筛选由页面负责重置回第 1 页。
   filter: TaskFilter
   onFilterChange: (filter: TaskFilter) => void
@@ -38,8 +37,8 @@ const filterOptions: ReadonlyArray<{ value: TaskFilter; label: string }> = [
   { value: 'recoverable', label: '失败与取消' }
 ]
 
-// 仅可取消状态仍由卡片动作分流使用；筛选语义的状态集合（进行中/待处理等）
-// 已随筛选状态一起上提到页面，由页面在切片前统一解释。
+// 仅可取消状态仍由卡片动作分流使用（与 Main 状态机一致）；筛选语义的状态集合
+// （进行中/待处理等）自步骤 8 起由 Main 按 taskStatusesForFilter 在服务端解释。
 const cancellableStatuses = new Set<TaskStatus>([
   'preparing_files',
   'checking_context',
@@ -337,11 +336,12 @@ function TaskListSkeleton(): React.JSX.Element {
   )
 }
 
-// 网格卡片列表只负责密集展示和合法动作分流；筛选与分页状态由页面持有并切片后传入。
+// 网格卡片列表只负责密集展示和合法动作分流；筛选与分页由页面持有状态并经服务端
+// 请求后把当前页传入，组件不解释筛选语义。
 export function TaskList({
   tasks,
-  totalCount,
-  filteredCount,
+  total,
+  unfiltered,
   filter,
   onFilterChange,
   loading,
@@ -371,20 +371,20 @@ export function TaskList({
             </button>
           ))}
         </div>
-        <span className="task-list__count">当前 {filteredCount} 个</span>
+        <span className="task-list__count">当前 {total} 个</span>
       </div>
 
       {loading ? <TaskListSkeleton /> : null}
-      {!loading && filteredCount === 0 ? (
+      {!loading && total === 0 ? (
         <EmptyState
-          title={totalCount === 0 ? '还没有填表任务' : '当前筛选没有任务'}
+          title={unfiltered ? '还没有填表任务' : '当前筛选没有任务'}
           description={
-            totalCount === 0
+            unfiltered
               ? '创建任务后，依次选择一张目标表和完整来源材料，系统会先复核容量再整批分析。'
               : '切换上方状态筛选，继续其他任务。'
           }
           action={
-            totalCount === 0 ? (
+            unfiltered ? (
               <Button variant="primary" disabled={!canCreateTask} onClick={onCreateTask}>
                 创建第一个任务
               </Button>

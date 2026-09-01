@@ -7,8 +7,10 @@ import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { formatBytes, formatTaskTimestamp } from '../../../features/format'
 
 interface LibraryCardListProps {
+  /** 当前页条目：服务端已按筛选与分页返回，组件不再自行过滤或切片。 */
   entries: readonly LibraryEntry[]
-  totalCount: number
+  /** 库本身是否为空（无筛选且服务端 total 为 0）：区分两种空态的判据。 */
+  libraryIsEmpty: boolean
   loading: boolean
   uploading: boolean
   onOpenEntry: (entry: LibraryEntry) => void
@@ -213,10 +215,10 @@ function LibraryListSkeleton(): React.JSX.Element {
   )
 }
 
-// 卡片列表只负责密集展示与删除入口分流；筛选、刷新与确认流程由页面编排。
+// 卡片列表只负责密集展示与删除入口分流；筛选、分页、刷新与确认流程由页面编排。
 export function LibraryCardList({
   entries,
-  totalCount,
+  libraryIsEmpty,
   loading,
   uploading,
   onOpenEntry,
@@ -227,7 +229,6 @@ export function LibraryCardList({
 
   if (entries.length === 0) {
     // 空态区分两种：库本身为空引导上传；有筛选时提示清除条件（入口在工具栏，避免重复动作）。
-    const libraryIsEmpty = totalCount === 0
     return (
       <EmptyState
         title={libraryIsEmpty ? '资料库还是空的' : '没有符合筛选的资料'}

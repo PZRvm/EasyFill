@@ -7,8 +7,8 @@ interface LibraryToolbarProps {
   availableTags: readonly string[]
   selectedTag: string
   keyword: string
+  /** 筛选后总数（服务端 total）：服务端筛选后页面只掌握筛选结果计数。 */
   resultCount: number
-  totalCount: number
   hasActiveFilters: boolean
   onSelectTag: (tag: string) => void
   onChangeKeyword: (keyword: string) => void
@@ -106,13 +106,12 @@ const Wrapper = styled.div`
   }
 `
 
-// 工具栏只承载筛选与搜索的受控输入；状态与匹配逻辑全部由 feature 层派生。
+// 工具栏只承载筛选与搜索的受控输入；筛选匹配与计数全部由服务端执行后回传。
 export function LibraryToolbar({
   availableTags,
   selectedTag,
   keyword,
   resultCount,
-  totalCount,
   hasActiveFilters,
   onSelectTag,
   onChangeKeyword,
@@ -160,9 +159,7 @@ export function LibraryToolbar({
             </Button>
           ) : null}
         </div>
-        <p className="library-toolbar__count">
-          当前 {resultCount} / 共 {totalCount} 份
-        </p>
+        <p className="library-toolbar__count">当前 {resultCount} 份</p>
       </div>
     </Wrapper>
   )

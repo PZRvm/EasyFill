@@ -4,7 +4,13 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
+import { DEFAULT_PAGE_SIZE } from '@shared/contracts/pagination'
+import {
+  taskStatusesForFilter,
+  type FillTaskState,
+  type TaskFilter,
+  type TaskStatus
+} from '@shared/contracts/task'
 import { StyleProvider } from '../../app/providers/StyleProvider'
 
 const apiMocks = vi.hoisted(() => ({
@@ -19,11 +25,13 @@ vi.mock('../../services/easyfill-api', () => ({
   }
 }))
 
-vi.mock('../../app/providers/session-context', () => ({
-  useSession: () => ({
-    handleApiError: (error: unknown) => error
-  })
-}))
+// 稳定引用的错误处理桩：每次渲染生成新函数会让列表 effect 因依赖变化陷入重复拉取。
+vi.mock('../../app/providers/session-context', () => {
+  const handleApiError = (error: unknown): unknown => error
+  return {
+    useSession: () => ({ handleApiError })
+  }
+})
 
 vi.mock('../../app/app-shell-context', () => ({
   useAppShellContext: () => ({ aiTaskAvailable: true })
@@ -71,6 +79,34 @@ function createTask(status: TaskStatus, id = `task-${status}`): FillTaskState {
   }
 }
 
+/**
+ * 模拟 Main 的服务端列表：按共享的 taskStatusesForFilter 计算筛选子集，
+ * 再按 page/pageSize 取当前页。页面测试只验证“请求参数 → 渲染结果”，
+ * 筛选映射本身的正确性由 Main 仓储与服务测试覆盖（此处直接复用共享常量）。
+ */
+function mockTaskServer(getTasks: () => FillTaskState[]): void {
+  apiMocks.list.mockImplementation(
+    async (query?: { filter?: TaskFilter; page?: number; pageSize?: number }) => {
+      const filter = query?.filter ?? 'all'
+      const statuses = taskStatusesForFilter(filter)
+      const filtered = statuses
+        ? getTasks().filter((task) => statuses.includes(task.status))
+        : [...getTasks()]
+      const page = query?.page ?? 1
+      const pageSize = query?.pageSize ?? DEFAULT_PAGE_SIZE
+      const items: FillTaskState[] = []
+      for (
+        let index = (page - 1) * pageSize;
+        index < page * pageSize && index < filtered.length;
+        index += 1
+      ) {
+        items.push(filtered[index])
+      }
+      return { items, total: filtered.length, page, pageSize }
+    }
+  )
+}
+
 function LocationProbe(): React.JSX.Element {
   const location = useLocation()
   return <p data-testid="location">{`${location.pathname}${location.search}`}</p>
@@ -99,7 +135,7 @@ describe('阶段 1 任务队列', () => {
   })
 
   it('用图标、中文和语义色覆盖现行任务状态', async () => {
-    apiMocks.list.mockResolvedValue(statusLabels.map(([status]) => createTask(status)))
+    mockTaskServer(() => statusLabels.map(([status]) => createTask(status)))
     renderTaskList()
 
     await screen.findByRole('article', { name: 'draft 任务任务' })
@@ -111,7 +147,7 @@ describe('阶段 1 任务队列', () => {
   })
 
   it('以网格卡片列表呈现任务，卡内微标签替代共享表头', async () => {
-    apiMocks.list.mockResolvedValue([createTask('completed'), createTask('draft')])
+    mockTaskServer(() => [createTask('completed'), createTask('draft')])
     renderTaskList()
 
     const rows = await screen.findAllByRole('article')
@@ -131,7 +167,7 @@ describe('阶段 1 任务队列', () => {
     const user = userEvent.setup()
     const activeTask = createTask('analyzing', 'task-active')
     const failedTask = createTask('failed', 'task-failed')
-    apiMocks.list.mockResolvedValue([activeTask, failedTask])
+    mockTaskServer(() => [activeTask, failedTask])
     apiMocks.cancel.mockResolvedValue({ ...activeTask, status: 'cancelled' })
     apiMocks.retry.mockResolvedValue({
       ...failedTask,
@@ -152,7 +188,7 @@ describe('阶段 1 任务队列', () => {
 
   it('草稿主动作统一使用状态路由并保留任务 ID', async () => {
     const user = userEvent.setup()
-    apiMocks.list.mockResolvedValue([createTask('draft', 'task draft')])
+    mockTaskServer(() => [createTask('draft', 'task draft')])
     renderTaskList()
 
     await user.click(await screen.findByRole('button', { name: '继续配置' }))
@@ -175,7 +211,11 @@ const paginationStatuses: ReadonlyArray<TaskStatus> = [
   'completed'
 ]
 
-describe('任务列表分页', () => {
+const paginationTasks: FillTaskState[] = paginationStatuses.map((status, index) =>
+  createTask(status, `task-page-${index}`)
+)
+
+describe('任务列表服务端分页', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -184,15 +224,19 @@ describe('任务列表分页', () => {
     cleanup()
   })
 
-  function mockPaginationTasks(): void {
-    apiMocks.list.mockResolvedValue(
-      paginationStatuses.map((status, index) => createTask(status, `task-page-${index}`))
-    )
-  }
+  it('初始请求携带默认筛选与分页参数（filter=all、第 1 页、每页 20 条）', async () => {
+    mockTaskServer(() => paginationTasks)
+    renderTaskList()
+
+    expect(await screen.findAllByRole('article')).toHaveLength(8)
+    // 列表页请求与统计区计数请求都应携带分页契约的显式参数。
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'all', page: 1, pageSize: 20 })
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'completed', page: 1, pageSize: 5 })
+  })
 
   it('pageSize 切到 5 时 8 条任务分 2 页，首页 5 行且首屏按钮禁用正确', async () => {
     const user = userEvent.setup()
-    mockPaginationTasks()
+    mockTaskServer(() => paginationTasks)
     renderTaskList()
 
     // 默认每页 20 条：8 条同页呈现，单页下四个翻页按钮全部禁用。
@@ -207,11 +251,13 @@ describe('任务列表分页', () => {
     expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '最后一页' })).toBeEnabled()
+    // 每页条数变化后按新参数重新请求第 1 页。
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'all', page: 1, pageSize: 5 })
   })
 
   it('翻到第 2 页后仅 3 行且末页按钮禁用，pageSize 切回 10 重置第 1 页', async () => {
     const user = userEvent.setup()
-    mockPaginationTasks()
+    mockTaskServer(() => paginationTasks)
     renderTaskList()
     await screen.findAllByRole('article')
 
@@ -224,6 +270,8 @@ describe('任务列表分页', () => {
     expect(screen.getByRole('button', { name: '上一页' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '最后一页' })).toBeDisabled()
+    // 翻页请求携带目标页码。
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'all', page: 2, pageSize: 5 })
 
     // 每页条数变化重置回第 1 页：8 条并入同一页。
     await user.selectOptions(screen.getByRole('combobox', { name: '每页显示条数' }), '10')
@@ -233,7 +281,7 @@ describe('任务列表分页', () => {
 
   it('状态筛选变化后回到第 1 页并只显示筛选结果', async () => {
     const user = userEvent.setup()
-    mockPaginationTasks()
+    mockTaskServer(() => paginationTasks)
     renderTaskList()
     await screen.findAllByRole('article')
 
@@ -245,7 +293,48 @@ describe('任务列表分页', () => {
     await user.click(screen.getByRole('button', { name: '已完成' }))
     expect(screen.getAllByRole('article')).toHaveLength(2)
     expect(screen.getByText('第 1 / 1 页 · 共 2 条')).toBeInTheDocument()
-    // 工具栏“当前 N 个”计数基于筛选后总数而非当前页切片。
+    // 工具栏“当前 N 个”计数基于服务端筛选总数而非当前页切片。
     expect(screen.getByText('当前 2 个')).toBeInTheDocument()
+    // 筛选变化后的请求：筛选值 + 重置后的第 1 页。
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'completed', page: 1, pageSize: 5 })
+  })
+
+  it('末页越界时按服务端 total 钳制回退到最后一个合法页', async () => {
+    const user = userEvent.setup()
+    // 夹具：8 条任务，第 2 页含一条可取消的 analyzing 任务（触发数据变更重拉）。
+    const shrinkTasks: FillTaskState[] = [
+      createTask('draft', 'shrink-0'),
+      createTask('preparing_files', 'shrink-1'),
+      createTask('analyzing', 'shrink-2'),
+      createTask('awaiting_confirmation', 'shrink-3'),
+      createTask('filling', 'shrink-4'),
+      createTask('validating', 'shrink-5'),
+      createTask('analyzing', 'shrink-6'),
+      createTask('completed', 'shrink-7')
+    ]
+    // 可变服务端数据：先返回 8 条（2 页），取消动作后模拟他处删除收缩为 5 条。
+    let serverTasks = [...shrinkTasks]
+    mockTaskServer(() => serverTasks)
+    apiMocks.cancel.mockResolvedValue(createTask('cancelled', 'shrink-6'))
+    renderTaskList()
+
+    await screen.findAllByRole('article')
+    await user.selectOptions(screen.getByRole('combobox', { name: '每页显示条数' }), '5')
+    await user.click(screen.getByRole('button', { name: '下一页' }))
+    expect(screen.getByText('第 2 / 2 页 · 共 8 条')).toBeInTheDocument()
+
+    // 服务端数据收缩为 5 条：取消触发的重拉在第 2 页得到空页 + total=5，
+    // 页面应按服务端 total 钳制回第 1 页并重新请求合法页码。
+    serverTasks = shrinkTasks.filter((_task, index) => index < 5)
+    await user.click(
+      within(screen.getByRole('article', { name: 'analyzing 任务任务' })).getByRole('button', {
+        name: '取消'
+      })
+    )
+
+    expect(await screen.findByText('第 1 / 1 页 · 共 5 条')).toBeInTheDocument()
+    expect(screen.getAllByRole('article')).toHaveLength(5)
+    // 钳制后的回退请求：第 1 页 + 当前每页条数。
+    expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'all', page: 1, pageSize: 5 })
   })
 })

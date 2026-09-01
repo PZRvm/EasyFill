@@ -108,25 +108,25 @@ export function LibraryView(): React.JSX.Element {
       ) : null}
 
       {libraryState.error ? (
-        <ErrorPanel error={libraryState.error} onRetry={() => void libraryState.reload()} />
+        <ErrorPanel error={libraryState.error} onRetry={libraryState.reload} />
       ) : null}
 
       <LibraryToolbar
         availableTags={libraryState.availableTags}
         selectedTag={libraryState.selectedTag}
         keyword={libraryState.keyword}
-        resultCount={libraryState.filteredEntries.length}
-        totalCount={libraryState.entries.length}
+        resultCount={libraryState.total}
         hasActiveFilters={libraryState.hasActiveFilters}
         onSelectTag={libraryState.setSelectedTag}
         onChangeKeyword={libraryState.setKeyword}
         onReset={libraryState.resetFilters}
       />
 
-      {/* 卡片列表只消费当页切片；totalCount 仍传全量计数，供空态区分"库为空"与"筛选无结果"。 */}
+      {/* 卡片列表只消费当前页；空态区分"库为空"（无筛选且服务端 total 为 0）与
+          "筛选无结果"——服务端筛选后页面只掌握筛选总数，是否启用筛选用标志表达。 */}
       <LibraryCardList
-        entries={libraryState.pagedEntries}
-        totalCount={libraryState.entries.length}
+        entries={libraryState.entries}
+        libraryIsEmpty={libraryState.total === 0 && !libraryState.hasActiveFilters}
         loading={libraryState.loading}
         uploading={libraryState.uploading}
         onOpenEntry={(entry) => navigate(`/library/${encodeURIComponent(entry.entryId)}`)}
@@ -136,13 +136,14 @@ export function LibraryView(): React.JSX.Element {
 
       {/* 分页栏紧随卡片列表、位于页脚边界说明之上，视觉上是列表的自然延伸。
           库本身为空（含首次读取骨架屏阶段）时不渲染，避免与空态/骨架屏叠加；
-          分页对筛选后的结果集计数，翻页与每页条数意图全部交回 feature 层编排。 */}
+          分页对筛选后的结果集计数（服务端 total），翻页与每页条数意图全部交回
+          feature 层编排。 */}
       {/* 与任务列表语义一致：筛选后结果集为空时不渲染分页栏，只保留空态。 */}
-      {libraryState.filteredEntries.length > 0 ? (
+      {libraryState.total > 0 ? (
         <Pagination
           page={libraryState.page}
           pageSize={libraryState.pageSize}
-          total={libraryState.filteredEntries.length}
+          total={libraryState.total}
           onPageChange={libraryState.setPage}
           onPageSizeChange={libraryState.setPageSize}
         />

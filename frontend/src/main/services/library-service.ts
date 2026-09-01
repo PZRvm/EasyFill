@@ -10,8 +10,10 @@ import {
   LIBRARY_NAME_MAX_LENGTH,
   LIBRARY_TAG_MAX_COUNT,
   LIBRARY_TAG_MAX_LENGTH,
+  libraryQuerySchema,
   libraryTagSchema
 } from '@shared/contracts/library'
+import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase, withTransaction } from '../database'
 import {
@@ -218,15 +220,24 @@ export class LibraryService {
     return { added, duplicates }
   }
 
-  // ===== 列表 / 详情 / 编辑：仓储真实读写（分页参数步骤 8 接入）=====
+  // ===== 列表 / 详情 / 编辑：仓储真实读写（步骤 8 起为服务端筛选 + 分页）=====
 
-  listLibraryEntries(query?: LibraryQuery): LibraryEntry[] {
+  /**
+   * 资料列表（步骤 8 服务端分页与筛选）：tag/keyword/page/pageSize 透传仓储
+   * （tag join 精确匹配、keyword LIKE 转义、LIMIT/OFFSET + COUNT 均在 SQL 执行）。
+   * 入参在此重新过一遍契约 Schema——绕过 IPC 直接调用（单测）时同样收敛默认值
+   * （第 1 页、每页 20 条）。
+   */
+  listLibraryEntries(query?: LibraryQuery): PagedResult<LibraryEntry> {
     const ownerLocalId = this.assertSession().user.id
-    const { items } = queryStoredLibraryEntries(this.db, ownerLocalId, {
-      ...(query?.tag !== undefined ? { tag: query.tag } : {}),
-      ...(query?.keyword !== undefined ? { keyword: query.keyword } : {})
+    const { tag, keyword, page, pageSize } = libraryQuerySchema.parse(query ?? {})
+    const { items, total } = queryStoredLibraryEntries(this.db, ownerLocalId, {
+      ...(tag !== undefined ? { tag } : {}),
+      ...(keyword !== undefined ? { keyword } : {}),
+      page,
+      pageSize
     })
-    return items.map(toEntryDto)
+    return { items: items.map(toEntryDto), total, page, pageSize }
   }
 
   getLibraryEntry(entryId: string): LibraryEntry {

@@ -14,8 +14,11 @@ import type {
   FillTaskState,
   ReviewInput,
   TaskFile,
+  TaskListQuery,
   TaskStatus
 } from '@shared/contracts/task'
+import { taskListQuerySchema, taskStatusesForFilter } from '@shared/contracts/task'
+import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
@@ -26,6 +29,7 @@ import {
   deriveFillReport,
   getTaskById,
   listTasksByOwner,
+  listTasksByOwnerPage,
   loadAggregate,
   saveAggregate
 } from '../database/repositories/task-repository'
@@ -329,11 +333,27 @@ export class EasyFillService {
     return clone(this.loadTaskState(taskId))
   }
 
-  listTasks(): FillTaskState[] {
+  /**
+   * 任务列表（步骤 8 服务端分页与筛选）：筛选值经 taskStatusesForFilter 映射为
+   * SQL 状态集合，LIMIT/OFFSET 与 COUNT 全部在仓储执行；入参在此重新过一遍契约
+   * Schema——绕过 IPC 直接调用（单测）时同样收敛默认值（第 1 页、每页 20 条）。
+   */
+  listTasks(query?: TaskListQuery): PagedResult<FillTaskState> {
     const session = this.assertSession()
-    return listTasksByOwner(this.db, session.user.id).map((record) =>
-      clone(this.assembleTaskState(record))
-    )
+    const { filter, page, pageSize } = taskListQuerySchema.parse(query ?? {})
+    // 'all'（或缺省）映射为 null：仓储跳过状态 WHERE，不拼空 IN 列表。
+    const statuses = taskStatusesForFilter(filter ?? 'all')
+    const { items, total } = listTasksByOwnerPage(this.db, session.user.id, {
+      statuses,
+      page,
+      pageSize
+    })
+    return {
+      items: items.map((record) => clone(this.assembleTaskState(record))),
+      total,
+      page,
+      pageSize
+    }
   }
 
   getTask(taskId: string): FillTaskState {

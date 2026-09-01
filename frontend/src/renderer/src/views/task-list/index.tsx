@@ -1,47 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
+import { DEFAULT_PAGE_SIZE, type PageSize } from '@shared/contracts/pagination'
+import type { FillTaskState, TaskFilter, TaskStatus } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useAppShellContext } from '../../app/app-shell-context'
 import { useSession } from '../../app/providers/session-context'
 import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
-import { Pagination, paginate } from '../../components/Pagination/Pagination'
+import { Pagination } from '../../components/Pagination/Pagination'
 import { easyfillApi } from '../../services/easyfill-api'
 import { TaskSummary } from './components/TaskSummary'
 import { TaskList } from './components/TaskList'
-import type { TaskFilter } from './components/TaskList'
 
-const activeStatuses = new Set<TaskStatus>([
-  'preparing_files',
-  'checking_context',
-  'analyzing',
-  'filling',
-  'validating'
-])
-const pendingStatuses = new Set<TaskStatus>([
-  'draft',
-  'awaiting_user_input',
-  'awaiting_confirmation'
-])
+// 仅可取消状态集合留在页面：这是卡片动作门禁（与 Main 状态机一致），不是筛选语义。
+// 筛选语义（进行中/待处理等）自步骤 8 起完全由 Main 按 taskStatusesForFilter 执行。
 const cancellableStatuses = new Set<TaskStatus>([
   'preparing_files',
   'checking_context',
   'analyzing'
 ])
-
-// 状态筛选语义与工具栏选项一一对应；筛选与分页同属页面状态，切片前先在这里收敛。
-// （该逻辑原先内嵌在 TaskList 中，随受控筛选上提，语义保持不变。）
-function matchesFilter(status: TaskStatus, filter: TaskFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'active') return activeStatuses.has(status)
-  if (filter === 'pending') return pendingStatuses.has(status)
-  if (filter === 'recoverable') return status === 'failed' || status === 'cancelled'
-  return status === 'completed'
-}
 
 type TaskActionKind = 'cancel' | 'retry'
 
@@ -79,69 +59,85 @@ export function TaskListView(): React.JSX.Element {
   const navigate = useNavigate()
   const { handleApiError } = useSession()
   const { aiTaskAvailable } = useAppShellContext()
+  // 服务端分页状态：tasks 只是当前页切片，total 是筛选后总数（均来自 Main，
+  // 页面不再持有全量快照，也不做任何本地过滤或切片——双轨退役）。
   const [tasks, setTasks] = useState<FillTaskState[]>([])
+  const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<TaskActionKind | null>(null)
   const [error, setError] = useState<EasyFillError | null>(null)
-  // 筛选与分页为会话内状态：默认全部任务、第 1 页、每页 20 条（产品上限）。
+  // 筛选与分页为会话内状态：默认全部任务、第 1 页、每页 20 条（分页契约默认值）。
   const [filter, setFilter] = useState<TaskFilter>('all')
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
+  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
+  // 数据变更（取消任务、错误重试）后的重拉信号：自增一次即同时刷新列表页与统计区。
+  const [reloadToken, setReloadToken] = useState(0)
+  // 统计区四项计数各自取服务端 total（页面不再持有全量列表，无法本地分类统计）。
+  const [summary, setSummary] = useState({ total: 0, active: 0, pending: 0, completed: 0 })
+  // 请求序号：快速连续切换筛选/页码时丢弃过期响应，只应用最新一次请求的结果。
+  const requestSeq = useRef(0)
+  const summarySeq = useRef(0)
 
-  const loadTasks = useCallback(async (): Promise<void> => {
-    setLoading(true)
-    setError(null)
-    try {
-      setTasks(await easyfillApi.tasks.list())
-    } catch (caughtError) {
-      setError(handleApiError(caughtError))
-    } finally {
-      setLoading(false)
-    }
-  }, [handleApiError])
-
+  /**
+   * 列表拉取（内联在 effect 中，setState 只出现在异步回调里——React 编译器规则
+   * 禁止在 effect 体内同步调用 setState）：筛选 / 页码 / 每页条数 / 重拉信号任一
+   * 变化即重新请求当前页。首次加载由初始 loading=true 驱动骨架屏，后续翻页与筛选
+   * 沿用旧数据直至新页返回，不做中途骨架屏闪烁。
+   */
   useEffect(() => {
-    let active = true
+    const seq = requestSeq.current + 1
+    requestSeq.current = seq
     void easyfillApi.tasks
-      .list()
-      .then((nextTasks) => {
-        if (active) setTasks(nextTasks)
+      .list({ filter, page, pageSize })
+      .then((result) => {
+        if (seq !== requestSeq.current) return
+        setTasks(result.items)
+        setTotal(result.total)
+        setError(null)
+        // 末页越界钳制（如取消任务使其离开当前筛选、他处删除）：当前页被取空但
+        // 筛选结果仍有数据时，按服务端 total 回退到最后一个合法页（触发一次重拉）；
+        // 重拉期间回到加载态，避免空页误闪“当前筛选没有任务”。
+        const lastPage = Math.max(1, Math.ceil(result.total / pageSize))
+        if (result.items.length === 0 && lastPage !== page) {
+          setLoading(true)
+          setPage(lastPage)
+          return
+        }
+        setLoading(false)
       })
       .catch((caughtError: unknown) => {
-        if (active) setError(handleApiError(caughtError))
+        if (seq !== requestSeq.current) return
+        setError(handleApiError(caughtError))
+        setLoading(false)
       })
-      .finally(() => {
-        if (active) setLoading(false)
+  }, [filter, handleApiError, page, pageSize, reloadToken])
+
+  // 统计区计数：并行取四个筛选值的服务端 total（每页条数取契约最小值 5，
+  // 只消费 total，本地 SQLite 计数代价极低）；失败静默，不打断列表本身。
+  useEffect(() => {
+    const seq = summarySeq.current + 1
+    summarySeq.current = seq
+    const countQuery = { page: 1, pageSize: 5 } as const
+    void Promise.all([
+      easyfillApi.tasks.list({ ...countQuery, filter: 'all' }),
+      easyfillApi.tasks.list({ ...countQuery, filter: 'active' }),
+      easyfillApi.tasks.list({ ...countQuery, filter: 'pending' }),
+      easyfillApi.tasks.list({ ...countQuery, filter: 'completed' })
+    ])
+      .then(([all, activeFilter, pending, completed]) => {
+        if (seq !== summarySeq.current) return
+        setSummary({
+          total: all.total,
+          active: activeFilter.total,
+          pending: pending.total,
+          completed: completed.total
+        })
       })
-
-    return () => {
-      active = false
-    }
-  }, [handleApiError])
-
-  // 统计区始终基于全量 tasks，不随筛选与分页收窄（既有语义保持不变）。
-  const summary = useMemo(
-    () => ({
-      total: tasks.length,
-      active: tasks.filter((task) => activeStatuses.has(task.status)).length,
-      pending: tasks.filter((task) => pendingStatuses.has(task.status)).length,
-      completed: tasks.filter((task) => task.status === 'completed').length
-    }),
-    [tasks]
-  )
-
-  // 分页只作用于筛选结果：先按状态过滤，再经 paginate 钳制页码并切片。
-  // 每次渲染都会重新计算，任务被删除或状态变化导致当前页越界时自动钳制回合法页。
-  const filteredTasks = useMemo(
-    () => tasks.filter((task) => matchesFilter(task.status, filter)),
-    [filter, tasks]
-  )
-  const { page: safePage, startIndex, endIndex } = paginate(filteredTasks.length, page, pageSize)
-  const pagedTasks = useMemo(
-    () => filteredTasks.slice(startIndex, endIndex),
-    [filteredTasks, startIndex, endIndex]
-  )
+      .catch(() => {
+        // 统计条是辅助信息：拉取失败保持上一次计数，不弹错误面板。
+      })
+  }, [reloadToken])
 
   // 筛选或每页条数变化都重置回第 1 页，避免停留在语义已变的页码上。
   function handleFilterChange(nextFilter: TaskFilter): void {
@@ -149,8 +145,14 @@ export function TaskListView(): React.JSX.Element {
     setPage(1)
   }
 
+  // 数据变更后的统一重拉：错误面板重试与取消任务都走这里（列表页 + 统计区）。
+  function refresh(): void {
+    setReloadToken((token) => token + 1)
+  }
+
   function handlePageSizeChange(nextPageSize: number): void {
-    setPageSize(nextPageSize)
+    // 页大小选项来自 Pagination 的闭集下拉（5/10/20），与分页契约一致。
+    setPageSize(nextPageSize as PageSize)
     setPage(1)
   }
 
@@ -184,12 +186,10 @@ export function TaskListView(): React.JSX.Element {
     setBusyAction('cancel')
     setError(null)
     try {
-      const cancelledTask = await easyfillApi.tasks.cancel(task.taskId)
-      setTasks((currentTasks) =>
-        currentTasks.map((currentTask) =>
-          currentTask.taskId === cancelledTask.taskId ? cancelledTask : currentTask
-        )
-      )
+      await easyfillApi.tasks.cancel(task.taskId)
+      // 取消会改变任务状态分布（当前筛选可能不再包含它）：整体重拉当前页与统计，
+      // 让列表与统计条始终反映服务端真相，而不是本地改写单条数据。
+      refresh()
     } catch (caughtError) {
       setError(handleApiError(caughtError))
     } finally {
@@ -219,11 +219,11 @@ export function TaskListView(): React.JSX.Element {
       </header>
 
       <TaskSummary {...summary} />
-      {error ? <ErrorPanel error={error} onRetry={() => void loadTasks()} /> : null}
+      {error ? <ErrorPanel error={error} onRetry={refresh} /> : null}
       <TaskList
-        tasks={pagedTasks}
-        totalCount={tasks.length}
-        filteredCount={filteredTasks.length}
+        tasks={tasks}
+        total={total}
+        unfiltered={filter === 'all'}
         filter={filter}
         onFilterChange={handleFilterChange}
         loading={loading}
@@ -238,11 +238,11 @@ export function TaskListView(): React.JSX.Element {
         onRetryTask={(task) => void retryTask(task)}
       />
       {/* 分页栏紧随任务列表：加载中沿用骨架屏、筛选结果为空走空态，均不渲染分页。 */}
-      {!loading && filteredTasks.length > 0 ? (
+      {!loading && total > 0 ? (
         <Pagination
-          page={safePage}
+          page={page}
           pageSize={pageSize}
-          total={filteredTasks.length}
+          total={total}
           onPageChange={setPage}
           onPageSizeChange={handlePageSizeChange}
         />

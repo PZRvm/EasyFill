@@ -9,6 +9,7 @@ import {
   libraryUpdateInputSchema
 } from '@shared/contracts/library'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
+import { pagedResultSchema } from '@shared/contracts/pagination'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
@@ -20,7 +21,8 @@ import {
   taskArtifactIdInputSchema,
   taskFileIdInputSchema,
   taskFileSchema,
-  taskIdInputSchema
+  taskIdInputSchema,
+  taskListQuerySchema
 } from '@shared/contracts/task'
 import { normalizeEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
@@ -114,8 +116,13 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     fillTaskStateSchema,
     (input) => service.createTaskDraft(input)
   )
-  registerValidatedHandler(IPC_CHANNELS.tasks.list, voidSchema, z.array(fillTaskStateSchema), () =>
-    service.listTasks()
+  // 任务列表（步骤 8 服务端分页）：入参可选（省略即“全部”第 1 页、每页 20 条），
+  // 出参为分页信封；筛选映射与 LIMIT/OFFSET 全部在 Main 侧执行。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.list,
+    z.optional(taskListQuerySchema),
+    pagedResultSchema(fillTaskStateSchema),
+    (query) => service.listTasks(query)
   )
   registerValidatedHandler(
     IPC_CHANNELS.tasks.get,
@@ -207,15 +214,16 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     service.updateSettings(input)
   )
 
-  // 资料库域：上传无 Renderer 入参（文件选择由 Main 掌控），list 允许可选筛选；
-  // get/remove 只接受 entryId，update 输入/输出都走严格条目 Schema，错误统一信封。
+  // 资料库域：上传无 Renderer 入参（文件选择由 Main 掌控），list 允许可选筛选与分页
+  // （步骤 8 服务端分页，出参为分页信封）；get/remove 只接受 entryId，
+  // update 输入/输出都走严格条目 Schema，错误统一信封。
   registerValidatedHandler(IPC_CHANNELS.library.addFiles, voidSchema, libraryConflictSchema, () =>
     libraryService.addLibraryFiles()
   )
   registerValidatedHandler(
     IPC_CHANNELS.library.list,
     z.optional(libraryQuerySchema),
-    z.array(libraryEntrySchema),
+    pagedResultSchema(libraryEntrySchema),
     (query) => libraryService.listLibraryEntries(query)
   )
   registerValidatedHandler(

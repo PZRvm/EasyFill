@@ -231,7 +231,7 @@ describe('LibraryService 上传：真实复制与 Hash', () => {
     const thrown = await tryCall(() => workspace.service.addLibraryFiles())
     expectError(thrown)
     expect(thrown).toMatchObject({ code: 'FILE_SELECTION_CANCELLED', retryable: false })
-    expect(workspace.service.listLibraryEntries()).toEqual([])
+    expect(workspace.service.listLibraryEntries().items).toEqual([])
     expect(await listLibraryFiles(workspace.libraryDir)).toEqual([])
   })
 
@@ -245,7 +245,7 @@ describe('LibraryService 上传：真实复制与 Hash', () => {
     expect(thrown).toBeDefined()
     // 已复制的第一个副本被回收；数据库没有半写行。
     expect(await listLibraryFiles(workspace.libraryDir)).toEqual([])
-    expect(service.listLibraryEntries()).toEqual([])
+    expect(service.listLibraryEntries().items).toEqual([])
   })
 })
 
@@ -341,7 +341,7 @@ describe('LibraryService 删除：副本清理成功才提交', () => {
     await service.removeLibraryEntry(entry.entryId)
 
     expect(await listLibraryFiles(workspace.libraryDir)).toEqual([])
-    expect(service.listLibraryEntries()).toEqual([])
+    expect(service.listLibraryEntries().items).toEqual([])
     const thrown = await tryCall(() => service.getLibraryEntry(entry.entryId))
     expect(thrown).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND' })
   })
@@ -408,7 +408,7 @@ describe('LibraryService owner 隔离与筛选', () => {
       dialogs: pickFiles([file])
     })
     activeWorkspaces.push({ ...workspace, libraryDir, service: serviceB })
-    expect(serviceB.listLibraryEntries()).toEqual([])
+    expect(serviceB.listLibraryEntries().items).toEqual([])
     const denied = await tryCall(() => serviceB.getLibraryEntry(added[0]!.entryId))
     expect(denied).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND' })
     const uploadB = await serviceB.addLibraryFiles()
@@ -417,7 +417,7 @@ describe('LibraryService owner 隔离与筛选', () => {
 
     // A 删除自己的条目对 B 无影响（B 的行与副本仍在）。
     await serviceA.removeLibraryEntry(added[0]!.entryId)
-    expect(serviceB.listLibraryEntries()).toHaveLength(1)
+    expect(serviceB.listLibraryEntries().items).toHaveLength(1)
   })
 
   it('tag 精确筛选与 keyword 名称搜索透传仓储', async () => {
@@ -431,13 +431,18 @@ describe('LibraryService owner 隔离与筛选', () => {
       tags: ['个人信息']
     })
 
-    expect(service.listLibraryEntries({ tag: '个人信息' }).map((entry) => entry.name)).toEqual([
-      '本科成绩单'
-    ])
-    expect(service.listLibraryEntries({ keyword: '简历' }).map((entry) => entry.name)).toEqual([
-      '个人简历'
-    ])
-    expect(service.listLibraryEntries({ tag: '证件' })).toEqual([])
+    const tagged = service.listLibraryEntries({ tag: '个人信息' })
+    expect(tagged.items.map((entry) => entry.name)).toEqual(['本科成绩单'])
+    const searched = service.listLibraryEntries({ keyword: '简历' })
+    expect(searched.items.map((entry) => entry.name)).toEqual(['个人简历'])
+    expect(service.listLibraryEntries({ tag: '证件' }).items).toEqual([])
+
+    // 步骤 8 分页参数透传仓储：缺省入参等价于第 1 页、每页 20 条（契约默认值）；
+    // 显式分页参数按页大小闭集取值并原样回显在分页信封中。
+    expect(service.listLibraryEntries()).toMatchObject({ total: 2, page: 1, pageSize: 20 })
+    const paged = service.listLibraryEntries({ page: 1, pageSize: 5 })
+    expect(paged).toMatchObject({ total: 2, page: 1, pageSize: 5 })
+    expect(paged.items).toHaveLength(2)
   })
 })
 
@@ -449,13 +454,17 @@ describe('LibraryService 契约负向断言', () => {
     const entry = (await service.addLibraryFiles()).added[0]!
     service.updateLibraryEntry({ entryId: entry.entryId, tags: ['个人信息'] })
 
-    const outputs = [entry, service.getLibraryEntry(entry.entryId), ...service.listLibraryEntries()]
+    const outputs = [
+      entry,
+      service.getLibraryEntry(entry.entryId),
+      ...service.listLibraryEntries().items
+    ]
     for (const output of outputs) {
       expect(Object.keys(output).includes('storageKey')).toBe(false)
       expect(libraryEntrySchema.safeParse(output).success).toBe(true)
     }
     // 序列化结果不含本地路径（契约无路径字段的传输级保证）。
-    const serialized = JSON.stringify(service.listLibraryEntries())
+    const serialized = JSON.stringify(service.listLibraryEntries().items)
     expect(serialized.includes(workspace.rootDir)).toBe(false)
     expect(serialized.includes(workspace.libraryDir)).toBe(false)
     expect(serialized.includes('storageKey')).toBe(false)

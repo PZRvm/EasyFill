@@ -279,6 +279,70 @@ export function listTasksByOwner(db: Database.Database, ownerLocalId: string): T
   return rows.map(toTaskRecord)
 }
 
+/** 服务端分页查询：statuses 为 null/空数组表示无状态约束（'all' 筛选）。 */
+export interface TaskPageQuery {
+  statuses?: readonly TaskStatus[] | null
+  page: number
+  pageSize: number
+}
+
+/** 分页列表返回形状：items 为当前页任务行，total 为满足筛选的总数（供页码钳制）。 */
+export interface TaskPageResult {
+  items: TaskRecord[]
+  total: number
+}
+
+/**
+ * 按归属分页列出任务行（步骤 8 服务端分页）：
+ * - statuses 非空时以 `status IN (...)` 参数化过滤（筛选值 → 状态集合由服务层映射），
+ *   null/空数组跳过状态条件（等价 'all'）；
+ * - LIMIT/OFFSET 分页 + COUNT 总数，排序与 listTasksByOwner 完全一致（最新在前）。
+ *
+ * 返回行级 TaskRecord 而非 FillTaskState 聚合：纯草稿无版本行，loadAggregate 返回 null，
+ * 草稿派生（deriveDraftTaskState）属服务层引擎职责；聚合组装唯一入口保持在服务层
+ * （loadAggregate / 草稿派生按页逐个执行）。本地单用户规模下每页 ≤20 条的逐个组装
+ * 代价可接受，避免为分页引入跨表 join 重组聚合的第二条 SQL 路径。
+ */
+export function listTasksByOwnerPage(
+  db: Database.Database,
+  ownerLocalId: string,
+  query: TaskPageQuery
+): TaskPageResult {
+  const { statuses, page, pageSize } = query
+  // 分页参数属内部约定（IPC 层已按契约校验）：page 从 1 起、pageSize 至少 1，
+  // 直接调用（绕过 IPC）时按调用错误抛出，与 library-repository 同口径。
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(`非法分页页码：${page}`)
+  }
+  if (!Number.isInteger(pageSize) || pageSize < 1) {
+    throw new Error(`非法分页大小：${pageSize}`)
+  }
+
+  // 状态集合为空数组同样按无约束处理：taskStatusesForFilter 对 'all' 返回 null，
+  // 空数组只可能来自调用方失误，绝不能拼出非法的 `IN ()` SQL。
+  const statusList = statuses ?? []
+  const hasStatusFilter = statusList.length > 0
+  const where = hasStatusFilter
+    ? `WHERE owner_local_id = ? AND status IN (${statusList.map(() => '?').join(', ')})`
+    : 'WHERE owner_local_id = ?'
+  const params: Array<string | number> = [ownerLocalId, ...statusList]
+
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS count FROM fill_task ${where}`).get(...params) as {
+      count: number
+    }
+  ).count
+  const rows = db
+    .prepare(
+      `SELECT id, owner_local_id, remote_task_id, name, status, active_analysis_version,
+         created_at, updated_at, completed_at, error_code, error_message
+       FROM fill_task ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`
+    )
+    .all(...params, pageSize, (page - 1) * pageSize) as Omit<FillTaskRow, 'presentation_json'>[]
+
+  return { items: rows.map(toTaskRecord), total }
+}
+
 /**
  * 删除任务行（返回是否确实删除）。子表行由外键级联清理；任务目录与产物物理文件
  * 的删除清理由服务层负责（文件系统不属于仓储边界）。

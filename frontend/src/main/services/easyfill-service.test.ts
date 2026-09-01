@@ -169,7 +169,9 @@ describe('EasyFillService 重启持久化', () => {
     await restarted.exportTask(taskId, `${taskId}-artifact-1`)
 
     const tasks = restarted.listTasks()
-    expect(tasks.map((task) => task.taskId)).toEqual([taskId])
+    // 步骤 8 起任务列表为服务端分页信封：默认“全部”第 1 页、每页 20 条。
+    expect(tasks).toMatchObject({ total: 1, page: 1, pageSize: 20 })
+    expect(tasks.items.map((task) => task.taskId)).toEqual([taskId])
     const restored = restarted.getTask(taskId)
     // 重启后的返回状态必须继续通过公开契约 Schema。
     expect(() => fillTaskStateSchema.parse(restored)).not.toThrow()
@@ -540,7 +542,30 @@ describe('EasyFillService 全链路与状态机', () => {
     expectError(missing)
     expect(missing).toMatchObject({ code: 'TASK_NOT_FOUND' })
     await expect(readdir(join(ws.rootDir, 'tasks', taskId))).rejects.toThrow()
-    expect(ws.service.listTasks()).toHaveLength(0)
+    expect(ws.service.listTasks().items).toHaveLength(0)
+  })
+})
+
+describe('EasyFillService 任务列表服务端分页', () => {
+  it('filter 映射状态集合，LIMIT/OFFSET 分页并返回筛选总数', async () => {
+    const ws = await setup()
+    // 7 条草稿：契约页大小闭集下限为 5，第 2 页应只剩最新两条中的后两条。
+    for (let index = 0; index < 7; index += 1) {
+      ws.service.createTaskDraft({ name: `分页任务 ${index + 1}` })
+    }
+
+    // 草稿（draft）属于 'pending' 筛选：第 2 页每页 5 条时仅剩最早的两条。
+    const pendingPage = ws.service.listTasks({ filter: 'pending', page: 2, pageSize: 5 })
+    expect(pendingPage).toMatchObject({ total: 7, page: 2, pageSize: 5 })
+    expect(pendingPage.items.map((task) => task.name)).toEqual(['分页任务 2', '分页任务 1'])
+
+    // 'active' 筛选下草稿无匹配：空页与零总数（filter→状态集合映射真实生效）。
+    const activePage = ws.service.listTasks({ filter: 'active' })
+    expect(activePage).toMatchObject({ total: 0, page: 1, pageSize: 20 })
+    expect(activePage.items).toEqual([])
+
+    // 缺省入参等价于“全部”第 1 页、每页 20 条（分页契约默认值）。
+    expect(ws.service.listTasks()).toMatchObject({ total: 7, page: 1, pageSize: 20 })
   })
 })
 

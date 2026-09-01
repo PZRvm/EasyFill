@@ -3,8 +3,10 @@ import type {
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
-  TaskFile
+  TaskFile,
+  TaskListQuery
 } from '@shared/contracts/task'
+import type { PagedResult } from '@shared/contracts/pagination'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { invokeEasyFill } from './invoke'
 
@@ -12,7 +14,9 @@ import { invokeEasyFill } from './invoke'
 export const tasksApi = Object.freeze({
   createDraft: (input: CreateTaskDraftInput): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.createDraft, input),
-  list: (): Promise<FillTaskState[]> => invokeEasyFill(IPC_CHANNELS.tasks.list),
+  // 列表查询对象原样转发（筛选 + 分页由 Main 执行），无参调用转发 undefined。
+  list: (query?: TaskListQuery): Promise<PagedResult<FillTaskState>> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.list, query),
   get: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.get, { taskId }),
   setTargetFile: (taskId: string): Promise<TaskFile> =>

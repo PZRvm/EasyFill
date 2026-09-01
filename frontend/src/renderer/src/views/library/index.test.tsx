@@ -3,7 +3,8 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { LibraryConflict, LibraryEntry } from '@shared/contracts/library'
+import type { LibraryConflict, LibraryEntry, LibraryQuery } from '@shared/contracts/library'
+import { DEFAULT_PAGE_SIZE, type PagedResult } from '@shared/contracts/pagination'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { StyleProvider } from '../../app/providers/StyleProvider'
 
@@ -129,6 +130,34 @@ const uploadConflict: LibraryConflict = {
   duplicates: [baseEntries[0]]
 }
 
+/**
+ * 模拟 Main 的服务端列表：tag 精确匹配 + keyword 名称包含（忽略大小写），
+ * 再按 page/pageSize 取当前页。页面测试只验证“请求参数 → 渲染结果”，
+ * 筛选语义本身的正确性由 Main 仓储与服务测试覆盖。
+ */
+function mockLibraryServer(getEntries: () => LibraryEntry[]): void {
+  apiMocks.list.mockImplementation(async (query?: LibraryQuery) => {
+    const tag = query?.tag ?? ''
+    const keyword = (query?.keyword ?? '').toLowerCase()
+    const filtered = getEntries().filter((entry) => {
+      const tagMatched = !tag || entry.tags.includes(tag)
+      const nameMatched = !keyword || entry.name.toLowerCase().includes(keyword)
+      return tagMatched && nameMatched
+    })
+    const page = query?.page ?? 1
+    const pageSize = query?.pageSize ?? DEFAULT_PAGE_SIZE
+    const items: LibraryEntry[] = []
+    for (
+      let index = (page - 1) * pageSize;
+      index < page * pageSize && index < filtered.length;
+      index += 1
+    ) {
+      items.push(filtered[index])
+    }
+    return { items, total: filtered.length, page, pageSize }
+  })
+}
+
 function renderLibraryView(initialEntry = '/library'): void {
   render(
     <StyleProvider>
@@ -156,7 +185,7 @@ describe('阶段 1.5 资料库列表页', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    apiMocks.list.mockResolvedValue(baseEntries)
+    mockLibraryServer(() => baseEntries)
   })
 
   afterEach(() => {
@@ -189,14 +218,22 @@ describe('阶段 1.5 资料库列表页', () => {
   })
 
   it('首次读取期间展示加载态骨架屏', () => {
-    apiMocks.list.mockReturnValue(new Promise<LibraryEntry[]>(() => {}))
+    apiMocks.list.mockReturnValue(new Promise<PagedResult<LibraryEntry>>(() => {}))
     renderLibraryView()
 
     expect(screen.getByText('正在读取资料列表')).toBeInTheDocument()
     expect(screen.queryByRole('article')).not.toBeInTheDocument()
   })
 
-  it('标签筛选下拉只保留携带所选标签的条目', async () => {
+  it('初始请求携带分页契约默认参数（第 1 页、每页 20 条）', async () => {
+    renderLibraryView()
+    await screen.findAllByRole('article')
+
+    // 当前页请求与标签池请求都显式携带分页参数（服务端分页无双轨）。
+    expect(apiMocks.list).toHaveBeenCalledWith({ page: 1, pageSize: 20 })
+  })
+
+  it('标签筛选请求携带 tag 参数并只保留携带所选标签的条目', async () => {
     const user = userEvent.setup()
     renderLibraryView()
 
@@ -208,10 +245,13 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(screen.getAllByRole('article')).toHaveLength(1)
     expect(screen.getByRole('article', { name: '家庭收入明细资料' })).toBeInTheDocument()
     expect(screen.queryByRole('article', { name: '本科成绩单资料' })).not.toBeInTheDocument()
-    expect(screen.getByText('当前 1 / 共 4 份')).toBeInTheDocument()
+    // 筛选变化后的请求：tag + 重置后的第 1 页。
+    expect(apiMocks.list).toHaveBeenLastCalledWith({ tag: '财务', page: 1, pageSize: 20 })
+    // 工具栏计数只展示服务端筛选总数。
+    expect(screen.getByText('当前 1 份')).toBeInTheDocument()
   })
 
-  it('名称搜索按包含匹配即时过滤列表', async () => {
+  it('名称搜索按包含匹配即时请求服务端过滤', async () => {
     const user = userEvent.setup()
     renderLibraryView()
 
@@ -222,14 +262,19 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(screen.getAllByRole('article')).toHaveLength(1)
     expect(screen.getByRole('article', { name: '个人简历资料' })).toBeInTheDocument()
     expect(screen.queryByRole('article', { name: '本科成绩单资料' })).not.toBeInTheDocument()
+    // 逐字输入的最后一次请求携带完整关键词与第 1 页。
+    expect(apiMocks.list).toHaveBeenLastCalledWith({ keyword: '简历', page: 1, pageSize: 20 })
   })
 
   it('上传反馈区分新增与重复：新增 2 份、重复 1 份并刷新列表', async () => {
     const user = userEvent.setup()
-    apiMocks.list
-      .mockResolvedValueOnce(baseEntries)
-      .mockResolvedValueOnce([certificateEntry, applicationEntry, ...baseEntries])
-    apiMocks.addFiles.mockResolvedValue(uploadConflict)
+    // 可变服务端数据：上传动作本身把新条目写入服务端（与真实 Main 行为一致）。
+    let serverEntries: LibraryEntry[] = [...baseEntries]
+    mockLibraryServer(() => serverEntries)
+    apiMocks.addFiles.mockImplementation(async () => {
+      serverEntries = [certificateEntry, applicationEntry, ...baseEntries]
+      return uploadConflict
+    })
     renderLibraryView()
 
     await screen.findAllByRole('article')
@@ -240,7 +285,8 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(screen.getByText(/本地已有相同内容，未重复保存/)).toBeInTheDocument()
     expect(screen.getByText('Mock 演示：未读取真实文件，仅登记演示元数据。')).toBeInTheDocument()
     expect(apiMocks.addFiles).toHaveBeenCalledTimes(1)
-    expect(apiMocks.list).toHaveBeenCalledTimes(2)
+    // 挂载（当前页 + 标签池）与上传后刷新（当前页 + 标签池）各两次列表请求。
+    expect(apiMocks.list).toHaveBeenCalledTimes(4)
 
     // 上传后新条目进入列表。
     expect(await screen.findByRole('article', { name: '获奖证书 1资料' })).toBeInTheDocument()
@@ -252,10 +298,12 @@ describe('阶段 1.5 资料库列表页', () => {
 
   it('删除需先确认：取消不调用移除，确认后调用 remove 并刷新列表', async () => {
     const user = userEvent.setup()
-    apiMocks.list
-      .mockResolvedValueOnce(baseEntries)
-      .mockResolvedValue(baseEntries.filter((entry) => entry.entryId !== 'library-entry-1'))
-    apiMocks.remove.mockResolvedValue(undefined)
+    // 删除动作本身从服务端数据移除条目（与真实 Main 行为一致），刷新即反映结果。
+    let serverEntries: LibraryEntry[] = [...baseEntries]
+    mockLibraryServer(() => serverEntries)
+    apiMocks.remove.mockImplementation(async (entryId: string) => {
+      serverEntries = serverEntries.filter((entry) => entry.entryId !== entryId)
+    })
     renderLibraryView()
 
     const transcriptRow = await screen.findByRole('article', { name: '本科成绩单资料' })
@@ -297,12 +345,12 @@ describe('阶段 1.5 资料库列表页', () => {
 
     await user.click(screen.getByRole('button', { name: '清除筛选' }))
     expect(await screen.findAllByRole('article')).toHaveLength(4)
-    expect(screen.getByText('当前 4 / 共 4 份')).toBeInTheDocument()
+    expect(screen.getByText('当前 4 份')).toBeInTheDocument()
   })
 
   it('资料库为空时引导演示上传', async () => {
     const user = userEvent.setup()
-    apiMocks.list.mockResolvedValue([])
+    mockLibraryServer(() => [])
     apiMocks.addFiles.mockResolvedValue({ added: [], duplicates: [] })
     renderLibraryView()
 
@@ -328,7 +376,6 @@ describe('阶段 1.5 资料库列表页', () => {
 
   it('卡片编辑入口跳转到条目编辑页', async () => {
     const user = userEvent.setup()
-    apiMocks.list.mockResolvedValue(baseEntries)
     renderLibraryView()
 
     const transcriptRow = await screen.findByRole('article', { name: '本科成绩单资料' })
@@ -337,7 +384,7 @@ describe('阶段 1.5 资料库列表页', () => {
   })
 })
 
-describe('资料库列表分页', () => {
+describe('资料库列表服务端分页', () => {
   beforeAll(() => {
     // jsdom 未实现原生 dialog API，与既有删除用例一致地补齐最小桩。
     HTMLDialogElement.prototype.showModal = function showModal(): void {
@@ -350,7 +397,7 @@ describe('资料库列表分页', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    apiMocks.list.mockResolvedValue(sevenEntries)
+    mockLibraryServer(() => sevenEntries)
   })
 
   afterEach(() => {
@@ -373,6 +420,8 @@ describe('资料库列表分页', () => {
     expect(screen.getByRole('button', { name: '第一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled()
+    // 每页条数变化后的请求携带新分页参数并重置第 1 页。
+    expect(apiMocks.list).toHaveBeenCalledWith({ page: 1, pageSize: 5 })
   })
 
   it('翻到第 2 页后修改标签筛选回到第 1 页', async () => {
@@ -388,7 +437,7 @@ describe('资料库列表分页', () => {
         contentHash: `sha256-demo-tag-${index + 1}`
       })
     )
-    apiMocks.list.mockResolvedValue(tagEntries)
+    mockLibraryServer(() => tagEntries)
     renderLibraryView()
 
     await screen.findAllByRole('article')
@@ -401,16 +450,19 @@ describe('资料库列表分页', () => {
     // 筛选后 6 条仍分 2 页，本可停留在第 2 页；重置语义应把页码带回第 1 页。
     expect(screen.getByText('第 1 / 2 页 · 共 6 条')).toBeInTheDocument()
     expect(screen.getAllByRole('article')).toHaveLength(5)
+    // 筛选变化后的请求：tag + 重置后的第 1 页 + 当前每页条数。
+    expect(apiMocks.list).toHaveBeenLastCalledWith({ tag: '个人信息', page: 1, pageSize: 5 })
   })
 
-  it('删除当页唯一条目后自动落到合法页', async () => {
+  it('删除当页唯一条目后按服务端 total 钳制回合法页', async () => {
     const user = userEvent.setup()
     // 6 条 / 每页 5 条：第 2 页仅剩"获奖证书 1"，删除后 5 条收缩为 1 页。
-    const sixEntries: LibraryEntry[] = [...baseEntries, applicationEntry, certificateEntry]
-    apiMocks.list
-      .mockResolvedValueOnce(sixEntries)
-      .mockResolvedValue([...baseEntries, applicationEntry])
-    apiMocks.remove.mockResolvedValue(undefined)
+    // 删除动作本身从服务端数据移除条目，刷新第 2 页得到空页后按 total 钳制。
+    let serverEntries: LibraryEntry[] = [...baseEntries, applicationEntry, certificateEntry]
+    mockLibraryServer(() => serverEntries)
+    apiMocks.remove.mockImplementation(async (entryId: string) => {
+      serverEntries = serverEntries.filter((entry) => entry.entryId !== entryId)
+    })
     renderLibraryView()
 
     await screen.findAllByRole('article')
@@ -428,9 +480,10 @@ describe('资料库列表分页', () => {
     await waitFor(() => {
       expect(apiMocks.remove).toHaveBeenCalledWith('library-entry-6')
     })
-    // 删除后原第 2 页消失，页码钳制回第 1 页且剩余 5 条全部可见。
-    expect(await screen.findByText('第 1 / 1 页 · 共 5 条')).toBeInTheDocument()
-    expect(screen.getAllByRole('article')).toHaveLength(5)
+    // 钳制回退会经历“空页 + 加载态”中转：先等待最终页的 5 张卡片渲染完成，
+    // 再断言页码信息（分页栏在中转态就可能显示回退后的页码，先断言文本会误判中转态）。
+    expect(await screen.findAllByRole('article')).toHaveLength(5)
+    expect(screen.getByText('第 1 / 1 页 · 共 5 条')).toBeInTheDocument()
   })
 
   it('切换每页条数后重置回第 1 页', async () => {
@@ -445,7 +498,7 @@ describe('资料库列表分页', () => {
         contentHash: `sha256-demo-bulk-${index + 1}`
       })
     )
-    apiMocks.list.mockResolvedValue(bulkEntries)
+    mockLibraryServer(() => bulkEntries)
     renderLibraryView()
 
     await screen.findAllByRole('article')
@@ -463,7 +516,6 @@ describe('资料库列表分页', () => {
   it('筛选无结果时不渲染分页栏，只保留空态', async () => {
     const user = userEvent.setup()
     // 库非空但关键词筛掉全部条目：分页栏应隐藏，避免“第 1 / 1 页 · 共 0 条”与空态叠加。
-    apiMocks.list.mockResolvedValue(baseEntries)
     renderLibraryView()
     await screen.findByRole('article', { name: '本科成绩单资料' })
     await user.type(screen.getByLabelText('搜索资料名称'), '不存在的关键词')

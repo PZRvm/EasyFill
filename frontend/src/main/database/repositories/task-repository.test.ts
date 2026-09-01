@@ -16,6 +16,7 @@ import {
   deriveReportRef,
   getTaskById,
   listTasksByOwner,
+  listTasksByOwnerPage,
   loadAggregate,
   saveAggregate,
   updateTaskCore
@@ -519,6 +520,71 @@ describe('fill_task 行级 CRUD', () => {
     }
     expectErrorCode(deleted, 'TASK_NOT_FOUND')
     expect(listTasksByOwner(db, 'user-a')).toEqual([])
+  })
+})
+
+describe('listTasksByOwnerPage 服务端分页（步骤 8）', () => {
+  // 夹具：user-a 五条任务（3 条 draft + 1 条 failed + 1 条 completed）+ user-b 一条。
+  // 同批插入落在同一毫秒内，排序由 rowid DESC 兜底：最新插入的在前。
+  function seedPageTasks(): void {
+    createTask(db, { taskId: 'task-page-1', ownerLocalId: 'user-a', name: '分页一' })
+    createTask(db, { taskId: 'task-page-2', ownerLocalId: 'user-a', name: '分页二' })
+    createTask(db, { taskId: 'task-page-3', ownerLocalId: 'user-a', name: '分页三' })
+    createTask(db, { taskId: 'task-page-4', ownerLocalId: 'user-a', name: '分页四' })
+    createTask(db, { taskId: 'task-page-5', ownerLocalId: 'user-a', name: '分页五' })
+    createTask(db, { taskId: 'task-other', ownerLocalId: 'user-b', name: '他人任务' })
+    updateTaskCore(db, 'task-page-4', { status: 'failed' })
+    updateTaskCore(db, 'task-page-5', { status: 'completed' })
+  }
+
+  it('statuses 为 null 时跳过状态条件：LIMIT/OFFSET 分页 + COUNT 全量总数', () => {
+    seedPageTasks()
+
+    const page1 = listTasksByOwnerPage(db, 'user-a', { statuses: null, page: 1, pageSize: 2 })
+    expect(page1).toMatchObject({ total: 5 })
+    expect(page1.items.map((task) => task.id)).toEqual(['task-page-5', 'task-page-4'])
+
+    const page3 = listTasksByOwnerPage(db, 'user-a', { statuses: null, page: 3, pageSize: 2 })
+    expect(page3.items.map((task) => task.id)).toEqual(['task-page-1'])
+
+    // 越界页返回空页但 total 如实计数（页码钳制由调用方按 total 处理）。
+    const beyond = listTasksByOwnerPage(db, 'user-a', { page: 9, pageSize: 2 })
+    expect(beyond).toMatchObject({ items: [], total: 5 })
+  })
+
+  it('statuses 非空时按状态集合参数化过滤，total 为筛选后总数', () => {
+    seedPageTasks()
+
+    // 'draft' 状态（'pending' 筛选的子集）：3 条中取第 2 页每页 2 条，仅剩最早一条。
+    const drafts = listTasksByOwnerPage(db, 'user-a', {
+      statuses: ['draft'],
+      page: 2,
+      pageSize: 2
+    })
+    expect(drafts).toMatchObject({ total: 3 })
+    expect(drafts.items.map((task) => task.id)).toEqual(['task-page-1'])
+
+    // 多状态 IN 列表（'failed' + 'completed'，对应 recoverable + completed 语义并集）。
+    const mixed = listTasksByOwnerPage(db, 'user-a', {
+      statuses: ['failed', 'completed'],
+      page: 1,
+      pageSize: 20
+    })
+    expect(mixed.items.map((task) => task.id)).toEqual(['task-page-5', 'task-page-4'])
+
+    // owner 隔离：user-b 只看到自己的草稿，user-a 的任务行不可见。
+    const others = listTasksByOwnerPage(db, 'user-b', {
+      statuses: ['draft'],
+      page: 1,
+      pageSize: 20
+    })
+    expect(others).toMatchObject({ total: 1 })
+    expect(others.items.map((task) => task.id)).toEqual(['task-other'])
+  })
+
+  it('非法分页参数按调用错误抛出（page 从 1 起、pageSize 至少 1）', () => {
+    expect(() => listTasksByOwnerPage(db, 'user-a', { page: 0, pageSize: 2 })).toThrow()
+    expect(() => listTasksByOwnerPage(db, 'user-a', { page: 1, pageSize: 0 })).toThrow()
   })
 })
 
