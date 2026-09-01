@@ -1,0 +1,338 @@
+import Database from 'better-sqlite3'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { nowStoredTime } from '../index'
+import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { runMigrations } from '../migrations/migrator'
+import { insertAnalysisVersion } from './analysis-version-repository'
+import {
+  USER_ACTION_COLUMN_WHITELIST,
+  appendTaskActivity,
+  appendTaskEvent,
+  appendValidationIssue,
+  getArtifactPathRef,
+  insertTaskArtifact,
+  listTaskActivities,
+  listTaskArtifacts,
+  listTaskEvents,
+  listValidationIssues
+} from './task-record-repository'
+import type { StoredTaskArtifact, TaskArtifactType } from './task-record-repository'
+import type { TaskActivity } from '@shared/contracts/task'
+
+// task-record 仓储测试：内存库 + 外键开启。覆盖四张记录表的 round-trip、
+// user_action 列白名单、产物不可变（唯一约束拒绝替换）与事件时间序。
+
+let db: Database.Database
+
+beforeEach(() => {
+  db = new Database(':memory:')
+  db.pragma('foreign_keys = ON')
+  runMigrations(db, [initialSchemaMigration])
+})
+
+afterEach(() => {
+  db.close()
+})
+
+function insertTaskRow(taskId: string): void {
+  const now = nowStoredTime()
+  db.prepare(
+    `INSERT INTO fill_task (id, owner_local_id, name, status, active_analysis_version,
+       created_at, updated_at)
+     VALUES (?, ?, ?, 'draft', NULL, ?, ?)`
+  ).run(taskId, 'user-mock-001', '测试任务', now, now)
+}
+
+/** 产物与 user_action 的外键需要版本行，这里建任务 + 版本一并完成。 */
+function insertTaskWithVersion(taskId: string, versionId: string): void {
+  insertTaskRow(taskId)
+  insertAnalysisVersion(db, {
+    id: versionId,
+    taskId,
+    version: 1,
+    fileSetHash: 'fileset-aaa',
+    providerId: 'provider-mock',
+    modelId: 'model-mock',
+    adapterVersion: '1.0.0',
+    capabilityVersion: '1.0.0',
+    contextLimit: 128000,
+    estimatedInput: 24000,
+    reservedOutput: 8000,
+    safetyMargin: 2000,
+    budgetStatus: 'fits',
+    outputSchemaVersion: 'schema-1',
+    status: 'succeeded'
+  })
+}
+
+function makeArtifact(
+  artifactType: TaskArtifactType,
+  version: number,
+  artifactId: string
+): StoredTaskArtifact {
+  return {
+    artifactId,
+    version,
+    fileName: `${artifactType}-v${version}.xlsx`,
+    createdAt: '2026-09-02T04:00:00.000Z',
+    pathRef: `tasks/task-1/artifacts/${artifactId}`,
+    artifactType,
+    analysisVersionId: 'version-1',
+    contentHash: `hash-${artifactId}`
+  }
+}
+
+describe('user_action ↔ TaskActivity', () => {
+  it('活动写入后按时间序读回且深度相等（含可选 fieldId）', () => {
+    insertTaskRow('task-1')
+    const activities: TaskActivity[] = [
+      {
+        activityId: 'activity-1',
+        action: 'result_generated',
+        summary: '生成填充结果 v1',
+        createdAt: '2026-09-02T04:00:00.000Z'
+      },
+      {
+        activityId: 'activity-2',
+        action: 'review_saved',
+        summary: '确认字段 姓名',
+        fieldId: 'field-1',
+        createdAt: '2026-09-02T04:05:00.000Z'
+      },
+      {
+        activityId: 'activity-3',
+        action: 'exported',
+        summary: '导出产物 output.xlsx',
+        createdAt: '2026-09-02T04:10:00.000Z'
+      }
+    ]
+    activities.forEach((activity) => appendTaskActivity(db, 'task-1', activity))
+
+    expect(listTaskActivities(db, 'task-1')).toEqual(activities)
+
+    // 任务作用域隔离：其他任务读不到。
+    insertTaskRow('task-2')
+    expect(listTaskActivities(db, 'task-2')).toEqual([])
+  })
+
+  it('同毫秒写入按插入顺序稳定读回', () => {
+    insertTaskRow('task-1')
+    const createdAt = '2026-09-02T04:00:00.000Z'
+    appendTaskActivity(db, 'task-1', {
+      activityId: 'activity-first',
+      action: 'review_saved',
+      summary: '第一条',
+      createdAt
+    })
+    appendTaskActivity(db, 'task-1', {
+      activityId: 'activity-second',
+      action: 'review_reopened',
+      summary: '第二条',
+      createdAt
+    })
+
+    expect(listTaskActivities(db, 'task-1').map((activity) => activity.activityId)).toEqual([
+      'activity-first',
+      'activity-second'
+    ])
+  })
+
+  it('user_action 列白名单固定且不含任何凭据类字段', () => {
+    const columns = (db.pragma('table_info(user_action)') as { name: string }[]).map(
+      (column) => column.name
+    )
+
+    // 白名单即表结构：新增列若未同步白名单与写入语句，此处立即失败。
+    expect(columns).toEqual([...USER_ACTION_COLUMN_WHITELIST])
+    expect(columns.some((name) => /token|secret|password|credential|api_?key/i.test(name))).toBe(
+      false
+    )
+  })
+
+  it('detail_json 损坏时 summary 降级为空串而非抛错', () => {
+    insertTaskRow('task-1')
+    appendTaskActivity(db, 'task-1', {
+      activityId: 'activity-1',
+      action: 'exported',
+      summary: '导出产物',
+      createdAt: '2026-09-02T04:00:00.000Z'
+    })
+    db.prepare("UPDATE user_action SET detail_json = 'not-json' WHERE id = ?").run('activity-1')
+
+    expect(listTaskActivities(db, 'task-1')).toEqual([
+      {
+        activityId: 'activity-1',
+        action: 'exported',
+        summary: '',
+        createdAt: '2026-09-02T04:00:00.000Z'
+      }
+    ])
+  })
+})
+
+describe('validation_issue ↔ ValidationIssue', () => {
+  it('校验问题写入后按时间序读回且深度相等（含可选 fieldId）', () => {
+    insertTaskRow('task-1')
+    appendValidationIssue(db, 'task-1', {
+      type: 'required',
+      severity: 'error',
+      message: '姓名 不能为空'
+    })
+    appendValidationIssue(db, 'task-1', {
+      fieldId: 'field-2',
+      type: 'format',
+      severity: 'warning',
+      message: '金额 格式与目标单元格不一致'
+    })
+
+    expect(listValidationIssues(db, 'task-1')).toEqual([
+      {
+        type: 'required',
+        severity: 'error',
+        message: '姓名 不能为空'
+      },
+      {
+        fieldId: 'field-2',
+        type: 'format',
+        severity: 'warning',
+        message: '金额 格式与目标单元格不一致'
+      }
+    ])
+  })
+
+  it('非法类型与严重级别被 CHECK 约束拒绝', () => {
+    insertTaskRow('task-1')
+    expect(() =>
+      appendValidationIssue(db, 'task-1', {
+        type: 'not-a-type' as 'required',
+        severity: 'error',
+        message: 'x'
+      })
+    ).toThrow(/CHECK constraint failed/)
+    expect(() =>
+      appendValidationIssue(db, 'task-1', {
+        type: 'required',
+        severity: 'fatal' as 'error',
+        message: 'x'
+      })
+    ).toThrow(/CHECK constraint failed/)
+    expect(listValidationIssues(db, 'task-1')).toEqual([])
+  })
+})
+
+describe('task_artifact ↔ StoredTaskArtifact', () => {
+  it('产物写入后读回 Main 内部超集形状，原始与输出产物并存', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    const original = makeArtifact('original_excel', 1, 'artifact-original-1')
+    const output = makeArtifact('output_excel', 1, 'artifact-output-1')
+    insertTaskArtifact(db, 'task-1', original)
+    insertTaskArtifact(db, 'task-1', output)
+
+    expect(listTaskArtifacts(db, 'task-1')).toEqual([original, output])
+    expect(getArtifactPathRef(db, 'task-1', 'artifact-original-1')).toBe(
+      'tasks/task-1/artifacts/artifact-original-1'
+    )
+  })
+
+  it('getArtifactPathRef：产物不存在或跨任务作用域时返回 null', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    insertTaskArtifact(db, 'task-1', makeArtifact('report', 1, 'artifact-report-1'))
+
+    expect(getArtifactPathRef(db, 'task-1', 'artifact-404')).toBeNull()
+    expect(getArtifactPathRef(db, 'task-2', 'artifact-report-1')).toBeNull()
+  })
+
+  it('原始产物不可被替换：同 (task, type, version) 冲突插入被数据库拒绝且原行不变', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    const original = makeArtifact('original_excel', 1, 'artifact-original-1')
+    insertTaskArtifact(db, 'task-1', original)
+
+    // 尝试以新 id 顶替原始产物的存储位置（输出流程误写场景）。
+    const hijack: StoredTaskArtifact = {
+      ...original,
+      artifactId: 'artifact-hijack',
+      pathRef: 'tasks/task-1/artifacts/overwritten.xlsx',
+      contentHash: 'hash-overwritten'
+    }
+    expect(() => insertTaskArtifact(db, 'task-1', hijack)).toThrow(/UNIQUE constraint failed/)
+
+    const artifacts = listTaskArtifacts(db, 'task-1')
+    expect(artifacts).toHaveLength(1)
+    expect(artifacts[0]).toEqual(original)
+    expect(getArtifactPathRef(db, 'task-1', 'artifact-original-1')).toBe(original.pathRef)
+  })
+
+  it('同类型递增版本允许追加（artifact_version 唯一性只在同版本内）', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    insertTaskArtifact(db, 'task-1', makeArtifact('output_excel', 1, 'artifact-output-1'))
+    expect(() =>
+      insertTaskArtifact(db, 'task-1', makeArtifact('output_excel', 2, 'artifact-output-2'))
+    ).not.toThrow()
+    expect(listTaskArtifacts(db, 'task-1')).toHaveLength(2)
+  })
+
+  it('版本行不存在时产物写入被外键约束拒绝', () => {
+    insertTaskRow('task-1')
+    expect(() =>
+      insertTaskArtifact(db, 'task-1', makeArtifact('report', 1, 'artifact-report-1'))
+    ).toThrow(/FOREIGN KEY constraint failed/)
+  })
+})
+
+describe('task_event', () => {
+  it('事件追加返回完整记录，写入后按时间序读回且深度相等', () => {
+    insertTaskRow('task-1')
+
+    const first = appendTaskEvent(db, {
+      taskId: 'task-1',
+      eventType: 'analysis_started',
+      status: 'analyzing',
+      durationMs: 1200,
+      usage: { inputTokens: 24000, outputTokens: 1800 }
+    })
+    expect(first.id).toBeTruthy()
+    expect(first.createdAt).toEqual(expect.any(String))
+
+    appendTaskEvent(db, {
+      taskId: 'task-1',
+      eventType: 'analysis_finished',
+      status: 'succeeded',
+      errorCode: undefined,
+      detail: { fields: 12 }
+    })
+
+    const events = listTaskEvents(db, 'task-1')
+    expect(events.map((event) => event.eventType)).toEqual([
+      'analysis_started',
+      'analysis_finished'
+    ])
+    expect(events[0].usage).toEqual({ inputTokens: 24000, outputTokens: 1800 })
+    expect(events[0].detail).toBeNull()
+    expect(events[1].errorCode).toBeNull()
+    expect(events[1].detail).toEqual({ fields: 12 })
+    expect(events[0]).toEqual(first)
+  })
+
+  it('可选字段 null 语义与 JSON 列损坏降级', () => {
+    insertTaskRow('task-1')
+    const minimal = appendTaskEvent(db, { taskId: 'task-1', eventType: 'task_created' })
+    expect(minimal.status).toBeNull()
+    expect(minimal.usage).toBeNull()
+    expect(minimal.detail).toBeNull()
+
+    appendTaskEvent(db, {
+      taskId: 'task-1',
+      eventType: 'analysis_failed',
+      status: 'failed',
+      errorCode: 'PROVIDER_ERROR',
+      usage: { inputTokens: 100 }
+    })
+    db.prepare("UPDATE task_event SET usage_json = '{broken' WHERE event_type = ?").run(
+      'analysis_failed'
+    )
+
+    const events = listTaskEvents(db, 'task-1')
+    expect(events[1].usage).toBeNull()
+    expect(events[1].errorCode).toBe('PROVIDER_ERROR')
+  })
+})
