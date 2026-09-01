@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { registerInputSchema } from './auth'
+import {
+  LIBRARY_DESCRIPTION_MAX_LENGTH,
+  LIBRARY_KEYWORD_MAX_LENGTH,
+  LIBRARY_NAME_MAX_LENGTH,
+  LIBRARY_TAG_MAX_COUNT,
+  LIBRARY_TAG_MAX_LENGTH,
+  libraryEntrySchema,
+  libraryQuerySchema,
+  libraryTagSchema,
+  libraryUpdateInputSchema
+} from './library'
 import { directProviderDescriptorSchema, providerDescriptorSchema } from './provider'
 import type { ReviewDecisionInput } from './task'
 import {
@@ -222,5 +233,72 @@ describe('Shared 运行时契约', () => {
       outputSchemaVersion: '1.0.0'
     }
     expect(directAnalysisInputSchema.safeParse(input).success).toBe(false)
+  })
+})
+
+describe('资料库契约（仅元数据）', () => {
+  // 阶段 1.5：资料库条目边界与"无存储位置字段"的安全默认值。
+  const validEntry = {
+    entryId: 'library-entry-1',
+    name: '本科成绩单',
+    description: '大三学年成绩单扫描件',
+    tags: ['个人信息', '成绩'],
+    fileName: '成绩单.pdf',
+    extension: '.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 348_160,
+    contentHash: 'sha256-library-1',
+    createdAt: '2026-09-01T00:00:00.000Z',
+    updatedAt: '2026-09-01T00:00:00.000Z'
+  }
+
+  it('合法条目通过，严格模式拒绝存储位置等未知字段', () => {
+    expect(libraryEntrySchema.safeParse(validEntry).success).toBe(true)
+    const leaked = libraryEntrySchema.safeParse({ ...validEntry, storageKey: 'library/a.pdf' })
+    expect(leaked.success).toBe(false)
+  })
+
+  it('名称与描述长度边界：恰好上限通过，超限被拒', () => {
+    expect(
+      libraryEntrySchema.safeParse({
+        ...validEntry,
+        name: '名'.repeat(LIBRARY_NAME_MAX_LENGTH),
+        description: '述'.repeat(LIBRARY_DESCRIPTION_MAX_LENGTH)
+      }).success
+    ).toBe(true)
+    expect(
+      libraryEntrySchema.safeParse({
+        ...validEntry,
+        name: '名'.repeat(LIBRARY_NAME_MAX_LENGTH + 1)
+      }).success
+    ).toBe(false)
+    expect(
+      libraryEntrySchema.safeParse({
+        ...validEntry,
+        description: '述'.repeat(LIBRARY_DESCRIPTION_MAX_LENGTH + 1)
+      }).success
+    ).toBe(false)
+  })
+
+  it('标签拒绝空白、控制字符、超长与超额数量', () => {
+    expect(libraryTagSchema.safeParse('奖学金').success).toBe(true)
+    expect(libraryTagSchema.safeParse('成绩 单').success).toBe(false)
+    expect(libraryTagSchema.safeParse(' 标签').success).toBe(false)
+    expect(libraryTagSchema.safeParse(`标${'\u0007'}签`).success).toBe(false)
+    expect(libraryTagSchema.safeParse('长'.repeat(LIBRARY_TAG_MAX_LENGTH + 1)).success).toBe(false)
+    const tooManyTags = Array.from({ length: LIBRARY_TAG_MAX_COUNT + 1 }, (_, i) => `标签${i}`)
+    expect(libraryEntrySchema.safeParse({ ...validEntry, tags: tooManyTags }).success).toBe(false)
+  })
+
+  it('查询与更新输入的边界', () => {
+    expect(libraryQuerySchema.safeParse({ tag: '奖学金' }).success).toBe(true)
+    expect(
+      libraryQuerySchema.safeParse({ keyword: '关'.repeat(LIBRARY_KEYWORD_MAX_LENGTH + 1) }).success
+    ).toBe(false)
+    expect(libraryUpdateInputSchema.safeParse({ entryId: 'e1', name: '新名称' }).success).toBe(true)
+    expect(libraryUpdateInputSchema.safeParse({ entryId: '', name: 'x' }).success).toBe(false)
+    expect(libraryUpdateInputSchema.safeParse({ entryId: 'e1', tags: ['带 空格'] }).success).toBe(
+      false
+    )
   })
 })

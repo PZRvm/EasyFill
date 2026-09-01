@@ -1,4 +1,5 @@
 import type { Session } from '@shared/contracts/auth'
+import type { LibraryEntry } from '@shared/contracts/library'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { AppSettings } from '@shared/contracts/settings'
 import type {
@@ -476,4 +477,109 @@ export const mockProvider: ProviderDescriptor = {
   health: 'healthy',
   authStatus: 'valid',
   checkedAt: MOCK_TIME
+}
+
+// ---------- 资料库夹具（阶段 1.5：仅元数据，无真实文件、无存储位置字段） ----------
+
+// 供重复上传提示复用的固定内容 Hash：夹具条目 1 与 Mock 上传的第 1 个文件"内容相同"。
+export const MOCK_LIBRARY_DUPLICATE_HASH = 'sha256-library-transcript-v1'
+
+// 标签池固定 6 个，供列表页筛选下拉与夹具共享；用户仍可在编辑时自由输入新标签。
+export const mockLibraryTags = ['个人信息', '成绩', '奖学金', '证件', '财务', '实习'] as const
+
+// 固定四条初始条目：覆盖 PDF/DOCX/XLSX/PNG 四类与不同标签组合，ID 固定供单测与 E2E 复用。
+export const mockLibraryEntries: LibraryEntry[] = [
+  {
+    entryId: 'library-entry-1',
+    name: '本科成绩单',
+    description: '大三学年中文成绩单扫描件',
+    tags: ['成绩', '个人信息'],
+    fileName: '本科成绩单.pdf',
+    extension: '.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 348_160,
+    contentHash: MOCK_LIBRARY_DUPLICATE_HASH,
+    createdAt: MOCK_TIME,
+    updatedAt: MOCK_TIME
+  },
+  {
+    entryId: 'library-entry-2',
+    name: '个人简历',
+    description: '用于奖学金申请的最新版简历',
+    tags: ['个人信息', '实习'],
+    fileName: '个人简历.docx',
+    extension: '.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    sizeBytes: 84_120,
+    contentHash: 'sha256-library-resume-v1',
+    createdAt: MOCK_TIME,
+    updatedAt: MOCK_TIME
+  },
+  {
+    entryId: 'library-entry-3',
+    name: '家庭收入明细',
+    tags: ['财务'],
+    fileName: '家庭收入明细.xlsx',
+    extension: '.xlsx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    sizeBytes: 23_040,
+    contentHash: 'sha256-library-income-v1',
+    createdAt: MOCK_TIME,
+    updatedAt: MOCK_TIME
+  },
+  {
+    entryId: 'library-entry-4',
+    name: '学生证扫描件',
+    tags: ['证件', '个人信息'],
+    fileName: '学生证.png',
+    extension: '.png',
+    mimeType: 'image/png',
+    sizeBytes: 1_204_736,
+    contentHash: 'sha256-library-student-id-v1',
+    createdAt: MOCK_TIME,
+    updatedAt: MOCK_TIME
+  }
+]
+
+// Mock 上传文件描述：只携带元数据，entryId/tags/时间戳由服务写入状态时补齐。
+export interface MockLibraryUploadFile {
+  name: string
+  fileName: string
+  extension: string
+  mimeType: string
+  sizeBytes: number
+  contentHash: string
+}
+
+// Mock 上传固定携带三个文件（不弹对话框、不读磁盘，内容 Hash 为夹具字面值）：
+// 1. 成绩单与夹具条目 1 内容相同，从第一次上传起就命中重复提示（夹具预置相同 Hash）；
+// 2. 申请书 Hash 固定，首次为新条目、再次上传即判为重复（首次上传预置相同 Hash）；
+// 3. 获奖证书 Hash 按上传批次递增，永远视为新内容，保证 added 与 duplicates 并存。
+export function createMockLibraryUploadFiles(batch: number): MockLibraryUploadFile[] {
+  return [
+    {
+      name: '本科成绩单',
+      fileName: '本科成绩单.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 348_160,
+      contentHash: MOCK_LIBRARY_DUPLICATE_HASH
+    },
+    {
+      name: '奖学金申请书',
+      fileName: '奖学金申请书.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 65_536,
+      contentHash: 'sha256-library-application-v1'
+    },
+    {
+      name: `获奖证书 ${batch}`,
+      fileName: `获奖证书-${batch}.png`,
+      extension: '.png',
+      mimeType: 'image/png',
+      sizeBytes: 524_288,
+      contentHash: `sha256-library-certificate-v${batch}`
+    }
+  ]
 }

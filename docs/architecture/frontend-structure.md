@@ -1,6 +1,6 @@
 # 前端项目骨架说明
 
-> 版本：3.0
+> 版本：3.1（2026-09-01 追加本地资料库（仅元数据）页面与目录【3.1 追加】）
 >
 > 更新日期：2026-08-31
 >
@@ -110,6 +110,7 @@ frontend/
     │   │   ├── form-schema/
     │   │   ├── context-budget/
     │   │   ├── excel-writer/
+    │   │   ├── library-file-store/
     │   │   └── credential-store/
     │   └── database/
     │       ├── migrations/
@@ -123,6 +124,8 @@ frontend/
     │       ├── views/
     │       │   ├── foundation-preview/
     │       │   ├── startup/
+    │       │   ├── library/
+    │       │   ├── library-entry/
     │       │   ├── register/
     │       │   ├── login/
     │       │   ├── not-found/
@@ -135,6 +138,7 @@ frontend/
     │       │   └── settings/
     │       ├── features/
     │       │   ├── session/
+    │       │   ├── library/
     │       │   ├── task-create/
     │       │   ├── task-files/
     │       │   ├── context-capacity/
@@ -149,7 +153,9 @@ frontend/
         └── contracts/
 ```
 
-旧的 `library`、`library-detail`、`fact-store`、`search`、`knowledge-writeback` 路由和模块不属于当前目标骨架。代码迁移时先移除入口与调用，再按数据保留策略处理旧本地表；本文不授权直接销毁用户文件。
+旧知识库体系的 `library-detail`、`fact-store`、`search`、`knowledge-writeback` 路由和模块不属于当前目标骨架。代码迁移时先移除入口与调用，再按数据保留策略处理旧本地表；本文不授权直接销毁用户文件。
+
+2026-09-01（PRD 3.1）新增本地资料库（仅元数据）：`views/library/` 与 `features/library/` 是全新实现的归档界面，只调用固定 library 域 Preload API；它不复用旧知识库的解析、检索或详情模块【3.1 追加】。
 
 ## 5. 目录职责
 
@@ -158,6 +164,7 @@ frontend/
 | 目录 | 职责 |
 |---|---|
 | `backend-client/` | Flask URL、JWT Header、multipart/文件引用、超时、取消、错误映射和轮询 |
+| `library-file-store/` | 资料库文件副本的复制入库、Hash、存储键与删除清理；不读取文件内容【3.1 追加】 |
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、相对引用和清理 |
 | `document-adapters/` | 整份文件读取和 Provider 可读形式转换，不抽取事实或建立索引 |
 | `document-adapters/word/` | 完整 DOCX 正文、表格和可读取内嵌内容 |
@@ -205,6 +212,8 @@ frontend/
 | `task-review/` | 全字段审核、已有值覆盖和确认写入 |
 | `task-result/` | 校验、预览、产物版本、历史和导出 |
 | `settings/` | Flask、Provider、上下文/文件能力和本地任务存储 |
+| `library/` | 资料库列表、上传、标签筛选、名称搜索与删除确认；无任何分析入口【3.1 追加】 |
+| `library-entry/` | 资料条目编辑：名称/描述/标签与只读文件信息；含条目不存在态【3.1 追加】 |
 
 ### 5.5 Renderer Features
 
@@ -217,6 +226,7 @@ frontend/
 | `task-progress/` | 轮询、取消、重试和状态路由 |
 | `field-review/` | 字段接受、修改、冲突选择、缺失补充和来源抽屉 |
 | `validation-report/` | 校验问题、统计、版本和报告展示 |
+| `library/` | 上传结果、重复提示、元数据编辑和标签筛选状态【3.1 追加】 |
 
 ### 5.6 Shared Contracts
 
@@ -232,7 +242,8 @@ frontend/
 - FieldDecision/SourceReference；
 - ValidationReport；
 - ProviderDescriptor；
-- EasyFillError。
+- EasyFillError；
+- LibraryEntry/LibraryQuery/LibraryUpdateInput【3.1 追加】。
 
 ## 6. 页面与组件组织规则
 
@@ -261,6 +272,7 @@ FileDropZone
 FileReadStatusBadge
 ContextBudgetBar
 LoadingState
+Pagination
 SelectField
 StatusBadge
 TextField
@@ -412,12 +424,14 @@ window.easyfill = {
 /tasks/:taskId/resolve
 /tasks/:taskId/review
 /tasks/:taskId/result
+/library
+/library/:entryId
 /settings
 ```
 
 除启动、注册和登录外均经过会话守卫。登录成功默认进入 `/tasks`。Token 失效时保留本地任务草稿，清理会话并跳转登录。
 
-旧 `/library` 和 `/library/:fileId` 路由不属于现行产品；迁移期间应跳转到任务列表或显示明确的已移除说明，不得继续作为业务入口。
+旧知识库的 `/library` 与 `/library/:fileId` 路由在资料库页面上线前仍跳转到任务列表；阶段 1.5 交付资料库前端 Mock 后，`/library` 变为真实列表页、`/library/:entryId` 为条目编辑页，`LegacyLibraryRedirect` 随之退役（旧 `fileId` 不做迁移映射，按条目不存在处理）【3.1 追加】。
 
 ## 12. 状态管理原则
 

@@ -1,4 +1,3 @@
-import { useMemo, useState } from 'react'
 import { ArrowRight, Ban, FileSpreadsheet, RotateCcw } from 'lucide-react'
 import styled from 'styled-components'
 import type { FillTaskState, TaskStatus } from '@shared/contracts/task'
@@ -7,11 +6,20 @@ import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { formatBytes, formatTaskTimestamp } from '../../../features/format'
 import { taskStatusMeta } from '../../../features/task-status'
 
-type TaskFilter = 'all' | 'active' | 'pending' | 'completed' | 'recoverable'
+// 状态筛选值导出给页面持有：筛选与分页都属页面状态，列表组件保持纯展示。
+export type TaskFilter = 'all' | 'active' | 'pending' | 'completed' | 'recoverable'
 type TaskActionKind = 'cancel' | 'retry'
 
 interface TaskListProps {
+  // 当前页切片：页面已完成状态筛选与 paginate 分页，组件不再自行过滤。
   tasks: FillTaskState[]
+  // 全量任务数：区分“还没有填表任务”与“当前筛选没有任务”两种空态。
+  totalCount: number
+  // 筛选后总条数：工具栏“当前 N 个”计数基于筛选结果而非当前页切片。
+  filteredCount: number
+  // 受控筛选值与变更回调：切换筛选由页面负责重置回第 1 页。
+  filter: TaskFilter
+  onFilterChange: (filter: TaskFilter) => void
   loading: boolean
   busyTaskId: string | null
   busyAction: TaskActionKind | null
@@ -30,20 +38,8 @@ const filterOptions: ReadonlyArray<{ value: TaskFilter; label: string }> = [
   { value: 'recoverable', label: '失败与取消' }
 ]
 
-const activeStatuses = new Set<TaskStatus>([
-  'preparing_files',
-  'checking_context',
-  'analyzing',
-  'filling',
-  'validating'
-])
-
-const pendingStatuses = new Set<TaskStatus>([
-  'draft',
-  'awaiting_user_input',
-  'awaiting_confirmation'
-])
-
+// 仅可取消状态仍由卡片动作分流使用；筛选语义的状态集合（进行中/待处理等）
+// 已随筛选状态一起上提到页面，由页面在切片前统一解释。
 const cancellableStatuses = new Set<TaskStatus>([
   'preparing_files',
   'checking_context',
@@ -141,7 +137,7 @@ const Wrapper = styled.div`
     flex-direction: column;
     gap: ${({ theme }) => theme.spacing.md};
     padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle});
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.raised};
   }
@@ -279,7 +275,7 @@ const Wrapper = styled.div`
 
   .task-list__skeleton-card {
     height: 220px;
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle});
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.default};
     animation: task-list-pulse 1.2s ease-in-out infinite alternate;
@@ -313,14 +309,6 @@ const Wrapper = styled.div`
   }
 `
 
-function matchesFilter(status: TaskStatus, filter: TaskFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'active') return activeStatuses.has(status)
-  if (filter === 'pending') return pendingStatuses.has(status)
-  if (filter === 'recoverable') return status === 'failed' || status === 'cancelled'
-  return status === 'completed'
-}
-
 function getFileSummary(task: FillTaskState): string {
   const files = [task.targetFile, ...(task.sourceFiles ?? [])].filter(
     (file): file is NonNullable<typeof file> => file !== undefined
@@ -349,9 +337,13 @@ function TaskListSkeleton(): React.JSX.Element {
   )
 }
 
-// 网格卡片列表只负责密集展示和合法动作分流；状态跳转由页面统一调用 getTaskRoute。
+// 网格卡片列表只负责密集展示和合法动作分流；筛选与分页状态由页面持有并切片后传入。
 export function TaskList({
   tasks,
+  totalCount,
+  filteredCount,
+  filter,
+  onFilterChange,
   loading,
   busyTaskId,
   busyAction,
@@ -361,12 +353,6 @@ export function TaskList({
   onCancelTask,
   onRetryTask
 }: TaskListProps): React.JSX.Element {
-  const [filter, setFilter] = useState<TaskFilter>('all')
-  const filteredTasks = useMemo(
-    () => tasks.filter((task) => matchesFilter(task.status, filter)),
-    [filter, tasks]
-  )
-
   return (
     <Wrapper as="section" aria-label="任务队列">
       <div className="task-list__toolbar">
@@ -379,26 +365,26 @@ export function TaskList({
               type="button"
               key={option.value}
               aria-pressed={filter === option.value}
-              onClick={() => setFilter(option.value)}
+              onClick={() => onFilterChange(option.value)}
             >
               {option.label}
             </button>
           ))}
         </div>
-        <span className="task-list__count">当前 {filteredTasks.length} 个</span>
+        <span className="task-list__count">当前 {filteredCount} 个</span>
       </div>
 
       {loading ? <TaskListSkeleton /> : null}
-      {!loading && filteredTasks.length === 0 ? (
+      {!loading && filteredCount === 0 ? (
         <EmptyState
-          title={tasks.length === 0 ? '还没有填表任务' : '当前筛选没有任务'}
+          title={totalCount === 0 ? '还没有填表任务' : '当前筛选没有任务'}
           description={
-            tasks.length === 0
+            totalCount === 0
               ? '创建任务后，依次选择一张目标表和完整来源材料，系统会先复核容量再整批分析。'
               : '切换上方状态筛选，继续其他任务。'
           }
           action={
-            tasks.length === 0 ? (
+            totalCount === 0 ? (
               <Button variant="primary" disabled={!canCreateTask} onClick={onCreateTask}>
                 创建第一个任务
               </Button>
@@ -406,9 +392,9 @@ export function TaskList({
           }
         />
       ) : null}
-      {!loading && filteredTasks.length > 0 ? (
+      {!loading && tasks.length > 0 ? (
         <div className="task-list__grid">
-          {filteredTasks.map((task) => {
+          {tasks.map((task) => {
             const statusMeta = taskStatusMeta[task.status]
             const StatusIcon = statusMeta.icon
             const canCancel = cancellableStatuses.has(task.status)

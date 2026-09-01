@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { loginInputSchema, registerInputSchema } from '@shared/contracts/auth'
+import { LIBRARY_TAG_MAX_COUNT, libraryEntrySchema } from '@shared/contracts/library'
 import { fillTaskStateSchema, reviewInputSchema } from '@shared/contracts/task'
 import { isEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { MockEasyFillService, parseMockScenario } from './mock-easyfill-service'
-import { mockTasks } from './mock-fixtures'
+import { MOCK_TIME, mockLibraryEntries, mockTasks } from './mock-fixtures'
 
 const validLogin = loginInputSchema.parse({
   account: 'demo@easyfill.local',
@@ -321,6 +322,163 @@ describe('MockEasyFillService 直接上下文状态机', () => {
     expect(isEasyFillError(captured)).toBe(true)
     expect(captured).toMatchObject({ code: 'AUTH_REQUIRED', retryable: false })
     expect(parseMockScenario('unknown')).toBe('success')
+  })
+})
+
+describe('MockEasyFillService 资料库（仅元数据）', () => {
+  it('固定资料库夹具通过公开 LibraryEntry Schema', () => {
+    expect(mockLibraryEntries.map((entry) => libraryEntrySchema.parse(entry))).toHaveLength(4)
+  })
+
+  it('五方法成功路径：列表、筛选搜索、详情、上传、更新与删除', () => {
+    const service = authenticatedService()
+    const initial = service.listLibraryEntries()
+    expect(initial.map((entry) => entry.entryId)).toEqual([
+      'library-entry-1',
+      'library-entry-2',
+      'library-entry-3',
+      'library-entry-4'
+    ])
+
+    // tag 精确筛选
+    expect(service.listLibraryEntries({ tag: '成绩' }).map((entry) => entry.entryId)).toEqual([
+      'library-entry-1'
+    ])
+    // 名称关键词包含匹配；描述不参与搜索（"最新版"只出现在条目 2 的描述里）
+    expect(service.listLibraryEntries({ keyword: '简历' }).map((entry) => entry.entryId)).toEqual([
+      'library-entry-2'
+    ])
+    expect(service.listLibraryEntries({ keyword: '最新版' })).toEqual([])
+    // 组合筛选取交集
+    expect(
+      service.listLibraryEntries({ tag: '个人信息', keyword: '成绩' }).map((entry) => entry.entryId)
+    ).toEqual(['library-entry-1'])
+
+    const detail = service.getLibraryEntry('library-entry-3')
+    expect(detail).toMatchObject({ name: '家庭收入明细', tags: ['财务'] })
+    expect(detail.description).toBeUndefined()
+
+    const upload = service.addLibraryFiles()
+    expect(upload.added.map((entry) => entry.entryId)).toEqual([
+      'library-entry-5',
+      'library-entry-6'
+    ])
+    expect(upload.duplicates.map((entry) => entry.entryId)).toEqual(['library-entry-1'])
+    expect(service.listLibraryEntries()).toHaveLength(6)
+
+    const updated = service.updateLibraryEntry({
+      entryId: 'library-entry-3',
+      name: '家庭收入明细（2026）',
+      description: '含父母收入证明页',
+      tags: ['财务', '个人信息']
+    })
+    expect(updated).toMatchObject({
+      name: '家庭收入明细（2026）',
+      description: '含父母收入证明页',
+      tags: ['财务', '个人信息'],
+      updatedAt: MOCK_TIME
+    })
+
+    service.removeLibraryEntry('library-entry-4')
+    let removed: unknown
+    try {
+      service.getLibraryEntry('library-entry-4')
+    } catch (error) {
+      removed = error
+    }
+    expect(removed).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false })
+    expect(service.listLibraryEntries()).toHaveLength(5)
+  })
+
+  it('第二次上传 added 与 duplicates 并存，不静默去重', () => {
+    const service = authenticatedService()
+    service.addLibraryFiles()
+
+    const second = service.addLibraryFiles()
+    // 第二批：成绩单与夹具同 Hash、申请书与首批同 Hash，均进入重复提示；
+    // 获奖证书按批次号生成新 Hash，仍作为新条目写入。
+    expect(second.added.map((entry) => entry.entryId)).toEqual(['library-entry-7'])
+    expect(second.duplicates.map((entry) => entry.entryId)).toEqual([
+      'library-entry-1',
+      'library-entry-5'
+    ])
+    // 重复内容不重复写入状态：两批上传后共 7 条（4 夹具 + 3 个真正新增）。
+    expect(service.listLibraryEntries()).toHaveLength(7)
+  })
+
+  it('未登录时五个资料库方法统一拒绝', () => {
+    const service = new MockEasyFillService()
+    const invocations: Array<() => unknown> = [
+      () => service.addLibraryFiles(),
+      () => service.listLibraryEntries(),
+      () => service.getLibraryEntry('library-entry-1'),
+      () => service.updateLibraryEntry({ entryId: 'library-entry-1', name: '新名称' }),
+      () => service.removeLibraryEntry('library-entry-1')
+    ]
+    for (const invoke of invocations) {
+      let captured: unknown
+      try {
+        invoke()
+      } catch (error) {
+        captured = error
+      }
+      expect(isEasyFillError(captured)).toBe(true)
+      expect(captured).toMatchObject({ code: 'AUTH_REQUIRED', retryable: false })
+    }
+  })
+
+  it('越界元数据拒绝且不产生部分写入', () => {
+    const service = authenticatedService()
+    const before = service.getLibraryEntry('library-entry-2')
+    const invalidTagSets = [
+      ['带 空格'],
+      [''],
+      ['长'.repeat(25)],
+      Array.from({ length: LIBRARY_TAG_MAX_COUNT + 1 }, (_, index) => `标签${index}`)
+    ]
+    for (const tags of invalidTagSets) {
+      let captured: unknown
+      try {
+        service.updateLibraryEntry({ entryId: 'library-entry-2', tags })
+      } catch (error) {
+        captured = error
+      }
+      expect(isEasyFillError(captured)).toBe(true)
+      expect(captured).toMatchObject({ code: 'LIBRARY_TAG_INVALID', retryable: false })
+    }
+    // 校验失败后条目保持原状
+    expect(service.getLibraryEntry('library-entry-2')).toEqual(before)
+
+    let missing: unknown
+    try {
+      service.getLibraryEntry('library-entry-999')
+    } catch (error) {
+      missing = error
+    }
+    expect(missing).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false })
+    expect(() =>
+      service.updateLibraryEntry({ entryId: 'library-entry-999', name: '新名称' })
+    ).toThrow()
+  })
+
+  it('资料库增删改不改变任何任务状态快照', () => {
+    const service = authenticatedService()
+    const taskSnapshot = service.listTasks()
+    service.addLibraryFiles()
+    service.updateLibraryEntry({ entryId: 'library-entry-1', tags: ['成绩'] })
+    service.removeLibraryEntry('library-entry-2')
+    expect(service.listTasks()).toEqual(taskSnapshot)
+  })
+
+  it('公开资料库条目不暴露路径或存储位置字段', () => {
+    const service = authenticatedService()
+    const upload = service.addLibraryFiles()
+    const serialized = JSON.stringify([
+      ...service.listLibraryEntries(),
+      ...upload.added,
+      ...upload.duplicates
+    ])
+    expect(serialized).not.toMatch(/localRef|storageKey|absolutePath|filePath|secret/i)
   })
 })
 

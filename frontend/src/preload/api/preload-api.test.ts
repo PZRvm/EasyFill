@@ -12,6 +12,7 @@ vi.mock('electron', () => ({
 
 import { authApi } from './auth'
 import { easyfillApi } from './easyfill'
+import { libraryApi } from './library'
 import { providerApi } from './provider'
 import { settingsApi } from './settings'
 import { systemApi } from './system'
@@ -23,7 +24,7 @@ describe('类型化 Preload API', () => {
     electronMocks.invoke.mockResolvedValue({ ok: true, data: undefined })
   })
 
-  it('28 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('33 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -66,6 +67,11 @@ describe('类型化 Preload API', () => {
     await tasksApi.reopenReview('task-1')
     await tasksApi.export('task-1', 'artifact-1')
     await tasksApi.delete('task-1')
+    await libraryApi.addFiles()
+    await libraryApi.list()
+    await libraryApi.get('library-entry-1')
+    await libraryApi.update({ entryId: 'library-entry-1', name: '新名称' })
+    await libraryApi.remove('library-entry-1')
     await settingsApi.get()
     await settingsApi.update(settings)
     await providerApi.getStatus()
@@ -98,15 +104,44 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.reopenReview, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.export, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.delete, { taskId: 'task-1' }],
+      [IPC_CHANNELS.library.addFiles, undefined],
+      [IPC_CHANNELS.library.list, undefined],
+      [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],
+      [IPC_CHANNELS.library.update, { entryId: 'library-entry-1', name: '新名称' }],
+      [IPC_CHANNELS.library.remove, { entryId: 'library-entry-1' }],
       [IPC_CHANNELS.settings.get, undefined],
       [IPC_CHANNELS.settings.update, settings],
       [IPC_CHANNELS.provider.getStatus, undefined]
     ])
   })
 
-  it('桥接根对象不再暴露资料库或回写领域', () => {
+  it('桥接根对象暴露六个固定域且无回写', () => {
     const domains = Object.keys(easyfillApi)
-    expect(domains).toEqual(['system', 'auth', 'tasks', 'settings', 'provider'])
+    expect(domains).toEqual(['system', 'auth', 'tasks', 'library', 'settings', 'provider'])
+    expect(domains).not.toContain('writeback')
+  })
+
+  it('资料库五方法绑定唯一 Channel，参数形态固定且不携带路径', async () => {
+    const libraryChannels = Object.values(IPC_CHANNELS.library)
+    expect(new Set(libraryChannels).size).toBe(libraryChannels.length)
+
+    await libraryApi.addFiles()
+    await libraryApi.list()
+    await libraryApi.list({ tag: '成绩', keyword: '成绩单' })
+    await libraryApi.get('library-entry-1')
+    await libraryApi.update({ entryId: 'library-entry-1', tags: ['成绩'] })
+    await libraryApi.remove('library-entry-1')
+
+    expect(electronMocks.invoke.mock.calls).toEqual([
+      // addFiles 无参数；list 无参调用传 undefined、携带筛选时原样转发查询对象；
+      // update 携带输入对象；remove 只携带 entryId，不含任何路径字段。
+      [IPC_CHANNELS.library.addFiles, undefined],
+      [IPC_CHANNELS.library.list, undefined],
+      [IPC_CHANNELS.library.list, { tag: '成绩', keyword: '成绩单' }],
+      [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],
+      [IPC_CHANNELS.library.update, { entryId: 'library-entry-1', tags: ['成绩'] }],
+      [IPC_CHANNELS.library.remove, { entryId: 'library-entry-1' }]
+    ])
   })
 
   it('将 Main 返回的统一错误恢复为纯 DTO 错误，code 在跨桥后仍完整', async () => {
@@ -131,8 +166,8 @@ describe('类型化 Preload API', () => {
 
   it('冻结所有领域 API，阻止 Renderer 替换固定桥接方法', () => {
     expect(Object.isFrozen(easyfillApi)).toBe(true)
-    expect([authApi, providerApi, settingsApi, systemApi, tasksApi]).toSatisfy((apis: object[]) =>
-      apis.every(Object.isFrozen)
+    expect([authApi, libraryApi, providerApi, settingsApi, systemApi, tasksApi]).toSatisfy(
+      (apis: object[]) => apis.every(Object.isFrozen)
     )
   })
 })

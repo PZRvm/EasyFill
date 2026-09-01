@@ -1,5 +1,6 @@
 import type { EasyFillAPI } from '@shared/easyfill-api'
 import { authApi } from './auth'
+import { libraryApi } from './library'
 import { providerApi } from './provider'
 import { settingsApi } from './settings'
 import { systemApi } from './system'
@@ -10,6 +11,7 @@ export const easyfillApi = Object.freeze({
   system: systemApi,
   auth: authApi,
   tasks: tasksApi,
+  library: libraryApi,
   settings: settingsApi,
   provider: providerApi
 }) satisfies EasyFillAPI

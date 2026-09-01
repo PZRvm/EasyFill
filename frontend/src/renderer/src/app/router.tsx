@@ -3,7 +3,6 @@ import { Navigate, createHashRouter, type RouteObject } from 'react-router-dom'
 import { LoadingState } from '../components/LoadingState/LoadingState'
 import { AppRoot } from './AppRoot'
 import { AppShell } from './AppShell'
-import { LegacyLibraryRedirect } from './LegacyLibraryRedirect'
 import { ProtectedRoute } from './ProtectedRoute'
 import { PublicOnlyRoute } from './PublicOnlyRoute'
 
@@ -35,6 +34,12 @@ const TaskReviewView = lazy(() =>
 const TaskResultView = lazy(() =>
   import('../views/task-result').then((module) => ({ default: module.TaskResultView }))
 )
+const LibraryView = lazy(() =>
+  import('../views/library').then((module) => ({ default: module.LibraryView }))
+)
+const LibraryEntryView = lazy(() =>
+  import('../views/library-entry').then((module) => ({ default: module.LibraryEntryView }))
+)
 const SettingsView = lazy(() =>
   import('../views/settings').then((module) => ({ default: module.SettingsView }))
 )
@@ -46,7 +51,7 @@ function withRouteLoading(children: ReactNode): React.JSX.Element {
   return <Suspense fallback={<LoadingState label="正在打开界面" />}>{children}</Suspense>
 }
 
-// 路由表一次性声明全部阶段 1 URL，后续步骤只替换占位页面，不改变地址契约。
+// 路由表集中声明登录前入口与登录后业务区（任务流 + 资料库），地址契约由骨架文档约束。
 export const appRoutes: RouteObject[] = [
   {
     element: <AppRoot />,
@@ -69,8 +74,10 @@ export const appRoutes: RouteObject[] = [
           </ProtectedRoute>
         ),
         children: [
-          { path: 'library', element: <LegacyLibraryRedirect /> },
-          { path: 'library/:fileId', element: <LegacyLibraryRedirect /> },
+          // 资料库为正式业务入口：/library 为列表页，/library/:entryId 为条目编辑页；
+          // 旧 /library/:fileId 不再做迁移映射，由编辑页按"条目不存在"兜底。
+          { path: 'library', element: withRouteLoading(<LibraryView />) },
+          { path: 'library/:entryId', element: withRouteLoading(<LibraryEntryView />) },
           { path: 'tasks', element: withRouteLoading(<TaskListView />) },
           { path: 'tasks/new', element: withRouteLoading(<TaskCreateView />) },
           { path: 'tasks/:taskId/progress', element: withRouteLoading(<TaskProgressView />) },

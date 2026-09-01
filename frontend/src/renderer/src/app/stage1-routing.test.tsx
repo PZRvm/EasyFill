@@ -9,11 +9,12 @@ import { LoginView } from '../views/login'
 import { RegisterView } from '../views/register'
 import { StartupView } from '../views/startup'
 import { AppShell } from './AppShell'
-import { LegacyLibraryRedirect } from './LegacyLibraryRedirect'
 import { ProtectedRoute } from './ProtectedRoute'
 import { PublicOnlyRoute } from './PublicOnlyRoute'
 import { SessionProvider } from './providers/SessionProvider'
 import { StyleProvider } from './providers/StyleProvider'
+import { LibraryView } from '../views/library'
+import { LibraryEntryView } from '../views/library-entry'
 
 const apiMocks = vi.hoisted(() => ({
   system: { checkStartup: vi.fn() },
@@ -26,7 +27,14 @@ const apiMocks = vi.hoisted(() => ({
   },
   tasks: { list: vi.fn() },
   settings: { get: vi.fn(), update: vi.fn() },
-  provider: { getStatus: vi.fn() }
+  provider: { getStatus: vi.fn() },
+  library: {
+    addFiles: vi.fn(),
+    list: vi.fn(),
+    get: vi.fn(),
+    update: vi.fn(),
+    remove: vi.fn()
+  }
 }))
 
 // 路由测试替换 Renderer Service，不构造任意 IPC Channel 或文件路径。
@@ -36,6 +44,13 @@ const mockSession: Session = {
   user: { id: 'user-1', account: 'demo@easyfill.local', displayName: '演示用户' },
   authenticatedAt: '2026-09-01T00:00:00.000Z',
   expiresAt: '2026-09-02T00:00:00.000Z'
+}
+
+// 旧 fileId 访问对应的 Mock 服务响应：条目不存在，由编辑页就地兜底。
+const libraryEntryNotFound = {
+  code: 'LIBRARY_ENTRY_NOT_FOUND',
+  message: '资料条目不存在',
+  retryable: false
 }
 
 const startupResult = {
@@ -69,7 +84,7 @@ function renderApp(children: React.ReactNode, initialEntry: string): void {
   )
 }
 
-describe('阶段 1 入口与旧 URL 迁移', () => {
+describe('阶段 1 入口与资料库路由', () => {
   afterEach(() => cleanup())
 
   beforeEach(() => {
@@ -80,6 +95,8 @@ describe('阶段 1 入口与旧 URL 迁移', () => {
     apiMocks.auth.logout.mockResolvedValue(undefined)
     apiMocks.auth.clearSession.mockResolvedValue(undefined)
     apiMocks.system.checkStartup.mockResolvedValue(startupResult)
+    apiMocks.library.list.mockResolvedValue([])
+    apiMocks.library.get.mockRejectedValue(libraryEntryNotFound)
     apiMocks.provider.getStatus.mockResolvedValue({
       providerId: 'mock',
       displayName: 'Mock Provider',
@@ -160,8 +177,7 @@ describe('阶段 1 入口与旧 URL 迁移', () => {
     expect(await screen.findByText('任务列表已进入')).toBeInTheDocument()
   })
 
-  it.each(['/library', '/library/file-1'])('旧地址 %s 迁移到任务列表并只提示一次', async (path) => {
-    const user = userEvent.setup()
+  it('登录后访问 /library 进入资料库列表页，导航为三项业务入口', async () => {
     apiMocks.auth.getSession.mockResolvedValue(mockSession)
     renderApp(
       <Routes>
@@ -172,23 +188,48 @@ describe('阶段 1 入口与旧 URL 迁移', () => {
             </ProtectedRoute>
           }
         >
-          <Route path="/library" element={<LegacyLibraryRedirect />} />
-          <Route path="/library/:fileId" element={<LegacyLibraryRedirect />} />
+          <Route path="/library" element={<LibraryView />} />
           <Route path="/tasks" element={<p>任务列表已进入</p>} />
         </Route>
       </Routes>,
-      path
+      '/library'
     )
 
-    expect(await screen.findByText('任务列表已进入')).toBeInTheDocument()
-    const navigation = screen.getByRole('navigation', { name: '主要导航' })
-    expect(within(navigation).getByRole('link', { name: '填表任务' })).toBeInTheDocument()
-    expect(within(navigation).queryByRole('link', { name: '资料库' })).not.toBeInTheDocument()
+    // 列表页就地渲染：不再跳转任务列表，标题与上传入口同时可见。
+    expect(await screen.findByRole('heading', { name: '资料库' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '上传资料' })).toBeInTheDocument()
+    expect(screen.queryByText('任务列表已进入')).not.toBeInTheDocument()
 
-    const migrationMessage = '资料库入口已移除。请在填表任务中为每次任务选择目标表和来源材料。'
-    expect(screen.getByText(migrationMessage)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '关闭提示' }))
-    expect(screen.queryByText(migrationMessage)).not.toBeInTheDocument()
+    // 主导航固定为 填表任务 / 资料库 / 系统设置 三项。
+    const navigation = screen.getByRole('navigation', { name: '主要导航' })
+    const navLinks = within(navigation).getAllByRole('link')
+    expect(navLinks).toHaveLength(3)
+    expect(within(navigation).getByRole('link', { name: '填表任务' })).toBeInTheDocument()
+    expect(within(navigation).getByRole('link', { name: '资料库' })).toBeInTheDocument()
+    expect(within(navigation).getByRole('link', { name: '系统设置' })).toBeInTheDocument()
+  })
+
+  it('访问 /library/未知编号 渲染条目不存在态且不再跳转任务列表', async () => {
+    apiMocks.auth.getSession.mockResolvedValue(mockSession)
+    renderApp(
+      <Routes>
+        <Route
+          element={
+            <ProtectedRoute>
+              <AppShell />
+            </ProtectedRoute>
+          }
+        >
+          <Route path="/library/:entryId" element={<LibraryEntryView />} />
+          <Route path="/tasks" element={<p>任务列表已进入</p>} />
+        </Route>
+      </Routes>,
+      '/library/some-unknown-id'
+    )
+
+    expect(await screen.findByRole('heading', { name: '条目不存在' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '返回资料库列表' })).toBeInTheDocument()
+    expect(screen.queryByText('任务列表已进入')).not.toBeInTheDocument()
   })
 
   it('启动页把旧服务标识翻译为现行 Mock 能力并进入任务列表', async () => {

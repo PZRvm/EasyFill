@@ -7,13 +7,14 @@ import {
   CircleX,
   ClipboardList,
   HardDrive,
+  LibraryBig,
   LogOut,
   Settings,
   ShieldCheck,
   X,
   type LucideIcon
 } from 'lucide-react'
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { StartupCheckResult } from '@shared/contracts/startup'
@@ -25,8 +26,10 @@ import { easyfillApi } from '../services/easyfill-api'
 import { useSession } from './providers/session-context'
 import type { AppShellContextValue } from './app-shell-context'
 
+// 登录后的主导航按业务顺序排列：任务流在前，资料库居中，系统设置收尾。
 const primaryNavigation = [
   { to: '/tasks', label: '填表任务', icon: ClipboardList },
+  { to: '/library', label: '资料库', icon: LibraryBig },
   { to: '/settings', label: '系统设置', icon: Settings }
 ] as const
 
@@ -312,6 +315,10 @@ const Wrapper = styled.div`
     min-height: 0;
     flex: 1 1 auto;
     overflow: auto;
+    /* 滚动条与内部列表同款 thin 主题，避免系统默认灰破坏视觉世界。 */
+    scrollbar-width: thin;
+    scrollbar-color: ${({ theme }) => theme.colors.border.default}
+      ${({ theme }) => theme.colors.surface.default};
     scrollbar-gutter: stable;
     padding: ${({ theme }) => theme.spacing.xl} ${({ theme }) => theme.spacing.xxl};
     background: ${({ theme }) => theme.colors.surface.default};
@@ -326,7 +333,6 @@ const Wrapper = styled.div`
 // AppShell 提供所有登录后页面共享的导航、服务状态、用户信息和全局提示区域。
 export function AppShell(): React.JSX.Element {
   const navigate = useNavigate()
-  const location = useLocation()
   const { session, notice, dismissNotice, logout, handleApiError } = useSession()
   const [provider, setProvider] = useState<ProviderDescriptor | null>(null)
   const [startup, setStartup] = useState<StartupCheckResult | null>(null)
@@ -375,11 +381,6 @@ export function AppShell(): React.JSX.Element {
         : 'degraded'
     : 'unknown'
   const providerName = provider?.displayName ?? 'Provider'
-  const routeState = location.state as { libraryMigration?: boolean } | null
-  const migrationNotice = routeState?.libraryMigration
-    ? '资料库入口已移除。请在填表任务中为每次任务选择目标表和来源材料。'
-    : null
-  const activeNotice = migrationNotice ?? notice
   const outletContext: AppShellContextValue = {
     provider,
     startup,
@@ -462,17 +463,13 @@ export function AppShell(): React.JSX.Element {
           </div>
         </header>
 
-        {activeNotice ? (
+        {notice ? (
           <div className="app-shell__notice" role="status">
-            <span>{activeNotice}</span>
+            <span>{notice}</span>
             <button
               className="app-shell__notice-dismiss"
               type="button"
-              onClick={
-                migrationNotice
-                  ? () => navigate(location.pathname, { replace: true, state: null })
-                  : dismissNotice
-              }
+              onClick={dismissNotice}
               aria-label="关闭提示"
             >
               <X size={16} strokeWidth={2} aria-hidden="true" />

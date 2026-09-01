@@ -35,6 +35,13 @@ export const IPC_CHANNELS = {
     get: 'settings:get',
     update: 'settings:update'
   },
+  library: {
+    addFiles: 'library:add-files',
+    list: 'library:list',
+    get: 'library:get',
+    update: 'library:update',
+    remove: 'library:remove'
+  },
   provider: {
     getStatus: 'provider:get-status'
   }

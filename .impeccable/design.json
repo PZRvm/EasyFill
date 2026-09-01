@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-09-01T13:27:25+08:00",
+  "generatedAt": "2026-09-01T23:30:00+08:00",
   "title": "Design System: 易填通 EasyFill",
   "extensions": {
     "colorMeta": {
@@ -8,70 +8,195 @@
         "role": "primary",
         "displayName": "学术深蓝 Academic Deep Blue",
         "canonical": "#0052CC",
-        "tonalRamp": ["#002152", "#00398f", "#0052cc", "#0a6dff", "#4791ff", "#85b6ff", "#c2daff", "#e5f0ff"]
+        "tonalRamp": [
+          "#002152",
+          "#00398f",
+          "#0052cc",
+          "#0a6dff",
+          "#4791ff",
+          "#85b6ff",
+          "#c2daff",
+          "#e5f0ff"
+        ]
       },
       "sky-blue": {
         "role": "secondary",
         "displayName": "天际蓝 Sky Blue（token 预留）",
         "canonical": "#4C9AFF",
-        "tonalRamp": ["#002153", "#00398f", "#0a5ccd", "#3c7dff", "#6f9fff", "#a2c2ff", "#d5e4ff", "#eaf2ff"]
+        "tonalRamp": [
+          "#002153",
+          "#00398f",
+          "#0a5ccd",
+          "#3c7dff",
+          "#6f9fff",
+          "#a2c2ff",
+          "#d5e4ff",
+          "#eaf2ff"
+        ]
       },
       "terracotta": {
         "role": "tertiary",
         "displayName": "陶土橙 Terracotta",
         "canonical": "#A33500",
-        "tonalRamp": ["#521b00", "#8f2e00", "#cc4200", "#ff5a0a", "#ff8347", "#ffac85", "#ffd6c2", "#ffeee5"]
+        "tonalRamp": [
+          "#521b00",
+          "#8f2e00",
+          "#cc4200",
+          "#ff5a0a",
+          "#ff8347",
+          "#ffac85",
+          "#ffd6c2",
+          "#ffeee5"
+        ]
       },
       "ink-navy": {
         "role": "neutral",
         "displayName": "墨蓝黑 Ink Navy",
         "canonical": "#172B4D",
-        "tonalRamp": ["#13233f", "#213d6e", "#2f589d", "#4373c7", "#7296d5", "#a1b9e3", "#d0dcf1", "#ebf0f9"]
+        "tonalRamp": [
+          "#13233f",
+          "#213d6e",
+          "#2f589d",
+          "#4373c7",
+          "#7296d5",
+          "#a1b9e3",
+          "#d0dcf1",
+          "#ebf0f9"
+        ]
       },
       "canvas-gray": {
         "role": "neutral",
         "displayName": "画布灰 Canvas Gray",
         "canonical": "#EBECF0",
-        "tonalRamp": ["#1c1e21", "#3a3d42", "#585c63", "#767b84", "#949aa5", "#b2b9c6", "#d0d7e0", "#eef0f4"]
+        "tonalRamp": [
+          "#1c1e21",
+          "#3a3d42",
+          "#585c63",
+          "#767b84",
+          "#949aa5",
+          "#b2b9c6",
+          "#d0d7e0",
+          "#eef0f4"
+        ]
       },
       "danger-red": {
         "role": "semantic",
         "displayName": "警示红 Danger Red",
         "canonical": "#BF2600",
-        "tonalRamp": ["#521000", "#8f1c00", "#cc2900", "#ff3b0a", "#ff6c47", "#ff9d85", "#ffcec2", "#ffebe5"]
+        "tonalRamp": [
+          "#521000",
+          "#8f1c00",
+          "#cc2900",
+          "#ff3b0a",
+          "#ff6c47",
+          "#ff9d85",
+          "#ffcec2",
+          "#ffebe5"
+        ]
       },
       "success-green": {
         "role": "semantic",
         "displayName": "确认绿 Success Green",
         "canonical": "#1F845A",
-        "tonalRamp": ["#10422d", "#1b744f", "#27a571", "#39d091", "#6adcad", "#9ce8c8", "#cdf3e4", "#eafaf4"]
+        "tonalRamp": [
+          "#10422d",
+          "#1b744f",
+          "#27a571",
+          "#39d091",
+          "#6adcad",
+          "#9ce8c8",
+          "#cdf3e4",
+          "#eafaf4"
+        ]
       },
       "processing-teal": {
         "role": "semantic",
         "displayName": "处理青 Processing Teal",
         "canonical": "#007D95",
-        "tonalRamp": ["#004452", "#00788f", "#00abcc", "#0ad8ff", "#47e1ff", "#85ebff", "#c2f5ff", "#e5fbff"]
+        "tonalRamp": [
+          "#004452",
+          "#00788f",
+          "#00abcc",
+          "#0ad8ff",
+          "#47e1ff",
+          "#85ebff",
+          "#c2f5ff",
+          "#e5fbff"
+        ]
       }
     },
     "typographyMeta": {
-      "headline": { "displayName": "Headline 页面主标题", "purpose": "页面主标题，每屏至多一个。" },
-      "title": { "displayName": "Title 区块标题", "purpose": "区块标题、对话框标题。" },
-      "body": { "displayName": "Body 正文", "purpose": "正文与表格内容，阅读行高 1.6；说明性长文控制在 70ch 左右。" },
-      "label": { "displayName": "Label 控件文字", "purpose": "按钮文字、表单标签、字段名——最高频层级。" },
-      "caption": { "displayName": "Caption 状态文字", "purpose": "状态徽章、辅助说明、服务状态文字。" }
+      "headline": {
+        "displayName": "Headline 页面主标题",
+        "purpose": "页面主标题，每屏至多一个。"
+      },
+      "title": {
+        "displayName": "Title 区块标题",
+        "purpose": "区块标题、对话框标题。"
+      },
+      "body": {
+        "displayName": "Body 正文",
+        "purpose": "正文与表格内容，阅读行高 1.6；说明性长文控制在 70ch 左右。"
+      },
+      "label": {
+        "displayName": "Label 控件文字",
+        "purpose": "按钮文字、表单标签、字段名——最高频层级。"
+      },
+      "caption": {
+        "displayName": "Caption 状态文字",
+        "purpose": "状态徽章、辅助说明、服务状态文字。"
+      }
     },
     "shadows": [
-      { "name": "raised", "value": "0 8px 24px rgba(9, 30, 66, 0.16)", "purpose": "浮层专用：对话框、抽屉、应用级错误兜底卡与登录/注册表单卡等真正脱离桌面的元素。" },
-      { "name": "focus", "value": "0 0 0 3px #DEEBFF", "purpose": "键盘焦点环（:focus-visible），配合描边转品牌蓝。" }
+      {
+        "name": "raised",
+        "value": "0 8px 24px rgba(9, 30, 66, 0.16)",
+        "purpose": "浮层专用：对话框、抽屉、应用级错误兜底卡与登录/注册表单卡等真正脱离桌面的元素。"
+      },
+      {
+        "name": "focus",
+        "value": "0 0 0 3px #DEEBFF",
+        "purpose": "键盘焦点环（:focus-visible），配合描边转品牌蓝。"
+      }
     ],
     "motion": [
-      { "name": "fast", "value": "120ms ease", "purpose": "按钮、输入框等控件状态切换。" },
-      { "name": "normal", "value": "180ms ease", "purpose": "面板过渡与进度条 scaleX 变换（只过渡 transform，避免布局抖动）。" },
-      { "name": "spin", "value": "900ms–1.2s linear infinite", "purpose": "加载与进行中状态的旋转图标；prefers-reduced-motion 下停用。" }
+      {
+        "name": "fast",
+        "value": "120ms ease",
+        "purpose": "按钮、输入框等控件状态切换。"
+      },
+      {
+        "name": "normal",
+        "value": "180ms ease",
+        "purpose": "面板过渡与进度条 scaleX 变换（只过渡 transform，避免布局抖动）。"
+      },
+      {
+        "name": "spin",
+        "value": "900ms–1.2s linear infinite",
+        "purpose": "加载与进行中状态的旋转图标；prefers-reduced-motion 下停用。"
+      },
+      {
+        "name": "skeleton-pulse",
+        "value": "1.2s ease-in-out infinite alternate (opacity 0.48→1)",
+        "purpose": "资料库骨架屏占位卡的呼吸脉冲；prefers-reduced-motion 下停用，仅保留静态占位。"
+      }
     ],
     "breakpoints": [
-      { "name": "desktop-min", "value": "900px", "purpose": "窗口最小宽度（配 670px 最小高）；Electron 桌面应用，无移动端断点。" },
-      { "name": "content-collapse", "value": "1080px", "purpose": "结果页内容宽度不足时指标四列转两列、主内容两栏转单栏。" }
+      {
+        "name": "desktop-min",
+        "value": "900px",
+        "purpose": "窗口最小宽度（配 670px 最小高）；Electron 桌面应用，无移动端断点。"
+      },
+      {
+        "name": "content-collapse",
+        "value": "1080px",
+        "purpose": "结果页内容宽度不足时指标四列转两列、主内容两栏转单栏。"
+      },
+      {
+        "name": "library-entry-collapse",
+        "value": "980px",
+        "purpose": "资料条目编辑页内容宽度不足时主副双栏收成单栏；资料卡片网格走 auto-fill minmax(300px, 1fr)（约 1440px 三列 / 900px 单列），不依赖媒体查询。"
+      }
     ]
   },
   "components": [
@@ -118,8 +243,8 @@
     {
       "name": "侧边导航 Sidebar Navigation",
       "kind": "nav",
-      "description": "应用外壳 224px 侧边栏：品牌区 + 两项主导航（填表任务 / 系统设置，资料库入口已移除），选中项浅蓝底深蓝字。",
-      "html": "<nav class=\"ds-nav\"><div class=\"ds-nav__brand\"><span class=\"ds-nav__mark\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/><path d=\"m15 5 4 4\"/></svg></span>易填通</div><a class=\"ds-nav__item ds-nav__item--active\" href=\"#\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\"/><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\"/><path d=\"M12 11h4\"/><path d=\"M12 16h4\"/><path d=\"M8 11h.01\"/><path d=\"M8 16h.01\"/></svg>填表任务</a><a class=\"ds-nav__item\" href=\"#\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>系统设置</a></nav>",
+      "description": "应用外壳 224px 侧边栏：品牌区 + 三项主导航（填表任务 / 资料库 / 系统设置，LibraryBig 图标），选中项浅蓝底深蓝字、悬停只加深底色。",
+      "html": "<nav class=\"ds-nav\"><div class=\"ds-nav__brand\"><span class=\"ds-nav__mark\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/><path d=\"m15 5 4 4\"/></svg></span>易填通</div><a class=\"ds-nav__item\" href=\"#\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\"/><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\"/><path d=\"M12 11h4\"/><path d=\"M12 16h4\"/><path d=\"M8 11h.01\"/><path d=\"M8 16h.01\"/></svg>填表任务</a><a class=\"ds-nav__item ds-nav__item--active\" href=\"#\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"8\" height=\"18\" x=\"3\" y=\"3\" rx=\"1\"/><path d=\"M7 3v18\"/><path d=\"M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z\"/></svg>资料库</a><a class=\"ds-nav__item\" href=\"#\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>系统设置</a></nav>",
       "css": ".ds-nav { width: 224px; display: flex; flex-direction: column; gap: 8px; padding: 16px 12px; border-right: 1px solid #DFE1E6; background: #FFFFFF; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-nav__brand { min-height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 12px 16px; font-size: 16px; font-weight: 700; color: #0052CC; } .ds-nav__mark { width: 28px; height: 28px; flex: 0 0 auto; display: grid; place-items: center; color: #FFFFFF; border-radius: 4px; background: #0052CC; } .ds-nav__item { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; border-radius: 8px; font-size: 16px; font-weight: 600; color: #5E6C84; text-decoration: none; transition: color 180ms ease, background 180ms ease, transform 120ms ease; } .ds-nav__item:hover { color: #172B4D; background: #F4F5F7; } .ds-nav__item:active { transform: translateY(1px); } .ds-nav__item--active { color: #0052CC; background: #E9F2FF; } .ds-nav__item--active:hover { color: #0052CC; background: #DEEBFF; } .ds-nav__item:focus-visible { outline: none; box-shadow: 0 0 0 3px #DEEBFF; }"
     },
     {
@@ -150,6 +275,34 @@
       "description": "结果页导出面板的版本单选组：8px 圆角卡片，选中 = 品牌蓝描边 + 浅蓝底，悬停中性面底，键盘焦点走 3px 焦点环；原始模板永远保留。",
       "html": "<div class=\"ds-export\"><header class=\"ds-export__header\"><div><h2 class=\"ds-export__title\">导出产物</h2><p class=\"ds-export__note\">选择要导出的结果版本；原始模板 奖学金申请表.xlsx 始终保留。</p></div><svg viewBox=\"0 0 24 24\" width=\"19\" height=\"19\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 15V3\"/><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><path d=\"m7 10 5 5 5-5\"/></svg></header><div class=\"ds-export__list\" role=\"radiogroup\" aria-label=\"选择导出的结果版本\"><label class=\"ds-export__version\"><input type=\"radio\" name=\"export-artifact\" /><span class=\"ds-export__version-copy\"><span class=\"ds-export__version-title\"><svg viewBox=\"0 0 24 24\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M8 13h2\"/><path d=\"M14 13h2\"/><path d=\"M8 17h2\"/><path d=\"M14 17h2\"/></svg>版本 v1</span><p class=\"ds-export__file\">奖学金申请表-v1.xlsx</p><time class=\"ds-export__time\">生成于 2026/9/1 12:00:00</time></span></label><label class=\"ds-export__version ds-export__version--selected\"><input type=\"radio\" name=\"export-artifact\" checked /><span class=\"ds-export__version-copy\"><span class=\"ds-export__version-title\"><svg viewBox=\"0 0 24 24\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M8 13h2\"/><path d=\"M14 13h2\"/><path d=\"M8 17h2\"/><path d=\"M14 17h2\"/></svg>版本 v2</span><p class=\"ds-export__file\">奖学金申请表-v2.xlsx</p><time class=\"ds-export__time\">生成于 2026/9/1 13:04:00</time></span></label></div></div>",
       "css": ".ds-export { overflow: hidden; border: 1px solid #DFE1E6; border-radius: 12px; background: #FFFFFF; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-export__header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px; border-bottom: 1px solid #DFE1E6; color: #5E6C84; } .ds-export__title { margin: 0; font-size: 16px; color: #172B4D; } .ds-export__note { margin: 4px 0 0; font-size: 12px; color: #5E6C84; } .ds-export__list { display: grid; gap: 8px; padding: 16px; } .ds-export__version { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: start; padding: 12px; border: 1px solid #DFE1E6; border-radius: 8px; cursor: pointer; transition: border-color 120ms ease, background 120ms ease; } .ds-export__version:hover { background: #F4F5F7; } .ds-export__version:focus-within { outline: none; box-shadow: 0 0 0 3px #DEEBFF; } .ds-export__version--selected { border-color: #0052CC; background: #E9F2FF; } .ds-export__version--selected:hover { background: #DEEBFF; } .ds-export__version input { margin-top: 4px; accent-color: #0052CC; } .ds-export__version-copy { display: grid; gap: 2px; min-width: 0; } .ds-export__version-title { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: #172B4D; } .ds-export__file { margin: 0; overflow: hidden; color: #0052CC; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; } .ds-export__time { margin-top: 2px; color: #5E6C84; font-size: 12px; font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "资料卡片 Library Entry Card（签名组件）",
+      "kind": "card",
+      "description": "资料库网格卡片：纸面白 + 1px 薄雾描边 + 8px 圆角，无投影也无悬停反馈（静止平面）；36px 浅蓝图标砖（按扩展名映射 FileSpreadsheet / FileImage / FileText / File）、名称与文件名单行省略、中性灰标签 chip、三行等宽数字微标签、底部锚定的编辑 / 删除双 outlined 按钮；删除按钮为 danger 警示红语义。",
+      "html": "<div class=\"ds-libcard-grid\"><article class=\"ds-libcard\" aria-label=\"学籍信息表资料\"><div class=\"ds-libcard__identity\"><span class=\"ds-libcard__brick\"><svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z\"/><path d=\"M14 2v5a1 1 0 0 0 1 1h5\"/><path d=\"M8 13h2\"/><path d=\"M14 13h2\"/><path d=\"M8 17h2\"/><path d=\"M14 17h2\"/></svg></span><div class=\"ds-libcard__copy\"><p class=\"ds-libcard__name\" title=\"学籍信息表\">学籍信息表</p><p class=\"ds-libcard__file\" title=\"xueji-2026.xlsx\">xueji-2026.xlsx</p></div></div><div class=\"ds-libcard__tags\"><span class=\"ds-libcard__tag\">学籍</span><span class=\"ds-libcard__tag\">证明材料</span></div><dl class=\"ds-libcard__meta\"><div class=\"ds-libcard__row\"><dt>类型</dt><dd>XLSX</dd></div><div class=\"ds-libcard__row\"><dt>大小</dt><dd>248.5 KB</dd></div><div class=\"ds-libcard__row\"><dt>上传</dt><dd>2026/08/31 14:02</dd></div></dl><div class=\"ds-libcard__actions\"><button class=\"ds-libcard__btn\" type=\"button\"><svg viewBox=\"0 0 24 24\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M13 21h8\"/><path d=\"m15 5 4 4\"/><path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/></svg>编辑</button><button class=\"ds-libcard__btn ds-libcard__btn--danger\" type=\"button\"><svg viewBox=\"0 0 24 24\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 11v6\"/><path d=\"M14 11v6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M3 6h18\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/></svg>删除</button></div></article><article class=\"ds-libcard ds-libcard--skeleton\" aria-label=\"加载占位\"></article></div>",
+      "css": ".ds-libcard-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: stretch; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-libcard { min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid #DFE1E6; border-radius: 8px; background: #FFFFFF; } .ds-libcard--skeleton { min-height: 208px; border: 1px solid #DFE1E6; background: #F4F5F7; animation: ds-libcard-pulse 1.2s ease-in-out infinite alternate; } @keyframes ds-libcard-pulse { from { opacity: 0.48; } to { opacity: 1; } } @media (prefers-reduced-motion: reduce) { .ds-libcard--skeleton { animation: none; } } .ds-libcard__identity { min-width: 0; display: flex; align-items: center; gap: 12px; } .ds-libcard__brick { width: 36px; height: 36px; flex: 0 0 auto; display: grid; place-items: center; color: #0052CC; border: 1px solid #DFE1E6; border-radius: 4px; background: #E9F2FF; } .ds-libcard__copy { min-width: 0; } .ds-libcard__name { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; color: #172B4D; } .ds-libcard__file { margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #5E6C84; } .ds-libcard__tags { display: flex; flex-wrap: wrap; gap: 4px; } .ds-libcard__tag { display: inline-flex; align-items: center; min-height: 22px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 8px; border-radius: 4px; background: #F4F5F7; color: #5E6C84; font-size: 12px; } .ds-libcard__meta { display: grid; gap: 8px; margin: 0; } .ds-libcard__row { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; align-items: center; } .ds-libcard__row dt { font-size: 12px; font-weight: 600; color: #5E6C84; } .ds-libcard__row dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #172B4D; font-variant-numeric: tabular-nums; } .ds-libcard__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid #DFE1E6; } .ds-libcard__btn { min-height: 36px; display: inline-flex; align-items: center; gap: 8px; padding: 0 16px; border: 1px solid #C1C7D0; border-radius: 4px; white-space: nowrap; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 14px; font-weight: 600; line-height: 1; color: #172B4D; background: #FFFFFF; cursor: pointer; transition: border-color 120ms ease; } .ds-libcard__btn:hover { border-color: #0052CC; } .ds-libcard__btn:active { transform: translateY(1px); } .ds-libcard__btn:focus-visible { outline: none; border-color: #0052CC; box-shadow: 0 0 0 3px #DEEBFF; } .ds-libcard__btn--danger { border-color: transparent; background: #BF2600; color: #FFFFFF; } .ds-libcard__btn--danger:hover { background: #A32100; }"
+    },
+    {
+      "name": "上传反馈面板 Upload Result Panel",
+      "kind": "custom",
+      "description": "演示上传后的双行三通道反馈：确认绿\"新增 N 份\"（CircleCheck）+ 陶土橙\"M 份内容重复，已跳过\"（CopyX），附 Mock 边界说明与 28px 关闭按钮。",
+      "html": "<div class=\"ds-upload\" role=\"status\"><div class=\"ds-upload__body\"><p class=\"ds-upload__row ds-upload__row--added\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m9 12 2 2 4-4\"/></svg>演示上传完成：新增 2 份资料（学籍信息表、获奖证书扫描件）</p><p class=\"ds-upload__row ds-upload__row--duplicates\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"12\" x2=\"18\" y1=\"12\" y2=\"18\"/><line x1=\"12\" x2=\"18\" y1=\"18\" y2=\"12\"/><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/></svg>1 份内容重复，已跳过：成绩单（本地已有相同内容，未重复保存）</p><p class=\"ds-upload__note\">Mock 演示：未读取真实文件，仅登记演示元数据。</p></div><button class=\"ds-upload__dismiss\" type=\"button\" aria-label=\"关闭上传反馈\"><svg viewBox=\"0 0 24 24\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg></button></div>",
+      "css": ".ds-upload { display: flex; align-items: flex-start; gap: 12px; padding: 16px; border: 1px solid #DFE1E6; border-radius: 8px; background: #FFFFFF; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-upload__body { min-width: 0; flex: 1; display: grid; gap: 8px; } .ds-upload__row { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 8px 12px; border-radius: 4px; font-size: 14px; font-weight: 600; } .ds-upload__row svg { flex: 0 0 auto; margin-top: 1px; } .ds-upload__row--added { color: #1F845A; background: #DCFFF1; } .ds-upload__row--duplicates { color: #A33500; background: #FFF0E5; } .ds-upload__note { margin: 0; color: #5E6C84; font-size: 12px; } .ds-upload__dismiss { width: 28px; height: 28px; display: inline-grid; place-items: center; flex: 0 0 auto; color: #5E6C84; border: 1px solid #DFE1E6; border-radius: 4px; background: #FFFFFF; cursor: pointer; } .ds-upload__dismiss:hover { color: #172B4D; border-color: #C1C7D0; } .ds-upload__dismiss:focus-visible { outline: none; box-shadow: 0 0 0 3px #DEEBFF; }"
+    },
+    {
+      "name": "标签编辑器 Tag Editor（签名组件）",
+      "kind": "chip",
+      "description": "chip 即移除按钮的标签编辑器：回车或\"添加\"按钮提交单个标签（回车不触发表单隐式提交），libraryTagSchema 行内中文校验（最长 24 字符 / 不含空格 / 最多 20 个），标题行右侧 N/20 等宽计数。",
+      "html": "<div class=\"ds-tageditor\"><div class=\"ds-tageditor__label-row\"><label class=\"ds-tageditor__label\" for=\"ds-tageditor-input\">标签</label><span class=\"ds-tageditor__counter\">2/20</span></div><ul class=\"ds-tageditor__list\" aria-label=\"已有标签\"><li><button class=\"ds-tageditor__chip\" type=\"button\">学籍<span class=\"ds-tageditor__mark\"><svg viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg></span></button></li><li><button class=\"ds-tageditor__chip\" type=\"button\">证明材料<span class=\"ds-tageditor__mark\"><svg viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg></span></button></li></ul><div class=\"ds-tageditor__input-row\"><input class=\"ds-tageditor__input\" id=\"ds-tageditor-input\" type=\"text\" placeholder=\"输入标签后按回车添加\" /><button class=\"ds-tageditor__add\" type=\"button\">添加</button></div><p class=\"ds-tageditor__hint\">每个标签最长 24 个字符，不能包含空格；标签仅用于资料库内筛选。</p></div>",
+      "css": ".ds-tageditor { display: grid; gap: 4px; max-width: 420px; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-tageditor__label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; } .ds-tageditor__label { font-size: 14px; font-weight: 600; color: #172B4D; } .ds-tageditor__counter { font-size: 12px; color: #5E6C84; font-variant-numeric: tabular-nums; } .ds-tageditor__list { margin: 4px 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 8px; } .ds-tageditor__chip { min-height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; color: #172B4D; border: 1px solid #DFE1E6; border-radius: 4px; background: #F4F5F7; font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: border-color 120ms ease, background 120ms ease; } .ds-tageditor__chip:hover { border-color: #C1C7D0; background: #EBECF0; } .ds-tageditor__chip:focus-visible { outline: none; box-shadow: 0 0 0 3px #DEEBFF; } .ds-tageditor__chip:disabled { color: #97A0AF; background: #F4F5F7; } .ds-tageditor__mark { display: inline-flex; color: #5E6C84; } .ds-tageditor__input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; } .ds-tageditor__input { min-height: 40px; padding: 0 12px; color: #172B4D; font-family: inherit; font-size: 14px; border: 1px solid #C1C7D0; border-radius: 4px; background: #FFFFFF; transition: border-color 120ms ease, box-shadow 120ms ease; } .ds-tageditor__input::placeholder { color: #5E6C84; } .ds-tageditor__input:focus { outline: none; border-color: #0052CC; box-shadow: 0 0 0 3px #DEEBFF; } .ds-tageditor__add { min-height: 40px; padding: 0 16px; border: 1px solid transparent; border-radius: 4px; font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 14px; font-weight: 600; color: #172B4D; background: #F4F5F7; cursor: pointer; transition: background 120ms ease; } .ds-tageditor__add:hover { background: #DEEBFF; } .ds-tageditor__add:focus-visible { outline: none; box-shadow: 0 0 0 3px #DEEBFF; } .ds-tageditor__hint { margin: 4px 0 0; font-size: 12px; color: #5E6C84; } .ds-tageditor__error { margin: 4px 0 0; font-size: 12px; color: #BF2600; }"
+    },
+    {
+      "name": "分页栏 Pagination（列表共享组件）",
+      "kind": "nav",
+      "description": "任务列表与资料库列表共用的受控分页栏：与筛选工具栏同形态的白底窄条（8px 圆角、1px 薄雾描边、约 52px 高），以 16px 间距紧随列表尾部；左侧 40px 每页条数下拉（闭集 5/10/20、默认 20、自绘 ChevronDown），右侧四个 36px 方形描边翻页按钮 + tabular-nums 页码\"第 X / Y 页 · 共 N 条\"；空结果集不渲染。",
+      "html": "<nav class=\"ds-pagination\" aria-label=\"分页\"><div class=\"ds-pagination__bar\"><span class=\"ds-pagination__select-wrap\"><select class=\"ds-pagination__select\" aria-label=\"每页显示条数\"><option>每页 5 条</option><option>每页 10 条</option><option selected>每页 20 条</option></select><span class=\"ds-pagination__chevron\" aria-hidden=\"true\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m6 9 6 6 6-6\"/></svg></span></span><div class=\"ds-pagination__controls\"><button class=\"ds-pagination__btn\" type=\"button\" aria-label=\"第一页\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m11 17-5-5 5-5\"/><path d=\"m18 17-5-5 5-5\"/></svg></button><button class=\"ds-pagination__btn\" type=\"button\" aria-label=\"上一页\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m15 18-6-6 6-6\"/></svg></button><span class=\"ds-pagination__status\" aria-current=\"page\">第 2 / 2 页 · 共 24 条</span><button class=\"ds-pagination__btn\" type=\"button\" aria-label=\"下一页\" disabled><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m9 18 6-6-6-6\"/></svg></button><button class=\"ds-pagination__btn\" type=\"button\" aria-label=\"最后一页\" disabled><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m13 17 5-5-5-5\"/><path d=\"m6 17 5-5-5-5\"/></svg></button></div></div></nav>",
+      "css": ".ds-pagination { font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei', sans-serif; } .ds-pagination__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px; border: 1px solid #DFE1E6; border-radius: 8px; background: #FFFFFF; } .ds-pagination__select-wrap { position: relative; display: inline-flex; align-items: center; } .ds-pagination__select { min-height: 40px; padding: 0 48px 0 12px; appearance: none; color: #172B4D; font-family: inherit; font-size: 14px; border: 1px solid #C1C7D0; border-radius: 4px; background: #FFFFFF; transition: border-color 120ms ease, box-shadow 120ms ease; } .ds-pagination__select:focus { outline: none; border-color: #0052CC; box-shadow: 0 0 0 3px #DEEBFF; } .ds-pagination__chevron { position: absolute; right: 12px; display: inline-flex; color: #5E6C84; pointer-events: none; } .ds-pagination__controls { display: flex; align-items: center; gap: 8px; } .ds-pagination__btn { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; color: #172B4D; border: 1px solid #C1C7D0; border-radius: 4px; background: #FFFFFF; cursor: pointer; transition: background 120ms ease, border-color 120ms ease, transform 120ms ease; } .ds-pagination__btn:hover:not(:disabled) { border-color: #0052CC; } .ds-pagination__btn:focus-visible { outline: none; border-color: #0052CC; box-shadow: 0 0 0 3px #DEEBFF; } .ds-pagination__btn:active:not(:disabled) { transform: translateY(1px); } .ds-pagination__btn:disabled { color: #97A0AF; border-color: transparent; background: #F4F5F7; cursor: not-allowed; } .ds-pagination__status { color: #172B4D; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; } @media (prefers-reduced-motion: reduce) { .ds-pagination__btn { transition: none; } }"
     }
   ],
   "narrative": {
@@ -163,11 +316,31 @@
       "品牌蓝克制使用：主操作与确认状态之外不多出现"
     ],
     "rules": [
-      { "name": "The Quiet Desk Rule", "body": "学术深蓝在任一屏幕上的覆盖不超过约 10%。它的稀有就是它的权威——主操作与确认语义之外，不允许再出现。", "section": "colors" },
-      { "name": "The Two-Channel Status Rule", "body": "任何状态色必须同时携带图标和中文文字（如 CircleCheck 已确认 / Sparkles AI 推断 / CircleAlert 存在冲突 / CircleDashed 信息缺失）。永远不许只靠颜色传达风险。", "section": "colors" },
-      { "name": "The Single Source Rule", "body": "一切色值唯一来源于 tokens.ts，组件不得另写十六进制。语义经由 theme 引用，同一颜色不得跨语义复用。", "section": "colors" },
-      { "name": "The One Family Rule", "body": "全部中文使用同一无衬线字体栈，禁止标题回退宋体或任何衬线体；层级只由 12/14/16/20/28 字号与 400/600/700 字重表达。", "section": "typography" },
-      { "name": "The Flat-By-Default Rule", "body": "静止表面一律平面。阴影是\"离开桌面\"的信号，只授予浮层；焦点环是键盘导航的回应，不用于悬停装饰。", "section": "elevation" }
+      {
+        "name": "The Quiet Desk Rule",
+        "body": "学术深蓝在任一屏幕上的覆盖不超过约 10%。它的稀有就是它的权威——主操作与确认语义之外，不允许再出现。",
+        "section": "colors"
+      },
+      {
+        "name": "The Two-Channel Status Rule",
+        "body": "任何状态色必须同时携带图标和中文文字（如 CircleCheck 已确认 / Sparkles AI 推断 / CircleAlert 存在冲突 / CircleDashed 信息缺失）。永远不许只靠颜色传达风险。",
+        "section": "colors"
+      },
+      {
+        "name": "The Single Source Rule",
+        "body": "一切色值唯一来源于 tokens.ts，组件不得另写十六进制。语义经由 theme 引用，同一颜色不得跨语义复用。",
+        "section": "colors"
+      },
+      {
+        "name": "The One Family Rule",
+        "body": "全部中文使用同一无衬线字体栈，禁止标题回退宋体或任何衬线体；层级只由 12/14/16/20/28 字号与 400/600/700 字重表达。",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "静止表面一律平面。阴影是\"离开桌面\"的信号，只授予浮层；焦点环是键盘导航的回应，不用于悬停装饰。",
+        "section": "elevation"
+      }
     ],
     "dos": [
       "Do 状态徽章永远\"图标 + 中文文字 + 颜色\"三通道同时呈现（The Two-Channel Status Rule）。",

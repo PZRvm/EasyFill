@@ -1,8 +1,8 @@
 ---
 title: EasyFill Direct-Context Form Filling MVP Design Specification
-version: 3.0
+version: 3.1
 date_created: 2026-08-15
-last_updated: 2026-08-31
+last_updated: 2026-09-01
 owner: EasyFill Team
 tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 ---
@@ -26,10 +26,12 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - 结构化模型输出、来源引用和四类字段状态。
 - Human-in-the-loop、Excel 写入、校验、报告、导出和历史版本。
 - Provider Registry、Mock/百炼 Provider、校级 Provider 扩展接口和统一错误。
+- 本地资料库（仅元数据）：上传、命名、描述、标签、筛选和删除，不做内容读取或解析【3.1 追加】。
 
 ### 1.2 范围外
 
-- 独立资料库、个人知识库或跨任务字段记忆。
+- 资料库文件的内容读取、解析、索引、检索、预览，以及资料库与任务分析的任何联动（含从资料库选取材料加入任务）【3.1 追加】。
+- 个人知识库或跨任务字段记忆。
 - DocumentUnit、Fact、FTS、Vector、Embedding、RAG 和知识回写。
 - 上下文超限后的自动截断、摘要、抽样、证据包或多轮降级分析。
 - 目标 DOCX/PDF、多张目标表并行、规则引擎、多智能体和无人工审核自动提交。
@@ -53,6 +55,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 | Whole-file Adaptation | 将整份文件转换为 Provider 可读取形式的技术过程，不抽取业务事实、不建立索引   |
 | Form Schema           | 目标字段、位置、类型和约束的结构化描述，同时作为写入白名单                   |
 | Source Reference      | 模型结果指向当前任务来源文件及页码、Sheet/Range、段落等位置的引用            |
+| Library Entry         | 本地资料库条目：文件副本加名称、描述、标签等元数据，不参与任何任务分析【3.1 追加】 |
 | Direct Context        | 同时包含目标表、Form Schema、全部来源文件和输出 Schema 的主分析上下文        |
 | Context Budget        | Provider 上限、预计输入、预留输出和安全余量的容量计算结果                    |
 | Human-in-the-loop     | 工作流等待用户处理风险字段并从任务状态继续                                   |
@@ -164,6 +167,16 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - **PRV-008**：校级用户委托认证不得采集或保存校园密码。
 - **PRV-009**：MVP 使用 Flask CLI 管理 Provider，不提供普通用户 Web 管理能力。
 - **PRV-010**：激活失败必须保留上一个可用配置并产生脱敏审计记录。
+
+### 3.11 本地资料库（仅元数据）【3.1 追加】
+
+- 资料库是登录用户私有的本地归档，按本地用户空间隔离；条目由文件副本和元数据组成。
+- 系统对资料库文件只允许两种操作：复制入库（含计算 Hash 用于完整性记录与重复上传提示）与删除出库（含清理副本）；不得读取、解析或索引内容。
+- 支持格式与任务来源文件一致；不支持的格式在入库前拦截。
+- 名称必填有长度上限，描述与标签有长度上限；标签为多值并用于筛选。
+- 文件本体不支持替换；更换内容必须删除后重新上传。
+- 资料库条目不得进入任何任务上下文或 HTTP 请求；Preload 层不提供任何"资料库 → 任务"的桥接方法。
+- 删除条目必须同步清理本地副本；失败时返回可重试错误并保持条目与副本一致（要么同删，要么同在）。
 
 ## 4. Interfaces & Data Contracts
 
@@ -467,6 +480,14 @@ interface EasyFillAPI {
   provider: {
     getStatus(): Promise<ProviderDescriptor>;
   };
+  library: {
+    // 【3.1 追加】仅元数据资料库：文件选择对话框由 Main 掌控，Renderer 不传路径。
+    addFiles(input: LibraryAddInput): Promise<LibraryConflict>;
+    list(input: LibraryQuery): Promise<LibraryEntry[]>;
+    get(entryId: string): Promise<LibraryEntry>;
+    update(input: LibraryUpdateInput): Promise<LibraryEntry>;
+    remove(entryId: string): Promise<void>;
+  };
 }
 ```
 
@@ -591,9 +612,60 @@ PROVIDER_TASK_BINDING_UNAVAILABLE
 FORM_SCHEMA_INVALID
 WRITE_RANGE_FORBIDDEN
 EXCEL_WRITE_FAILED
+LIBRARY_ENTRY_NOT_FOUND
+LIBRARY_TAG_INVALID
+LIBRARY_FILE_CLEANUP_FAILED
+LIBRARY_ID_MISSING
 ```
 
 `details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
+
+### 4.14 Library Contract【3.1 追加】
+
+```ts
+interface LibraryEntry {
+  entryId: string;            // 条目稳定标识
+  name: string;               // 必填，≤80 字符，默认取上传文件名
+  description?: string;       // ≤500 字符
+  tags: string[];             // 每个标签 1-24 字符，单条目 ≤20 个
+  fileName: string;           // 只读：原始文件名
+  extension: string;          // 只读：扩展名
+  mimeType: string;           // 只读：MIME 类型
+  sizeBytes: number;          // 只读：副本大小
+  contentHash: string;        // 只读：入库时计算的完整性 Hash
+  createdAt: string;          // 只读：ISO-8601
+  updatedAt: string;          // 只读：ISO-8601
+}
+
+interface LibraryAddInput {
+  // 无 Renderer 字段：文件选择由 Main 系统对话框完成并多选批量入库。
+}
+
+interface LibraryConflict {
+  added: LibraryEntry[];          // 本次成功入库条目
+  duplicates: LibraryEntry[];     // 内容 Hash 已存在的既有条目（提示，不自动跳过）
+}
+
+interface LibraryQuery {
+  tag?: string;                   // 按标签精确筛选
+  keyword?: string;               // 按名称模糊搜索，≤80 字符
+}
+
+interface LibraryUpdateInput {
+  entryId: string;
+  name?: string;                  // ≤80 字符
+  description?: string;           // ≤500 字符
+  tags?: string[];                // 全量替换
+}
+```
+
+约束：
+
+- `LibraryEntry` 不含本地路径；副本位置只存在于 Main 内部存储模型。
+- `addFiles` 返回重复提示后由用户确认是否保留重复条目；系统不静默去重。
+- `remove` 成功返回即表示副本已清理；清理失败抛 `LIBRARY_FILE_CLEANUP_FAILED`（retryable）且条目保留。
+- 标签字符集排除控制字符；空标签、超长标签返回 `LIBRARY_TAG_INVALID`。
+- 资料库不与任务文件共享表；`TaskFile.sourceId` 与 `LibraryEntry.entryId` 是两个互不引用的命名空间。
 
 ## 5. Acceptance Criteria
 
@@ -617,6 +689,11 @@ EXCEL_WRITE_FAILED
 - **AC-018**：Given Provider 能力检查失败，When 激活，Then 保留上一个配置并记录脱敏审计。
 - **AC-019**：Given 任务取消或删除，When 清理完成，Then 可控的 Provider 临时文件引用不再保留。
 - **AC-020**：Given Windows 与 macOS 安装包，When 执行学生和教师样本，Then 均可完成审核和导出闭环。
+- **AC-021**：Given 多份受支持文件，When 批量上传资料库，Then 全部条目入库并带名称、Hash 和上传时间【3.1 追加】。
+- **AC-022**：Given 内容 Hash 已存在的文件，When 再次上传，Then 返回重复提示且不静默跳过。
+- **AC-023**：Given 资料库条目，When 编辑名称、描述或标签，Then 即时保存且 `updatedAt` 更新。
+- **AC-024**：Given 删除条目，When 删除完成，Then 本地副本被清理且任何任务文件不受影响。
+- **AC-025**：Given 全部资料库操作，When 审计 IPC 调用，Then 不存在文件内容读取、路径外泄或进入任务上下文的行为。
 
 ## 6. Test Automation Strategy
 
@@ -625,6 +702,7 @@ EXCEL_WRITE_FAILED
 - **Integration**：本地任务数据库、Flask 鉴权、整批上传、上下文复核、任务恢复、Provider 激活/回滚、取消和临时文件清理。
 - **E2E**：注册登录、目标表和多来源文件选择、容量通过/超限、分析、风险处理、审核、导出和历史版本。
 - **Golden Files**：使用固定 DOCX/XLSX/PDF/TXT/图片及目标 Excel，对完整读取、来源位置和写入结果做回归。
+- **Library**【3.1 追加】：资料库契约测试覆盖上传/重复提示/元数据编辑/筛选/删除清理；负向断言不读取内容、不进入任务上下文、无路径外泄。
 - **Security**：未授权、越权、过期 Token、恶意路径、超大文件、Provider SSRF、CLI 脱敏和敏感日志测试。
 - **Provider Matrix**：Mock 和百炼执行同一契约测试；School Provider 接入时加入同一矩阵。
 - **Negative Architecture Test**：源码和迁移中不得新增 DocumentUnit、Fact Store、FTS、Vector 或 Embedding 业务路径。

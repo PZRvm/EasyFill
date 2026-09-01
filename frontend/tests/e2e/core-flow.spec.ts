@@ -231,3 +231,109 @@ test('Provider 实际拒绝完整文件集合', async () => {
     await app.close()
   }
 })
+
+// 资料库（仅元数据）Mock 闭环：上传 → 筛选/搜索 → 编辑元数据 → 删除；
+// 页面全程不出现任何通向任务分析的入口。
+test('用户可在资料库完成上传、筛选、编辑与删除闭环', async () => {
+  const { app, page } = await launchApp()
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  try {
+    await loginWithKeyboard(page)
+    await page.getByRole('link', { name: '资料库' }).click()
+    await expect(page.getByRole('heading', { name: '资料库' })).toBeVisible()
+    // 固定夹具四条目与边界说明。
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+    await expect(page.getByText('不参与任何任务分析')).toBeVisible()
+
+    // 演示上传：新增与重复提示并存，且列表刷新。
+    await page.getByRole('button', { name: '上传资料' }).click()
+    await expect(page.getByText(/演示上传完成：新增 2 份资料/)).toBeVisible()
+    await expect(page.getByText(/1 份内容重复，已跳过：本科成绩单/)).toBeVisible()
+
+    // 标签筛选与名称搜索。
+    await page.getByLabel('按标签筛选').selectOption('成绩')
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toBeVisible()
+    await expect(page.getByRole('article', { name: '个人简历资料' })).toHaveCount(0)
+    await page.getByLabel('按标签筛选').selectOption('')
+    await page.getByLabel('搜索资料名称').fill('简历')
+    await expect(page.getByRole('article', { name: '个人简历资料' })).toBeVisible()
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toHaveCount(0)
+
+    // 进入编辑页：修改名称与标签并保存。
+    await page.getByLabel('搜索资料名称').fill('')
+    await page
+      .getByRole('article', { name: '个人简历资料' })
+      .getByRole('button', { name: '编辑' })
+      .click()
+    await expect(page.getByRole('heading', { name: '编辑资料条目' })).toBeVisible()
+    const nameInput = page.getByRole('textbox', { name: /名称/ })
+    await nameInput.fill('个人简历（最新版）')
+    const tagInput = page.getByRole('textbox', { name: /标签/ })
+    await tagInput.fill('求职')
+    await tagInput.press('Enter')
+    await page.getByRole('button', { name: '保存修改' }).click()
+    await expect(page.getByText('修改已保存')).toBeVisible()
+
+    // 返回列表并删除该条目：确认后清理且不再出现。
+    await page.getByRole('button', { name: '返回资料库' }).click()
+    const renamedRow = page.getByRole('article', { name: '个人简历（最新版）资料' })
+    await expect(renamedRow).toBeVisible()
+    await renamedRow.getByRole('button', { name: '删除' }).click()
+    const dialog = page.getByRole('dialog', { name: '删除资料' })
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: '确认删除' }).click()
+    await expect(page.getByRole('article', { name: '个人简历（最新版）资料' })).toHaveCount(0)
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
+
+// 分页闭环：资料库与任务列表共用分页组件——每页条数下拉、四按钮禁用态、
+// 翻页与筛选重置语义在两个列表上各验证一遍。
+test('资料库与任务列表支持分页浏览', async () => {
+  const { app, page } = await launchApp()
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  try {
+    await loginWithKeyboard(page)
+
+    // 资料库：上传后 6 条，每页 5 条形成两页。
+    await page.getByRole('link', { name: '资料库' }).click()
+    await page.getByRole('button', { name: '上传资料' }).click()
+    await expect(page.getByText(/演示上传完成：新增 2 份资料/)).toBeVisible()
+    await page.getByLabel('每页显示条数').selectOption('5')
+    await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
+    await expect(page.locator('article[aria-label$="资料"]')).toHaveCount(5)
+    await expect(page.getByRole('button', { name: '第一页' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '上一页' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '下一页' })).toBeEnabled()
+
+    await page.getByRole('button', { name: '下一页' }).click()
+    await expect(page.getByText('第 2 / 2 页 · 共 6 条')).toBeVisible()
+    await expect(page.locator('article[aria-label$="资料"]')).toHaveCount(1)
+    await expect(page.getByRole('button', { name: '下一页' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '最后一页' })).toBeDisabled()
+    await page.getByRole('button', { name: '第一页' }).click()
+    await expect(page.getByText('第 1 / 2 页 · 共 6 条')).toBeVisible()
+
+    // 任务列表：9 条夹具，每页 5 条形成两页。
+    // 先等任务列表自身分页栏就绪（默认单页态），避免 selectOption 抢在页面切换前
+    // 匹配到资料库残留的同名下拉。
+    await page.getByRole('link', { name: '填表任务' }).click()
+    await expect(page.getByText('第 1 / 1 页 · 共 9 条')).toBeVisible()
+    await page.getByLabel('每页显示条数').selectOption('5')
+    await expect(page.getByText('第 1 / 2 页 · 共 9 条')).toBeVisible()
+    await expect(page.getByRole('button', { name: '第一页' })).toBeDisabled()
+    await page.getByRole('button', { name: '最后一页' }).click()
+    await expect(page.getByText('第 2 / 2 页 · 共 9 条')).toBeVisible()
+    await page.getByRole('button', { name: '上一页' }).click()
+    await expect(page.getByText('第 1 / 2 页 · 共 9 条')).toBeVisible()
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
+  }
+})

@@ -1,4 +1,10 @@
 import type { Session, LoginInput, RegisterInput } from './contracts/auth'
+import type {
+  LibraryConflict,
+  LibraryEntry,
+  LibraryQuery,
+  LibraryUpdateInput
+} from './contracts/library'
 import type { AppSettings } from './contracts/settings'
 import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
@@ -44,6 +50,14 @@ export interface EasyFillAPI {
     // 导出必须携带当前任务已登记的产物 ID，由 Main 校验归属后登记导出记录。
     export(taskId: string, artifactId: string): Promise<string>
     delete(taskId: string): Promise<void>
+  }
+  library: {
+    // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。
+    addFiles(): Promise<LibraryConflict>
+    list(query?: LibraryQuery): Promise<LibraryEntry[]>
+    get(entryId: string): Promise<LibraryEntry>
+    update(input: LibraryUpdateInput): Promise<LibraryEntry>
+    remove(entryId: string): Promise<void>
   }
   settings: {
     get(): Promise<AppSettings>

@@ -81,4 +81,52 @@ describe('Main IPC 严格边界', () => {
       error: { code: 'TASK_ARTIFACT_NOT_FOUND', retryable: false }
     })
   })
+
+  it('资料库五 Channel 与 Handler 一一对应，携带路径的输入在边界被拒', async () => {
+    const service = new MockEasyFillService()
+    const updateSpy = vi.spyOn(service, 'updateLibraryEntry')
+    registerIpcHandlers(service)
+
+    const libraryChannels = Object.values(IPC_CHANNELS.library)
+    expect(libraryChannels).toHaveLength(5)
+    expect(libraryChannels.every((channel) => electronMocks.handlers.has(channel))).toBe(true)
+
+    const updateHandler = electronMocks.handlers.get(IPC_CHANNELS.library.update)
+    const rejected = await updateHandler?.(
+      {},
+      { entryId: 'library-entry-1', name: '新名称', path: '/private/成绩单.pdf' }
+    )
+    expect(updateSpy).not.toHaveBeenCalled()
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT', retryable: false }
+    })
+  })
+
+  it('资料库 list 输出通过条目 Schema，错误统一信封', async () => {
+    const service = new MockEasyFillService()
+    registerIpcHandlers(service)
+
+    const listHandler = electronMocks.handlers.get(IPC_CHANNELS.library.list)
+    const denied = await listHandler?.({}, undefined)
+    expect(denied).toMatchObject({ ok: false, error: { code: 'AUTH_REQUIRED', retryable: false } })
+
+    service.login(
+      loginInputSchema.parse({ account: 'demo@easyfill.local', password: 'password123' })
+    )
+    const getHandler = electronMocks.handlers.get(IPC_CHANNELS.library.get)
+    const missing = await getHandler?.({}, { entryId: 'library-entry-missing' })
+    expect(missing).toMatchObject({
+      ok: false,
+      error: { code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false }
+    })
+
+    const listed = await listHandler?.({}, { tag: '个人信息' })
+    expect(listed).toMatchObject({ ok: true })
+    expect((listed as { data: { entryId: string }[] }).data.map((entry) => entry.entryId)).toEqual([
+      'library-entry-1',
+      'library-entry-2',
+      'library-entry-4'
+    ])
+  })
 })

@@ -1,6 +1,13 @@
 import { clipboard, ipcMain } from 'electron'
 import { z, type ZodType } from 'zod'
 import { loginInputSchema, registerInputSchema, sessionSchema } from '@shared/contracts/auth'
+import {
+  libraryConflictSchema,
+  libraryEntryIdInputSchema,
+  libraryEntrySchema,
+  libraryQuerySchema,
+  libraryUpdateInputSchema
+} from '@shared/contracts/library'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema } from '@shared/contracts/startup'
@@ -189,6 +196,37 @@ export function registerIpcHandlers(service: MockEasyFillService): () => void {
   registerValidatedHandler(IPC_CHANNELS.settings.update, appSettingsSchema, voidSchema, (input) =>
     service.updateSettings(input)
   )
+
+  // 资料库域：上传无 Renderer 入参（文件选择由 Main 掌控），list 允许可选筛选；
+  // get/remove 只接受 entryId，update 输入/输出都走严格条目 Schema，错误统一信封。
+  registerValidatedHandler(IPC_CHANNELS.library.addFiles, voidSchema, libraryConflictSchema, () =>
+    service.addLibraryFiles()
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.list,
+    z.optional(libraryQuerySchema),
+    z.array(libraryEntrySchema),
+    (query) => service.listLibraryEntries(query)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.get,
+    libraryEntryIdInputSchema,
+    libraryEntrySchema,
+    ({ entryId }) => service.getLibraryEntry(entryId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.update,
+    libraryUpdateInputSchema,
+    libraryEntrySchema,
+    (input) => service.updateLibraryEntry(input)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.library.remove,
+    libraryEntryIdInputSchema,
+    voidSchema,
+    ({ entryId }) => service.removeLibraryEntry(entryId)
+  )
+
   registerValidatedHandler(
     IPC_CHANNELS.provider.getStatus,
     voidSchema,

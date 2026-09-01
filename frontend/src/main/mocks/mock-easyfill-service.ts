@@ -1,4 +1,10 @@
 import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
+import type {
+  LibraryConflict,
+  LibraryEntry,
+  LibraryQuery,
+  LibraryUpdateInput
+} from '@shared/contracts/library'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { AppSettings } from '@shared/contracts/settings'
 import type { StartupCheckResult } from '@shared/contracts/startup'
@@ -11,15 +17,22 @@ import type {
   ReviewInput,
   TaskFile
 } from '@shared/contracts/task'
+import {
+  LIBRARY_TAG_MAX_COUNT,
+  LIBRARY_TAG_MAX_LENGTH,
+  libraryTagSchema
+} from '@shared/contracts/library'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import {
   MOCK_TIME,
   createMockAnalysisSteps,
   createMockBudget,
   createMockFormSchema,
+  createMockLibraryUploadFiles,
   createMockSourceFiles,
   createMockTargetFile,
   mockDirectDecisions,
+  mockLibraryEntries,
   mockProvider,
   mockSession,
   mockSettings,
@@ -74,6 +87,10 @@ export class MockEasyFillService {
   private taskCounter = 1
   // 冻结失败夹具代表“首次读取已经失败”；场景中新任务则在第一次 prepare 时记入集合。
   private fileReadFailuresConsumed = new Set<string>(['task-file-read-failed'])
+  // 资料库（仅元数据）独立于任务状态维护；条目 ID 单调递增，删除不回收编号。
+  private libraryEntries = clone(mockLibraryEntries)
+  private libraryEntrySeq = mockLibraryEntries.length
+  private libraryUploadCount = 0
 
   constructor(private readonly scenario: MockScenario = 'success') {}
 
@@ -534,6 +551,78 @@ export class MockEasyFillService {
     if (this.tasks.length === before) throw taskError('TASK_NOT_FOUND', '未找到要删除的任务', false)
   }
 
+  // ---------- 资料库（仅元数据）：阶段 1.5 不弹对话框、不读文件、不接任务分析 ----------
+
+  addLibraryFiles(): LibraryConflict {
+    this.assertSession()
+    // Mock 上传固定来自夹具（每次调用批次号递增），全程不接触文件系统；
+    // contentHash 是夹具字面值，仅用于重复提示演示。
+    this.libraryUploadCount += 1
+    const added: LibraryEntry[] = []
+    const duplicates: LibraryEntry[] = []
+    for (const upload of createMockLibraryUploadFiles(this.libraryUploadCount)) {
+      // 相同 contentHash 视为重复内容：如实进入 duplicates 提示，不静默去重也不重复写入状态。
+      const existing = this.libraryEntries.find((entry) => entry.contentHash === upload.contentHash)
+      if (existing) {
+        duplicates.push(clone(existing))
+        continue
+      }
+      this.libraryEntrySeq += 1
+      const entry: LibraryEntry = {
+        entryId: `library-entry-${this.libraryEntrySeq}`,
+        name: upload.name,
+        fileName: upload.fileName,
+        extension: upload.extension,
+        mimeType: upload.mimeType,
+        sizeBytes: upload.sizeBytes,
+        contentHash: upload.contentHash,
+        tags: [],
+        createdAt: MOCK_TIME,
+        updatedAt: MOCK_TIME
+      }
+      // 新条目置顶展示，与任务列表"最新在前"保持一致。
+      this.libraryEntries = [entry, ...this.libraryEntries]
+      added.push(entry)
+    }
+    return { added: clone(added), duplicates: clone(duplicates) }
+  }
+
+  listLibraryEntries(query?: LibraryQuery): LibraryEntry[] {
+    this.assertSession()
+    // tag 为精确匹配，keyword 只对名称做包含匹配；空查询返回全量。
+    const keyword = query?.keyword?.trim().toLowerCase()
+    return clone(
+      this.libraryEntries.filter((entry) => {
+        const tagMatched = !query?.tag || entry.tags.includes(query.tag)
+        const nameMatched = !keyword || entry.name.toLowerCase().includes(keyword)
+        return tagMatched && nameMatched
+      })
+    )
+  }
+
+  getLibraryEntry(entryId: string): LibraryEntry {
+    this.assertSession()
+    return clone(this.findLibraryEntry(entryId))
+  }
+
+  updateLibraryEntry(input: LibraryUpdateInput): LibraryEntry {
+    this.assertSession()
+    const entry = this.findLibraryEntry(input.entryId)
+    // 标签先整体校验再写入：任一非法标签都拒绝本次更新，不产生部分写入。
+    this.assertLibraryTagsValid(input.tags)
+    if (input.name !== undefined) entry.name = input.name
+    if (input.description !== undefined) entry.description = input.description
+    if (input.tags !== undefined) entry.tags = [...input.tags]
+    entry.updatedAt = MOCK_TIME
+    return clone(entry)
+  }
+
+  removeLibraryEntry(entryId: string): void {
+    this.assertSession()
+    // 直接成功并清理内存状态；条目不存在时按幂等成功处理（真实副本清理属阶段 2）。
+    this.libraryEntries = this.libraryEntries.filter((entry) => entry.entryId !== entryId)
+  }
+
   getDiagnostics(): SystemDiagnostics {
     this.assertSession()
     return {
@@ -584,6 +673,29 @@ export class MockEasyFillService {
     const task = this.tasks.find((item) => item.taskId === taskId)
     if (!task) throw taskError('TASK_NOT_FOUND', '未找到指定任务', false)
     return task
+  }
+
+  private findLibraryEntry(entryId: string): LibraryEntry {
+    const entry = this.libraryEntries.find((item) => item.entryId === entryId)
+    if (!entry) throw taskError('LIBRARY_ENTRY_NOT_FOUND', '未找到指定资料条目', false)
+    return entry
+  }
+
+  // 直接调用 Service（绕过 IPC Zod 边界）时的纵深防御：标签集合必须整体合法。
+  private assertLibraryTagsValid(tags: string[] | undefined): void {
+    if (!tags) return
+    if (tags.length > LIBRARY_TAG_MAX_COUNT) {
+      throw taskError('LIBRARY_TAG_INVALID', `标签最多 ${LIBRARY_TAG_MAX_COUNT} 个`, false)
+    }
+    for (const tag of tags) {
+      if (!libraryTagSchema.safeParse(tag).success) {
+        throw taskError(
+          'LIBRARY_TAG_INVALID',
+          `标签“${tag}”不合法：不能为空、含空格或超过 ${LIBRARY_TAG_MAX_LENGTH} 个字符`,
+          false
+        )
+      }
+    }
   }
 
   private assertFileCollectionEditable(task: FillTaskState): void {

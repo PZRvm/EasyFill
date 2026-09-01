@@ -1,6 +1,6 @@
 # 数据库说明
 
-> 版本：2.0
+> 版本：2.1（2026-09-01 追加本地资料库表【3.1 追加】）
 >
 > 更新日期：2026-08-31
 
@@ -34,6 +34,8 @@ erDiagram
     FILL_TASK ||--o{ VALIDATION_ISSUE : reports
     FILL_TASK ||--o{ TASK_ARTIFACT : produces
     FILL_TASK ||--o{ TASK_EVENT : tracks
+    LIBRARY_ENTRY ||--o{ LIBRARY_ENTRY_TAG : has
+    LIBRARY_TAG ||--o{ LIBRARY_ENTRY_TAG : groups
 ```
 
 ### 2.2 `fill_task`
@@ -193,6 +195,41 @@ cancelled
 ### 2.11 `task_event`
 
 保存任务状态变化、远程请求摘要、重试、取消和清理结果。只记录 ID、状态、错误码、耗时和用量，不记录完整正文。
+
+### 2.12 `library_entry`、`library_tag` 与 `library_entry_tag`【3.1 追加】
+
+本地资料库（仅元数据）三张表，与任务表完全隔离，不建立任何外键或引用关系。
+
+`library_entry`：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 条目 UUID |
+| `owner_local_id` | 本地用户空间隔离键，与 `fill_task` 同源 |
+| `name` | 条目名称，≤80 字符 |
+| `description` | 可空，≤500 字符 |
+| `file_name` / `extension` / `mime_type` | 入库文件只读信息 |
+| `size_bytes` | 副本大小 |
+| `content_hash` | 入库时计算的完整性 Hash；同用户空间内用于重复提示查询 |
+| `storage_key` | Main 内部存储引用（应用管理目录下的相对键）；不出现在任何 Renderer DTO |
+| `created_at` / `updated_at` | UTC 时间 |
+
+`library_tag`：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 标签 UUID |
+| `owner_local_id` | 本地用户空间隔离键 |
+| `name` | 标签名，1-24 字符；`UNIQUE(owner_local_id, name)` |
+
+`library_entry_tag`：`entry_id` + `tag_id` 关联表，`UNIQUE(entry_id, tag_id)`，单条目标签数 ≤20。
+
+约束：
+
+- 资料库表与任务表（`fill_task`/`task_file` 等）无外键、无 Join 语义；`task_file.source_id` 与 `library_entry.id` 是互不引用的命名空间。
+- 系统对 `library_entry` 只允许插入（上传）、更新元数据列、删除（连同物理副本）；不得写入任何从文件内容派生的列——`content_hash` 是唯一例外，仅作完整性记录与重复提示。
+- 删除条目时在同一事务中删除关联 `library_entry_tag` 行；物理副本删除成功后才提交事务，失败回滚并保持条目（`LIBRARY_FILE_CLEANUP_FAILED`）。
+- 不建立资料库全文索引、FTS 虚表或向量表。
 
 ## 3. 后端数据库
 
