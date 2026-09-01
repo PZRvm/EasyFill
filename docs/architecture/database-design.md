@@ -1,19 +1,20 @@
 # 数据库说明
 
-> 版本：1.1  
-> 更新日期：2026-08-16
+> 版本：2.0
+>
+> 更新日期：2026-08-31
 
-## 1. 数据存储分层
+## 1. 数据存储原则
 
-EasyFill 不使用一个数据库保存全部数据。
+EasyFill 只持久化完成和复现填表任务所需的数据，不建设个人知识库。
 
-| 数据层 | 位置 | 保存内容 | 不保存内容 |
+| 数据层 | 位置 | 保存内容 | 明确不保存 |
 |---|---|---|---|
-| 客户端 SQLite | Electron 本地 | 资料元数据、DocumentUnit、Fact、FTS、向量映射、本地任务、字段结果、报告和文件引用 | 密码、百炼 Key |
-| 本地文件目录 | Electron 本地 | 原始资料、目标表、输出文件、必要索引文件 | 服务端用户凭据 |
-| 后端数据库 | Flask 服务端 | 用户、密码哈希、会话撤销、最小任务所有权和工作流检查点 | 个人资料库、原始资料全文、长期向量库 |
+| 客户端 SQLite | Electron 本地 | 本地任务、任务文件、Form Schema、字段决策、来源引用、用户操作、校验和产物引用 | 密码、Provider Key、DocumentUnit、Fact、FTS、Vector |
+| 本地文件目录 | Electron 本地 | 目标表、来源文件受控副本、完整内容适配临时文件、输出文件和报告 | 服务端凭据、跨任务知识索引 |
+| 后端数据库 | Flask 服务端 | 用户、会话、远程任务、工作流检查点、Provider Binding、临时文件引用和审计 | 客户端绝对路径、长期个人资料库、完整正文日志 |
 
-客户端 SQLite 是个人知识库数据库；后端数据库只服务鉴权和远程工作流协调。
+客户端任务数据库用于历史、恢复和产物版本；后端数据库只服务鉴权、远程工作流和 Provider 文件生命周期。
 
 ## 2. 客户端数据库
 
@@ -21,183 +22,322 @@ EasyFill 不使用一个数据库保存全部数据。
 
 ```mermaid
 erDiagram
-    LOCAL_FILE ||--o{ DOCUMENT_UNIT : produces
-    LOCAL_FILE ||--o{ FILE_GROUP_MEMBER : grouped_as
-    MATERIAL_GROUP ||--o{ FILE_GROUP_MEMBER : contains
-    DOCUMENT_UNIT ||--o{ FACT : supports
-    DOCUMENT_UNIT ||--o| VECTOR_ENTRY : indexed_as
-    FILL_TASK ||--o{ FORM_FIELD : identifies
-    FORM_FIELD ||--o{ FIELD_CANDIDATE : has
-    FIELD_CANDIDATE ||--o{ EVIDENCE_REF : supported_by
+    FILL_TASK ||--o{ TASK_FILE : contains
+    FILL_TASK ||--o{ ANALYSIS_VERSION : produces
+    ANALYSIS_VERSION ||--o| FORM_SCHEMA : uses
+    FORM_SCHEMA ||--o{ FORM_FIELD : contains
+    ANALYSIS_VERSION ||--o{ FIELD_DECISION : returns
+    FIELD_DECISION ||--o{ FIELD_CANDIDATE : has
+    FIELD_DECISION ||--o{ SOURCE_REFERENCE : cites
+    FIELD_CANDIDATE ||--o{ SOURCE_REFERENCE : cites
     FILL_TASK ||--o{ USER_ACTION : records
     FILL_TASK ||--o{ VALIDATION_ISSUE : reports
     FILL_TASK ||--o{ TASK_ARTIFACT : produces
-    FILL_TASK ||--o{ FACT : confirms
+    FILL_TASK ||--o{ TASK_EVENT : tracks
 ```
 
-### 2.2 表定义
-
-#### `local_file`
+### 2.2 `fill_task`
 
 | 字段 | 说明 |
 |---|---|
-| `id` | 本地 UUID |
-| `owner_local_id` | 本地用户空间 ID |
+| `id` | 本地任务 UUID |
+| `owner_local_id` | 本地用户空间隔离键 |
+| `remote_task_id` | 可空，Flask 远程任务 ID |
+| `name` | 任务名称 |
+| `status` | 当前任务状态 |
+| `active_analysis_version` | 当前分析版本号 |
+| `created_at` / `updated_at` | UTC 时间 |
+| `completed_at` | 可空，完成时间 |
+| `error_code` / `error_message` | 可空，失败摘要 |
+
+任务状态：
+
+```text
+draft
+preparing_files
+checking_context
+analyzing
+awaiting_user_input
+awaiting_confirmation
+filling
+validating
+completed
+failed
+cancelled
+```
+
+### 2.3 `task_file`
+
+| 字段 | 说明 |
+|---|---|
+| `id` / `task_id` | 文件标识和任务外键 |
+| `role` | `target_workbook` 或 `source` |
+| `source_id` | 来源文件的任务内稳定 ID；目标表为空 |
 | `name` / `extension` / `mime_type` | 文件信息 |
-| `path_ref` | 应用管理目录中的相对引用，不向后端发送 |
-| `content_hash` | 增量解析标识 |
-| `parse_status` | pending/parsing/parsed/failed/no_text |
-| `parse_version` | 解析器版本 |
-| `error_code` / `error_message` | 失败摘要 |
-| `created_at` / `updated_at` | 时间 |
+| `size_bytes` | 文件大小 |
+| `content_hash` | 完整性、重复提示和历史追溯 |
+| `path_ref` | 应用管理目录中的相对引用 |
+| `status` | pending/reading/ready/failed |
+| `adapter_id` / `adapter_version` | 完整内容适配器版本 |
+| `estimated_input_units` | 当前能力版本下的预计占用 |
+| `error_code` / `error_message` | 文件读取失败摘要 |
+| `created_at` / `updated_at` | UTC 时间 |
 
-`UNIQUE(owner_local_id, content_hash)` 用于复用相同内容。
+约束：
 
-#### `material_group` 与 `file_group_member`
+- 每个任务只能存在一个 `target_workbook`。
+- `source_id` 在任务内唯一，不得跨任务复用。
+- `content_hash` 不做跨任务唯一约束，不触发知识或解析结果复用。
+- `path_ref` 必须是应用管理目录相对引用，不发送给 Flask。
 
-资料组是可选的多对多标签。文件可以属于零个、一个或多个资料组；“未分组”是查询结果，不创建固定分组记录。删除组只删除关联，不删除文件。
-
-#### `document_unit`
-
-| 字段 | 说明 |
-|---|---|
-| `id` / `file_id` | 标识与文件外键 |
-| `unit_type` | section/paragraph/key_value/table/table_row/text_block/semantic_chunk 等 |
-| `title` / `content` | 单元内容 |
-| `source_json` | sheet/range/page/bbox/section/paragraph/table/block |
-| `metadata_json` | 非核心结构元数据 |
-| `ordinal` | 在文件中的稳定顺序 |
-| `content_hash` | Unit 级去重与重建判断 |
-
-#### `document_unit_fts`
-
-使用 SQLite FTS5，至少索引 `title`、`content` 和可检索元数据。内容由 `document_unit` 重建，不作为唯一真实来源。
-
-#### `vector_entry`
+### 2.4 `analysis_version`
 
 | 字段 | 说明 |
 |---|---|
-| `unit_id` | DocumentUnit 外键 |
-| `embedding_model` | 向量模型标识 |
-| `dimension` | 维度 |
-| `vector_ref` | 本地向量扩展主键或索引文件引用 |
-| `content_hash` | 判断是否需要重新向量化 |
+| `id` / `task_id` / `version` | 分析版本标识 |
+| `file_set_hash` | 目标表与来源文件 Hash 集合的稳定摘要 |
+| `provider_id` / `model_id` | 固定 Provider Binding |
+| `adapter_version` / `capability_version` | 适配器和能力版本 |
+| `context_limit` | Provider 容量上限 |
+| `estimated_input` | 预计输入占用 |
+| `reserved_output` | 输出预留 |
+| `safety_margin` | 安全余量 |
+| `budget_status` | checking/fits/exceeded/unknown |
+| `output_schema_version` | 模型输出 Schema 版本 |
+| `request_id` | 可空，Provider 请求 ID |
+| `started_at` / `finished_at` | 执行时间 |
+| `status` | prepared/analyzing/succeeded/failed/cancelled |
 
-#### `fact`
+文件集合、Form Schema 或 Provider Binding 变化时必须新建分析版本，不得原地覆盖。
+
+### 2.5 `form_schema` 与 `form_field`
+
+`form_schema` 保存目标工作簿名、Schema 版本和不可识别区域。`form_field` 至少保存：
 
 | 字段 | 说明 |
 |---|---|
-| `id` | Fact ID |
-| `owner_local_id` | 本地隔离键 |
-| `fact_type` | 归一化类型，如 phone、gpa |
-| `value` / `normalized_value` | 原值和归一化值 |
-| `status` | Extracted/Confirmed |
-| `source_kind` | document_unit/user_confirmed |
-| `source_unit_id` | 可空，文档来源 |
-| `source_task_id` | 可空，用户确认来源 |
-| `confirmed_by_user` | 是否人工确认 |
-| `created_at` / `updated_at` | 时间 |
+| `id` / `form_schema_id` | 字段标识和 Schema 外键 |
+| `label` / `semantic_type` | 字段显示与语义 |
+| `sheet` / `target_range` | 写入白名单位置 |
+| `data_type` | string/number/date/boolean |
+| `required` | 是否必填 |
+| `max_length` / `format` | 可空约束 |
+| `existing_value` | 原表已有值快照 |
+| `generative` | 是否允许生成性内容 |
 
-同一 `fact_type` 的不同值允许共存，检索层负责返回 Conflict 候选。
+### 2.6 `field_decision`
 
-#### `fill_task`
+| 字段 | 说明 |
+|---|---|
+| `id` / `analysis_version_id` / `field_id` | 标识与关联 |
+| `status` | Confirmed/Inferred/Missing/Conflict |
+| `proposed_value` | 模型建议值，可空 |
+| `reason` | 推断、缺失或冲突说明 |
+| `final_value` | 用户审核后的最终值，可空 |
+| `selected_candidate_index` | 冲突选择，可空 |
+| `user_modified` | 是否用户修改 |
+| `requires_review` | 是否需要审核 |
+| `model_output_json` | 经 Schema 校验后的最小原始字段对象 |
 
-保存本地任务名称、状态、原始目标表引用、后端工作流 ID、创建/更新时间、失败信息和完成时间。每条记录只能关联一个目标 `.xlsx`。
+`UNIQUE(analysis_version_id, field_id)` 防止同一版本出现重复字段结果。
 
-#### `form_field`
+### 2.7 `field_candidate` 与 `source_reference`
 
-保存标签、语义类型、Sheet、目标 Range、数据类型、必填性、长度/格式约束、已有值、最终值、四类字段状态和是否用户修改。
+`field_candidate` 保存冲突候选值和稳定顺序。
 
-#### `field_candidate` 与 `evidence_ref`
+`source_reference` 至少包含：
 
-候选值与证据一对多。Evidence 指向 Fact、DocumentUnit 或用户输入，并保存适合展示的来源文件、位置和摘要快照。
+| 字段 | 说明 |
+|---|---|
+| `id` | 引用 ID |
+| `decision_id` / `candidate_id` | 二选一关联目标 |
+| `source_id` | 必须指向当前任务 Source File |
+| `file_name_snapshot` | 审核展示用名称快照 |
+| `location_json` | page/sheet/range/section/paragraph/line/bbox |
+| `excerpt` | 审核所需最短依据，可空 |
 
-#### `user_action`
+来源引用不指向 Fact 或 DocumentUnit，不建立跨任务外键。
 
-记录冲突选择、缺失补充、推断确认、手动修改、留空、覆盖已有值和知识回写选择。不得保存 Token。
+### 2.8 `user_action`
 
-#### `validation_issue`
+记录：
 
-保存 required/format/length/logic、severity、field_id 和可读信息。
+- 冲突候选选择；
+- Missing 补充或留空；
+- Inferred 接受、编辑或留空；
+- 手动修改；
+- 已有值覆盖确认；
+- 返回审核和重新生成；
+- 任务取消或删除确认。
 
-#### `task_artifact`
+不得保存 Token、Provider Secret 或校园密码。
 
-保存 original_excel/output_excel/report/preview 等产物的本地引用和 Hash。原始文件记录不可被输出文件替换。
+### 2.9 `validation_issue`
+
+保存 `required`、`format`、`length`、`logic`、`write_consistency`，以及 `severity`、`field_id`、产物版本和可读信息。
+
+### 2.10 `task_artifact`
+
+| 字段 | 说明 |
+|---|---|
+| `id` / `task_id` | 产物标识和任务外键 |
+| `analysis_version_id` | 对应分析版本 |
+| `artifact_type` | original_excel/output_excel/report/preview |
+| `artifact_version` | 产物版本 |
+| `path_ref` | 本地相对文件引用 |
+| `content_hash` | 完整性校验 |
+| `created_at` | 创建时间 |
+
+原始文件记录不可被输出文件替换。
+
+### 2.11 `task_event`
+
+保存任务状态变化、远程请求摘要、重试、取消和清理结果。只记录 ID、状态、错误码、耗时和用量，不记录完整正文。
 
 ## 3. 后端数据库
 
-### 3.1 表定义
-
-#### `user_account`
+### 3.1 `user_account`
 
 保存用户 ID、唯一登录名或邮箱、密码哈希、状态、创建时间和更新时间。
 
-#### `auth_session`
+### 3.2 `auth_session`
 
-保存 Token ID、用户 ID、签发/过期/撤销时间和会话版本。只保存支持撤销的最小信息，不保存明文 Token。
+保存 Token ID、用户 ID、签发/过期/撤销时间和会话版本。不得保存明文 Token。
 
-#### `remote_task`
+### 3.3 `remote_task`
 
-保存任务 ID、用户 ID、客户端任务 ID、当前工作流状态、检查点引用、`provider_id`、`model_id`、`adapter_version`、创建/更新时间和错误码。不保存客户端原始文件路径。任务创建后固定 Provider 版本，默认配置变化不得修改进行中任务。
+保存：
 
-#### `workflow_checkpoint`
+- 任务 ID、用户 ID 和客户端任务 ID；
+- 当前工作流状态和 Analysis Version；
+- Provider ID、模型 ID、适配器版本和能力版本；
+- 文件集合 Hash；
+- 创建/更新时间和错误码。
 
-保存 LangGraph 恢复必需的最小结构化 State。任务上下文中的临时 DocumentUnit 摘要按数据保留策略清理，不转化为后端长期知识库。
+不得保存客户端绝对路径。任务创建后固定 Provider Binding。
 
-#### `provider_config`
+### 3.4 `workflow_checkpoint`
 
-保存 Provider ID、适配器版本、模型 ID、非敏感服务配置、Secret 引用、能力快照、健康/认证状态、是否激活和检查时间。密钥或 Token 不得直接写入该表，只保存服务端 Secret Manager 或环境配置引用。
+只保存恢复所需的最小结构化 State：状态、字段决策、用户输入、版本、Provider Binding 和请求摘要。完整文件正文不得作为长期检查点数据保存。
 
-#### `provider_activation_audit`
+### 3.5 `provider_temporary_file`
 
-保存 Provider 校验、激活、回滚操作的操作者、时间、结果、旧/新配置版本和脱敏错误码，不保存明文凭据。
+| 字段 | 说明 |
+|---|---|
+| `id` | 本地记录 ID |
+| `remote_task_id` / `analysis_version` | 所属任务版本 |
+| `provider_id` | 所属 Provider |
+| `provider_file_id` | Provider 临时对象 ID |
+| `source_id` / `is_target` | 对应任务文件 |
+| `content_hash` | 文件一致性 |
+| `created_at` / `expires_at` | 生命周期 |
+| `cleanup_status` | pending/deleted/expired/failed |
+| `cleanup_error_code` | 可空，脱敏错误 |
 
-#### `provider_user_grant`（校级 API 阶段）
+必须对 `(remote_task_id, analysis_version, provider_file_id)` 建立唯一约束。
 
-当学校 API 需要用户委托令牌时，保存 EasyFill 用户 ID、Provider ID、加密令牌引用、过期时间、授权范围和撤销时间。不得保存校园密码。MVP 只预留迁移，不要求创建实际表。
+### 3.6 `provider_config` 与激活审计
+
+`provider_config` 保存 Provider ID、适配器/能力版本、模型 ID、非敏感服务配置、Secret 引用、能力快照、健康/认证状态、是否激活和检查时间。
+
+`provider_activation_audit` 保存校验、激活和回滚的操作者、时间、旧/新版本和脱敏结果，不保存明文凭据。
+
+### 3.7 `provider_user_grant`（校级 API 阶段）
+
+仅在学校 API 需要用户委托时保存加密令牌引用、过期时间、授权范围和撤销时间。不得保存校园密码。MVP 只预留迁移。
 
 ## 4. 数据生命周期
 
-### 4.1 文件导入
+### 4.1 创建任务与文件准备
 
 ```text
-计算 Hash → 查 local_file → 复用或解析 → 写 DocumentUnit
-→ 抽取 Fact → 更新 FTS → 更新 Vector
+创建 fill_task
+→ 复制目标表和来源文件到任务目录
+→ 计算 Hash
+→ 完整读取与格式适配检查
+→ 保存 task_file 状态
+→ 构建 Form Schema
+→ 创建 analysis_version
 ```
 
-事务要求：解析完成前旧版本仍可读取；新版本全部成功后原子切换。失败时保留旧可用版本和错误状态。
+文件适配结果只用于当前任务调用；不得建立跨任务结构化事实或索引。
 
-### 4.2 任务完成
+### 4.2 上下文检查与分析
 
 ```text
-字段审核 → 新 Excel → 校验与报告 → 用户选择回写
-→ 新建 Confirmed Fact → 保留任务证据快照
+计算 Context Budget
+→ 客户端标记 fits
+→ Flask 复核
+→ 为全部文件准备 Provider 临时引用
+→ 整批模型分析
+→ 校验字段结果
+→ 保存 field_decision / source_reference
 ```
 
-删除历史任务不得自动删除仍被知识库使用的 Confirmed Fact；删除文件不得破坏历史任务中的证据展示快照。
+任一步失败时，不保存部分成功为可审核结果。已创建的 Provider 临时引用进入清理队列。
+
+### 4.3 审核与任务完成
+
+```text
+用户处理风险字段
+→ 冻结最终值
+→ 写入新 Excel
+→ 校验与报告
+→ 保存产物版本
+→ 清理 Provider 临时文件
+```
+
+任务完成不会创建用户 Fact，也不会影响后续任务输入。
+
+### 4.4 重新分析
+
+增删或替换文件后：
+
+- 保留旧 Analysis Version 和产物；
+- 创建新的文件集合 Hash 和 Analysis Version；
+- 重新执行全部文件准备、容量检查和直接分析；
+- 不复用旧模型字段结果作为新版本输入。
+
+### 4.5 删除任务
+
+删除前展示清理范围。删除操作应在事务和可恢复清理流程中处理：
+
+- 客户端任务记录；
+- 任务文件受控副本；
+- 输出、预览和报告；
+- 后端远程任务和检查点；
+- 可主动删除的 Provider 临时文件。
+
+Provider 不支持立即删除时记录预计过期时间和限制。
 
 ## 5. 迁移与一致性
 
-- 客户端和后端数据库分别维护 schema version。
-- 应用启动先备份并执行可回滚迁移。
-- 外键开启，删除派生索引使用事务。
-- FTS 和 Vector 可从 DocumentUnit 重建，不作为唯一数据源。
-- 文件路径使用应用目录相对引用，跨平台禁止持久化硬编码分隔符。
-- 所有时间使用 UTC 存储，界面按本地时区显示。
+- 客户端和后端数据库分别维护 Schema Version。
+- 应用启动前备份并执行可回滚迁移。
+- 外键开启，任务版本和产物写入使用事务。
+- 文件路径只保存应用目录相对引用，跨平台禁止硬编码分隔符。
+- 时间统一使用 UTC，界面按本地时区显示。
+- Analysis Version、文件集合 Hash、Provider Binding 和 Form Schema 必须一致。
+- 旧知识库表如已存在，迁移策略必须先备份，再停止业务读写；是否删除由单独代码迁移任务决定，本文不授权直接销毁用户数据。
 
 ## 6. 安全约束
 
-- 客户端数据库不得保存密码和 Provider Key。
-- Token 优先进入系统安全凭据存储，不进入 SQLite 普通字段。
-- 后端密码只存强哈希，JWT Secret 只来自环境变量。
-- SQL 查询必须参数化；后端仓储查询必须包含 `user_id`。
+- 客户端数据库不得保存密码和 Provider Secret。
+- Token 优先进入系统安全凭据存储。
+- SQL 查询必须参数化，后端仓储查询必须包含 `user_id`。
 - 调试导出默认脱敏身份证号、手机号和邮箱。
+- 普通日志只保存文件 Hash 和任务标识，不保存完整正文。
+- Provider 临时文件引用视为敏感标识，不向普通客户端或日志公开。
 
 ## 7. MVP 验收
 
-- 相同 Hash 不产生重复 DocumentUnit、FTS 和 Vector 数据。
-- 单个文件更新不会重建其他文件索引。
-- 文件可处于零个资料组并正常检索。
-- 冲突 Fact 可同时返回，不被唯一约束错误覆盖。
-- 历史任务可追溯字段、候选、证据、用户操作、校验和产物。
-- 客户端数据库包含知识库数据，后端数据库不包含个人资料库表。
+- 一个任务只能存在一个目标表并可以存在多个来源文件。
+- 同一任务 Source ID 唯一，来源引用只指向本任务文件。
+- Hash 不触发跨任务解析或事实复用。
+- Analysis Version 能完整绑定文件集合、Form Schema 和 Provider Binding。
+- 容量超限不产生可审核字段结果。
+- 历史任务可追溯字段、来源、用户操作、校验和产物版本。
+- 新任务不自动读取旧任务字段结果。
+- 客户端和后端均不存在现行 DocumentUnit、Fact、FTS、Vector 或知识回写表。
+- Provider 临时文件能够在完成、取消或删除后进入删除或过期状态。
+- 原始目标文件记录不会被输出文件覆盖。

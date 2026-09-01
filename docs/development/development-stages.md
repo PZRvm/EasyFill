@@ -1,64 +1,69 @@
 # EasyFill（易填通）MVP 开发阶段计划
 
-> 版本：2.0  
-> 更新日期：2026-08-16  
-> 周期目标：一个月内跑通单张 Excel 智能填表闭环
+> 版本：3.0
+>
+> 更新日期：2026-08-31
+>
+> 周期目标：一个月内跑通“一张目标 Excel + 多份来源文档”的直接上下文智能填表闭环
 
 ## 1. 固定开发顺序
 
-项目继续采用已确定的顺序：
-
 ```text
-需求与契约冻结
-→ 前端页面与 Mock 完整走通
-→ 客户端数据库设计和实现
-→ Electron 本地解析与知识库服务
-→ Flask 鉴权与 LangGraph 后端
-→ Excel 写入、校验、报告和知识回写
-→ 联调、双平台打包和比赛验收
+需求、契约与 Golden Files 冻结
+→ 前端页面与 Mock 迁移到任务附件流程
+→ 客户端任务数据库和受控文件目录
+→ 整份文件适配、Form Schema 与容量预检
+→ Flask 鉴权、Provider 和直接上下文工作流
+→ 人工审核、Excel 写入、校验、报告和历史
+→ 双平台联调与比赛验收
 ```
 
-“先开发前端”表示先完成全部核心页面、路由、交互状态和 Mock 契约，不表示在 Renderer 中实现文件、数据库或 AI 逻辑。数据库表和后端 API 必须以已冻结 DTO 为准。
+“整份文件适配”只负责让模型完整读取任务材料，不得生成来源文档 Fact、DocumentUnit、FTS、向量索引、Embedding 或 RAG。
 
 ## 2. MVP 范围基线
 
 唯一核心目标：
 
-> 一张目标 `.xlsx` 能从上传、理解、检索、证据匹配、冲突与缺失处理、人工审核、写入、校验、导出到知识回写完整跑通。
+> 用户为一个任务选择一张目标 `.xlsx` 和多份来源文档；全部材料通过容量检查后进入同一个模型上下文，模型直接生成可追溯字段结果，用户审核后安全写入并导出新 Excel。
 
 必须包括：
 
-- 注册、登录、JWT 鉴权；
-- PDF、Word、Excel、TXT 和图片资料库；
-- Hash 增量解析；
-- DocumentUnit、Fact、FTS、Vector；
-- 单张目标 Excel 和 Form Schema；
-- LangGraph、四类字段状态和可恢复人工介入；
-- Excel 写入、校验报告、历史追溯和 Fact 回写。
+- 注册、登录、JWT 鉴权和任务隔离；
+- 目标 `.xlsx` 与 PDF/DOCX/XLSX/TXT/图片来源文件；
+- 任务文件 Hash、完整读取状态和来源标识；
+- 目标 Excel Form Schema 与写入白名单；
+- Provider 能力、Context Budget 和整批提交；
+- 直接上下文分析、四类字段状态和来源引用；
+- 人工审核、Excel 写入、确定性校验、报告、导出和历史版本；
+- Mock/百炼 Provider 及 School Provider 扩展接口。
 
-不得加入：目标 DOCX、内容生成、规则引擎、独立证件照填充、多表并行和无审核自动提交。
+明确不做：
+
+- 资料库、结构化事实、全文/向量检索和知识回写；
+- 超限后的摘要、证据包或自动多轮降级；
+- 目标 DOCX/PDF、多目标表、规则引擎、多智能体和自动提交。
 
 ## 3. 四周排期
 
-| 周期 | 主目标 | 阶段 |
-|---|---|---|
-| 第 1 周 | 冻结契约，完成前端全流程 Mock | 0、1、2 |
-| 第 2 周 | 客户端数据库、本地解析与索引 | 3、4 |
-| 第 3 周 | Flask 鉴权、LangGraph 与百炼接入 | 5 |
-| 第 4 周 | 写入、校验、回写、联调和打包 | 6、7 |
+| 周期    | 主目标                                             | 阶段    |
+| ------- | -------------------------------------------------- | ------- |
+| 第 1 周 | 冻结新契约，迁移前端 Mock                          | 0、1    |
+| 第 2 周 | 客户端任务数据库、文件适配、Form Schema 和容量预检 | 2、3    |
+| 第 3 周 | Flask 鉴权、Provider 与直接上下文分析              | 4       |
+| 第 4 周 | 写入、校验历史、联调和双平台发布                   | 5、6、7 |
 
 ## 4. 阶段总览
 
-| 阶段 | 名称 | 退出产物 |
-|---|---|---|
-| 0 | 范围、样本与契约冻结 | DTO、状态机、Golden Files、验收用例 |
-| 1 | Electron 安全骨架 | 三进程边界、Preload API、路由和 AppShell |
-| 2 | 全页面与 Mock 流程 | 从登录到导出的可点击原型 |
-| 3 | 客户端数据库 | SQLite Schema、迁移、仓储、FTS 基础 |
-| 4 | 本地解析与知识库 | 五类解析、DocumentUnit、Fact、三层检索 |
-| 5 | 后端鉴权与智能体 | Flask、JWT、LangGraph、百炼 Provider |
-| 6 | Excel 交付闭环 | 写入、校验、报告、历史和知识回写 |
-| 7 | 联调与比赛发布 | 双场景 E2E、Windows/macOS 包、演示材料 |
+| 阶段 | 名称                         | 退出产物                                              |
+| ---- | ---------------------------- | ----------------------------------------------------- |
+| 0    | 范围、样本与契约冻结         | DTO、状态机、容量规则、Golden Files、验收用例         |
+| 1    | 安全骨架、鉴权界面与任务框架 | 三进程边界、Preload 白名单和从登录到结果的新口径 Mock |
+| 2    | 客户端任务存储与文件生命周期 | SQLite、任务目录、附件和版本仓储                      |
+| 3    | 整份文件上下文准备           | 文件适配、Form Schema、Context Budget 和整批输入      |
+| 4    | 后端鉴权与直接分析           | Flask、JWT、Provider、LangGraph 和字段决策            |
+| 5    | 人工审核与 Excel 自动填写    | 风险处理、来源审核和新 Excel 产物                     |
+| 6    | 校验、报告、历史与清理       | 校验报告、版本历史和临时文件清理                      |
+| 7    | 联调与比赛发布               | 双场景 E2E、Windows/macOS 包和演示材料                |
 
 ## 5. 各阶段任务
 
@@ -66,187 +71,219 @@
 
 任务：
 
-- 以 `MVP功能清单.md` 为唯一功能范围。
-- 冻结 DocumentUnit、Fact、Form Schema、FieldDecision、TaskState、Report DTO。
-- 准备学生和教师两组资料样本。
-- 准备普通 Key-Value、二维表、合并单元格和两级表头 Excel 样本。
-- 标记每个目标 Excel 的预期字段、位置、来源、状态和最终值。
-- 定义百炼 Provider 的 Mock 返回和统一错误码。
+- 以 PRD 3.0 和 MVP 功能清单 3.0 为范围基准。
+- 冻结 TaskFile、FormSchema、ContextBudget、DirectAnalysisInput、FieldDecision、TaskState、Report DTO。
+- 冻结 Provider 文件能力、上下文能力、临时文件生命周期和统一错误码。
+- 准备学生和教师两组多文档样本。
+- 准备普通表、合并单元格和两级表头目标 Excel。
+- 为每个目标字段标记期望值、来源、状态、目标位置和校验结果。
+- 准备容量通过、容量超限、文件损坏和 Provider 实际拒绝样本。
 
 退出门禁：
 
-- 文档中不再将内容生成、规则引擎和目标 DOCX 标为 MVP。
-- 所有页面和接口能够映射到至少一条功能需求。
-- Golden Files 可供自动测试，且不包含未经授权的真实敏感信息。
+- 现行文档不再把知识库、Fact、FTS、Vector、RAG 或回写列为 MVP 能力。
+- 所有页面和接口映射到明确需求和运行时 Schema。
+- Golden Files 不包含未经授权的真实敏感信息。
+- “完整或不提交”有可执行的验收用例。
 
-### 5.2 阶段 1：Electron 安全骨架
-
-任务：
-
-- 整理 Main、Preload、Renderer、Shared 目录。
-- 启用 `contextIsolation`、sandbox，关闭 Renderer Node 集成。
-- 定义 `window.easyfill` 类型和 IPC Channel 白名单。
-- 建立 AppShell、Auth Provider、路由守卫和全局错误边界。
-- 建立 backend-client 接口但先连接 Mock Adapter。
-- 配置类型检查、Lint、构建和平台脚本。
-
-退出门禁：
-
-- Renderer 无 Node 和任意 IPC 暴露。
-- 所有路由可访问，受保护页面会话失效后跳转登录。
-- `typecheck`、`lint`、`build` 通过。
-
-### 5.3 阶段 2：全页面与 Mock 流程
+### 5.2 阶段 1：安全骨架、鉴权界面与任务框架
 
 按顺序实现：
 
-1. 启动/服务状态、注册和登录。
-2. 资料库、导入、解析状态、资料详情和重解析。
-3. 任务列表、新建任务和单张 `.xlsx` 上传。
-4. 分析进度和阶段状态。
-5. Missing、Conflict、Inferred 集中处理。
-6. 全字段填写审核和来源抽屉。
-7. 结果报告、预览、导出和知识回写选择。
-8. 历史任务详情和设置。
+1. 保留并复核 Main、Preload、Renderer、Shared 三进程边界。
+2. 保持 `contextIsolation`、sandbox 和 Renderer Node 禁用。
+3. 将 `window.easyfill` 调整为 `system/auth/tasks/settings/provider` 领域。
+4. 完成启动/服务状态、注册、登录、会话守卫和登录后任务列表默认入口。
+5. 完成任务草稿、一张目标 Excel、多份来源文件和逐文件读取状态 Mock。
+6. 完成重复提示、移除、重新选择和 Context Budget 检查/通过/超限 Mock。
+7. 完成文件准备、整批上下文提交和直接模型分析进度。
+8. 完成 Missing、Conflict、Inferred、来源抽屉、全字段审核、结果和导出页面壳。
+9. 移除资料库、Fact、检索、索引和知识回写入口，旧 URL 提供明确迁移行为。
+10. 设置页展示脱敏 Provider 上下文/文件能力，保留主题、统一错误和测试基础设施。
 
-Mock 必须覆盖：成功、解析失败、无文本图片、Conflict、Missing、Inferred、Token 过期、AI 超时、校验失败和导出失败。
+Mock 必须覆盖：
+
+- 正常流程；
+- 目标表错误；
+- 单个来源文件不可读；
+- 重复文件；
+- 容量超限；
+- Provider 实际容量拒绝；
+- Conflict、Missing、Inferred；
+- Token 过期、AI 超时、非法输出、校验失败和导出失败。
 
 退出门禁：
 
-- 用户可以不依赖数据库和后端，从注册 Mock 一直走到导出 Mock。
-- 风险字段交互不要求用户逐项审核全部 Confirmed 字段。
+- Renderer 无 Node、文件、数据库、Flask、Provider 和任意 IPC 能力。
+- 不依赖数据库和后端即可从登录走到导出 Mock。
+- 文件清单和容量状态是开始分析前的强制步骤。
+- 旧资料库 URL 有明确迁移跳转或已移除说明。
+- 页面中不存在 Fact、检索、索引或知识回写入口。
 - 页面状态和 DTO 与规格一致。
+- 类型检查、Lint、测试、Electron E2E 和构建通过。
 
-### 5.4 阶段 3：客户端数据库
-
-任务：
-
-- 建立 local_file、资料组可选关联、document_unit、FTS、vector_entry、fact。
-- 建立 fill_task、form_field、candidate、evidence、action、issue、artifact。
-- 实现 schema version、迁移、事务和仓储测试。
-- 实现用户本地空间隔离和应用管理目录引用。
-- 实现任务历史和证据快照查询。
-
-退出门禁：
-
-- 相同 Hash 受唯一约束和仓储逻辑保护。
-- 文件可以零分组存在。
-- 同类型冲突 Fact 可以共存。
-- FTS/Vector 数据可从 DocumentUnit 重建。
-
-### 5.5 阶段 4：本地解析与知识库
+### 5.3 阶段 2：客户端任务存储与文件生命周期
 
 任务：
 
-- 实现文件导入、复制、Hash、删除和增量重解析。
-- Word：章节、段落、列表、表格、表格行。
-- Excel 资料：Key-Value、二维表、Merge Range、逻辑区域、两级表头。
-- PDF：页码、Block、表格和扫描 OCR。
-- TXT：段落；图片：OCR 和无文本状态。
-- 统一生成 DocumentUnit，长 Unit 才二次 Chunk。
-- 抽取基础 Fact，建立 FTS 和本地 Vector Index。
-- 实现 Fact → FTS → Vector 检索顺序。
-- 实现目标 Excel 初步 Form Schema 和不识别区域输出。
+- 建立 fill_task、task_file、analysis_version。
+- 建立 form_schema、form_field、field_decision、candidate、source_reference。
+- 建立 user_action、validation_issue、task_artifact、task_event。
+- 实现 Schema Version、备份、可回滚迁移、事务和仓储测试。
+- 实现应用任务目录、相对路径、文件复制、Hash 和删除清理。
+- 实现任务历史、分析版本和产物版本查询。
+- 设计旧知识库表的非破坏迁移：停止新业务读写，备份后由独立迁移决定保留或删除。
 
 退出门禁：
 
-- 五类 Golden Files 均产生带来源定位的 Unit。
-- 重复文件不重复解析，更新单文件不影响其他索引。
-- 基础事实查询优先命中 Fact，复杂查询可回退 FTS/Vector。
-- 证件照无文字时不生成虚假 Fact，也不将任务标记为系统错误。
+- 一个任务只能有一个目标表，支持多个 Source ID。
+- Hash 不触发跨任务解析或知识复用。
+- Analysis Version 绑定文件集合、Form Schema 和 Provider Binding。
+- 数据库迁移失败能够回滚，不损坏用户文件。
 
-### 5.6 阶段 5：Flask 鉴权与 LangGraph 智能体
+### 5.4 阶段 3：整份文件上下文准备
 
 任务：
 
-- 实现注册、登录、退出、JWT、撤销和所有权检查。
-- 实现任务创建、分析、状态查询、暂停和恢复 API。
-- 建立百炼 Provider、Mock Provider 和统一错误处理。
-- 实现 Provider Registry、能力声明、健康/认证/结构化输出检查和配置回滚。
-- 为任务记录 Provider、模型和适配器版本，并预留校级 API 的服务令牌与用户委托认证接口。
-- 实现字段语义理解、证据匹配和结构化输出校验。
-- 实现 Confirmed、Inferred、Missing、Conflict 分类。
-- Conflict 返回全部候选，Missing 触发中断，用户提交后恢复。
-- 限制请求只包含当前任务相关 Fact/Unit。
+- 实现 PDF、DOCX、XLSX、TXT 和图片的完整内容适配器。
+- 为每份来源文件保留任务级 Source ID 和位置能力。
+- 实现目标 Excel 完整读取、Form Schema 和不可识别区域。
+- 实现客户端 Context Budget 估算和能力版本。
+- 实现整批准备的原子语义：任一文件失败即阻止分析。
+- 实现不截断、不摘要、不选择相关片段的负向测试。
 
 退出门禁：
 
-- 未授权、越权、过期 Token 测试通过。
-- 非法模型输出不能进入任务结果。
-- 人工介入前后的 State 连续，恢复时不重新分析全部文件。
-- Mock Provider 可稳定跑通集成测试。
-- Mock 与百炼切换不修改 LangGraph 业务节点，失败激活不会覆盖上一个可用配置。
+- 五类来源 Golden Files 的全部预期内容均能被 Provider 输入表示覆盖。
+- 适配器不产生 DocumentUnit、Fact、Embedding 或索引。
+- Form Schema 目标位置稳定且白名单外 Range 被拒绝。
+- 容量超限样本在模型调用前被阻止。
 
-### 5.7 阶段 6：Excel 交付闭环
+### 5.5 阶段 4：Flask 鉴权与直接上下文分析
 
 任务：
 
-- 按 Form Schema 将最终值写入新 Excel。
-- 保留样式、Merge、行列尺寸和公式，不覆盖原件。
-- 执行必填、格式、长度和基础逻辑校验。
-- 生成完成度、证据覆盖率、字段详情和风险报告。
-- 实现本地预览和文件导出。
-- 实现用户确认事实的选择性回写。
-- 实现历史任务完整详情。
+- 实现注册、登录、退出、JWT、撤销和任务所有权。
+- 实现任务创建、容量复核、分析、状态查询、取消和恢复 API。
+- 实现 Provider Registry、Mock/百炼 Provider 和统一错误。
+- 实现上下文、输出、文件数量/大小、MIME 和临时文件能力声明。
+- 实现 Provider 文件准备、取消、删除和清理重试。
+- 建立 LangGraph：文件校验 → 容量复核 → 直接分析 → 输出校验 → 人工暂停 → 报告。
+- 实现 Confirmed、Inferred、Missing、Conflict 和 Source Reference。
+- 为任务记录 Provider、模型、适配器和能力版本。
 
 退出门禁：
 
-- 原始文件 Hash 写入前后不变。
-- 输出文件可被常见 Office 软件打开，关键样式无明显破坏。
-- 校验样本中的预设错误全部进入报告。
-- 回写 Fact 在下一任务中优先命中且来源为 user_confirmed。
+- 未授权、越权和过期 Token 测试通过。
+- 主模型输入包含目标表、Form Schema 和全部来源文件。
+- 任一文件或容量失败时不发生部分模型分析。
+- 非法输出不能进入任务结果。
+- 重试保持 Analysis Version 和文件 Hash 集合不变。
+- Mock 与百炼切换不修改业务 DTO，失败激活保留原配置。
+
+### 5.6 阶段 5：人工审核与 Excel 自动填写
+
+任务：
+
+- 实现 Conflict 候选、Missing 补充和 Inferred 编辑。
+- 实现来源文件、位置和短依据抽屉。
+- 实现全字段审核、已有值覆盖确认和结果冻结。
+- 按 Form Schema 写入新 Excel，保留样式、Merge、尺寸和公式。
+
+退出门禁：
+
+- 原始文件 Hash 不变。
+- 输出可被常见 Office 软件打开，关键样式无明显破坏。
+- 必填 Missing、未处理 Conflict 和已有值覆盖均经过明确人工决策。
+- 模型返回的白名单外 Range 不会进入写入流程。
+
+### 5.7 阶段 6：校验、报告、历史与清理
+
+任务：
+
+- 执行必填、格式、长度、逻辑和写入一致性校验。
+- 生成报告、预览、导出和多产物版本。
+- 实现历史任务详情、输入文件清单、Analysis Version 和 Provider Binding 展示。
+- 实现任务删除说明、输入/产物清理和 Provider 临时文件清理状态。
+- 保证历史任务只复现原任务，不向新任务提供字段答案。
+
+退出门禁：
+
+- 预设校验错误全部进入报告。
+- 历史任务可追溯输入、分析、来源、修改和产物。
+- 新任务不自动读取旧任务字段结果。
+- 任务清理失败有可重试状态，不静默遗留 Provider 临时文件。
 
 ### 5.8 阶段 7：联调、双平台与比赛验收
 
 任务：
 
 - 跑通学生奖学金和教师课程分析两条 E2E。
-- 验证断网、百炼超时、Token 过期、解析失败、写入失败恢复。
-- 执行敏感日志、任意路径、越权和 Provider Key 检查。
-- 构建 Windows 和 macOS 安装包并做冒烟测试。
-- 记录操作次数、耗时、字段准确率、证据覆盖率和风险拦截结果。
-- 准备稳定的离线 Mock 兜底演示模式，但不得冒充真实 AI 调用。
+- 验证断网、百炼超时、Token 过期、文件损坏、容量超限、非法输出和写入失败恢复。
+- 验证任务取消、删除及 Provider 临时文件清理。
+- 执行敏感日志、任意路径、越权和 Provider Secret 检查。
+- 构建 Windows 和 macOS 安装包并冒烟。
+- 记录耗时、字段正确率、来源覆盖率、人工修改率和容量预检一致率。
+- 保留可重复的离线 Mock 演示，但不得冒充真实 AI。
 
 退出门禁：
 
-- 两条核心场景连续演示成功。
+- 两条核心场景可连续重复演示。
 - 安装包无开发环境依赖。
-- 关键失败均有可读提示和恢复路径。
-- PRD、规格、架构、页面和演示口径一致。
+- 全部关键失败有可读原因和恢复路径。
+- PRD、功能清单、规格、架构、页面和演示口径一致。
 
 ## 6. 持续质量要求
 
 ### 6.1 测试
 
-- 每个 Parser、仓储、状态机、校验器和写入器必须有单元测试。
-- IPC、HTTP、Provider 和 LangGraph State 必须有契约测试。
-- Golden Files 变更必须人工确认预期差异。
-- E2E 不直接依赖百炼，默认使用可重复的 Mock Provider；发布前另跑真实 Provider 冒烟。
+- 每个文件适配器、仓储、状态机、容量计算、校验器和写入器有单元测试。
+- IPC、HTTP、DirectAnalysisInput、Provider 和 LangGraph State 有契约测试。
+- Golden Files 变更需要人工确认预期差异。
+- E2E 默认使用可重复的 Mock Provider，发布前运行真实 Provider 冒烟。
+- 增加负向架构测试，防止重新引入 Fact、FTS、Vector、Embedding 或 RAG。
 
 ### 6.2 文档
 
-- 功能范围变化先更新 `MVP功能清单.md` 和 PRD，再更新规格及实现文档。
-- 新接口同步更新共享 DTO、HTTP 契约和 Preload API。
-- 阶段完成后同步 README、架构和验收状态。
+- 范围变化先更新 PRD 和 MVP 功能清单，再更新规格及实现文档。
+- 新接口同步更新 Shared Schema、HTTP 契约和 Preload API。
+- 阶段完成后同步 README、架构、进度和验收状态。
 
 ### 6.3 安全
 
-- 不提交 `.env`、Token、用户真实资料和百炼 Key。
-- 日志和测试快照必须脱敏。
-- 所有文件路径、扩展名、大小和 IPC 参数在信任边界校验。
+- 不提交 `.env`、Token、真实用户资料和 Provider Secret。
+- 日志、测试快照和诊断默认脱敏。
+- 文件路径、扩展名、MIME、大小、目标 Range 和 IPC 参数在信任边界校验。
+- 完整文件上传前必须让用户看到范围和 Provider。
 
 ## 7. 延期时的裁剪顺序
 
-可以降级但不能破坏闭环：
+可以降级：
 
-1. Vector Search 先支持一种本地实现，不做模型切换。
-2. OCR 先支持一种引擎和常见图片格式。
-3. Excel 逻辑区域只覆盖 Golden Files 中的常见结构。
-4. 预览可先使用字段列表和只读网格，不追求 Office 级渲染。
-5. 报告先内置页面展示，不做独立 PDF。
+1. 来源位置先保证文件名 + 页码/Sheet/Range，不做复杂图像区域高亮。
+2. OCR 先支持一种引擎和常见图片格式；无法完整读取时阻止任务。
+3. 目标 Excel 逻辑区域先覆盖 Golden Files 中的常见结构。
+4. 预览先使用字段列表和只读网格。
+5. 报告先内置页面展示，不生成独立 PDF。
 
-不得裁剪：鉴权、证据来源、四类字段状态、人工审核、不覆盖原件、基础校验和单张 Excel 完整闭环。
+不得裁剪：
+
+- 文件清单和隐私告知；
+- 完整或不提交；
+- Context Budget；
+- 四类字段状态和来源；
+- 人工审核；
+- Form Schema 写入白名单；
+- 原件保护；
+- 基础校验和单张 Excel 闭环。
 
 ## 8. 完成定义
 
-MVP 完成必须同时满足：功能清单 29 项功能均有实现或明确的受控降级；PRD 验收通过；规格契约实现一致；Windows 和 macOS 核心链路可运行；学生与教师场景均有可重复演示样本。
+MVP 完成必须同时满足：
+
+- PRD 和 MVP 功能清单验收通过；
+- 规格契约与实现一致；
+- 现行主链路没有资料库、Fact、FTS、Vector、Embedding、RAG 或知识回写；
+- Windows 和 macOS 核心链路可运行；
+- 学生与教师场景均有可重复样本；
+- 容量超限和文件失败不会产生部分成功结果。

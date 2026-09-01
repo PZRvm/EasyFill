@@ -1,49 +1,64 @@
 ---
-title: EasyFill MVP Design Specification
-version: 2.2
+title: EasyFill Direct-Context Form Filling MVP Design Specification
+version: 3.0
 date_created: 2026-08-15
-last_updated: 2026-08-16
+last_updated: 2026-08-31
 owner: EasyFill Team
-tags: [design, mvp, electron, flask, langgraph, local-first]
+tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 ---
 
 # Introduction
 
-本规格将 `MVP功能清单.md` 转换为可实现、可测试的数据契约和工程约束。MVP 只处理一张目标 `.xlsx`，以本地多格式知识库和 Flask 智能体工作流完成可追溯填表闭环。模型能力必须通过可替换 Provider 接入：MVP 实现 Mock 与百炼，后续校级 API 复用相同契约。
+本规格将 [MVP功能清单.md](./MVP功能清单.md) 和 [PRD.md](./PRD.md) 转换为可实现、可测试的数据契约和工程约束。EasyFill MVP 在单个任务中接收一张目标 `.xlsx` 和多份来源文档，将目标表、Form Schema 与全部来源材料放入同一个模型上下文，由模型直接联合分析字段结果；用户审核后，客户端将结果写入新的 Excel 文件。
+
+来源文档不经过 DocumentUnit、Fact Store、FTS、Vector、Embedding 或 RAG。任何内容适配都只能服务于当前任务的完整文件读取，不得形成可跨任务复用的知识资产。
 
 ## 1. Purpose & Scope
 
 ### 1.1 范围内
 
-- EasyFill 用户注册、登录、JWT 鉴权和数据隔离。
-- PDF、Word、Excel、TXT、图片的本地导入、增量解析和索引。
-- DocumentUnit、Fact Store、SQLite FTS、Vector Search。
-- 单张目标 `.xlsx` 的 Form Schema 构建、字段理解和填写。
-- LangGraph 状态管理、证据匹配、四类字段状态和 Human-in-the-loop。
-- Excel 校验、报告、导出、历史追溯和确认事实回写。
-- Provider Registry、Mock/百炼 Provider、能力检查、服务端配置切换、统一错误和任务 Provider 版本记录。
+- EasyFill 用户注册、登录、JWT 鉴权和任务隔离。
+- 单张目标 `.xlsx` 与多份 PDF、DOCX、XLSX、TXT、图片来源文件。
+- 本地任务文件管理、文件 Hash、完整读取和任务级来源标识。
+- 目标 Excel 完整读取、Form Schema 和写入白名单。
+- Provider 能力读取、上下文预算估算、容量复核和整批提交。
+- Flask/LangGraph 任务编排和任务级直接上下文分析。
+- 结构化模型输出、来源引用和四类字段状态。
+- Human-in-the-loop、Excel 写入、校验、报告、导出和历史版本。
+- Provider Registry、Mock/百炼 Provider、校级 Provider 扩展接口和统一错误。
 
 ### 1.2 范围外
 
-- 目标 DOCX/PDF 填写、Markdown 内容生成、规则引擎、独立证件照填充。
-- 多表并行、高级证据适用性推理、最小补全规划、多智能体和无审核全自动提交。
+- 独立资料库、个人知识库或跨任务字段记忆。
+- DocumentUnit、Fact、FTS、Vector、Embedding、RAG 和知识回写。
+- 上下文超限后的自动截断、摘要、抽样、证据包或多轮降级分析。
+- 目标 DOCX/PDF、多张目标表并行、规则引擎、多智能体和无人工审核自动提交。
+
+### 1.3 强制处理语义
+
+一个分析版本必须满足以下二选一条件：
+
+1. 目标表、Form Schema 和全部已选择来源文件完整进入同一个模型请求或逻辑等价的 Provider 会话；
+2. 在模型调用前失败，并向用户返回具体文件或容量错误。
+
+系统不得产生“部分材料已分析”的成功结果。
 
 ## 2. Definitions
 
-| 术语 | 定义 |
-|---|---|
-| DocumentUnit | 从原始文件结构中重建的最小可检索语义单元 |
-| Fact | 带类型、值、状态和来源定位的结构化事实 |
-| Form Schema | 目标 Excel 的字段、位置、类型和约束描述 |
-| Evidence | 支持候选字段值的 Fact 或 DocumentUnit 引用 |
-| FTS | SQLite Full-Text Search，本地全文检索 |
-| Vector Search | 基于本地向量索引的语义检索 |
-| Human-in-the-loop | 工作流暂停并等待用户处理后，从原状态继续 |
-| Provider | 对百炼或学校 AI 服务进行封装的模型服务适配器 |
-| Provider Registry | 负责加载、检查、激活、回滚和查询 Provider 的服务端注册中心 |
-| Provider Auth Adapter | 将 API Key、服务令牌或校园用户委托令牌转换为 Provider 调用凭据的适配器 |
-| Provider Descriptor | 可安全返回客户端的 Provider 名称、模型、能力和状态描述，不包含 Secret |
-| Provider Binding | 创建任务时固定的 Provider ID、模型 ID 和适配器版本 |
+| 术语                  | 定义                                                                         |
+| --------------------- | ---------------------------------------------------------------------------- |
+| Target Workbook       | 当前任务唯一需要填写的 `.xlsx` 文件                                          |
+| Source File           | 用户为当前任务选择、用于提供填写信息的文档                                   |
+| Task File             | Target Workbook 或 Source File 的统称，只属于一个任务                        |
+| Whole-file Adaptation | 将整份文件转换为 Provider 可读取形式的技术过程，不抽取业务事实、不建立索引   |
+| Form Schema           | 目标字段、位置、类型和约束的结构化描述，同时作为写入白名单                   |
+| Source Reference      | 模型结果指向当前任务来源文件及页码、Sheet/Range、段落等位置的引用            |
+| Direct Context        | 同时包含目标表、Form Schema、全部来源文件和输出 Schema 的主分析上下文        |
+| Context Budget        | Provider 上限、预计输入、预留输出和安全余量的容量计算结果                    |
+| Human-in-the-loop     | 工作流等待用户处理风险字段并从任务状态继续                                   |
+| Provider              | 百炼、学校 AI 服务或 Mock 模型的统一适配器                                   |
+| Provider Binding      | 任务创建时固定的 Provider ID、模型 ID 和适配器版本                           |
+| Analysis Version      | 由特定文件集合、Form Schema、Provider Binding 和模型结果组成的不可变分析版本 |
 
 ## 3. Requirements, Constraints & Guidelines
 
@@ -51,329 +66,460 @@ tags: [design, mvp, electron, flask, langgraph, local-first]
 
 - **AUTH-001**：服务端必须支持注册、登录、退出和 JWT 校验。
 - **AUTH-002**：除注册、登录和健康检查外的业务 API 必须鉴权。
-- **AUTH-003**：服务端数据查询必须按 `user_id` 限定。
+- **AUTH-003**：所有远程任务读取和变更必须校验 `task.user_id == token.sub`。
 - **TSK-001**：每个任务必须且只能关联一张目标 `.xlsx`。
-- **TSK-002**：任务必须持久化状态、字段、证据、用户操作、校验和产物引用。
-- **TSK-003**：失败任务必须保留可重试状态，不得破坏原文件。
+- **TSK-002**：每个任务在分析前必须至少关联一份来源文件。
+- **TSK-003**：任务必须持久化状态、文件清单、Form Schema、字段结果、用户操作、校验和产物版本。
+- **TSK-004**：文件集合、目标表或 Form Schema 改变时必须创建新的 Analysis Version。
+- **TSK-005**：失败和取消不得破坏原始目标文件、任务草稿或已经确认的审核版本。
 
-### 3.2 本地资料与解析
+### 3.2 任务文件
 
-- **LIB-001**：客户端必须支持 PDF、DOCX、XLSX、TXT 和常见图片格式。
-- **LIB-002**：资料可以不属于任何资料组。
-- **PAR-001**：导入必须计算内容 Hash；同 Hash 必须复用解析结果。
-- **PAR-002**：变化文件只能重建自身派生数据。
-- **PAR-003**：所有格式必须转换为 DocumentUnit，并保留源位置。
-- **PAR-004**：Word 优先按章节、段落、列表和表格拆分。
-- **PAR-005**：Excel 资料必须保留二维结构、合并区域、逻辑区域和常见两级表头。
-- **PAR-006**：PDF 必须保留页码和 Block；扫描 PDF 与图片通过 OCR。
-- **PAR-007**：只有过长结构单元允许二次语义 Chunk。
+- **FIL-001**：客户端必须支持 PDF、DOCX、XLSX、TXT 和配置允许的图片格式作为来源文件。
+- **FIL-002**：所有任务文件必须计算内容 Hash，用于完整性、重复提示和历史追溯。
+- **FIL-003**：Hash 只能用于任务文件管理，不得触发跨任务解析结果或知识复用。
+- **FIL-004**：任一文件损坏、加密、为空或不受支持时，整个分析版本必须在模型调用前失败。
+- **FIL-005**：同一任务的重复文件必须提示，但是否移除由用户决定。
+- **FIL-006**：本地绝对路径不得发送到 Flask 或 Provider。
 
-### 3.3 知识索引
+### 3.3 整份文件适配
 
-- **KNO-001**：本地知识库必须包含 Fact Store、SQLite FTS 和 Vector Index。
-- **KNO-002**：检索顺序必须为 Fact → FTS → Vector。
-- **KNO-003**：每条 Fact 必须关联来源 Unit 或 `user_confirmed` 任务来源。
-- **KNO-004**：冲突事实不得静默覆盖。
-- **KNO-005**：用户确认事实回写必须逐项可取消。
+- **ADP-001**：适配结果必须覆盖文件全部可读业务内容。
+- **ADP-002**：PDF 必须覆盖全部可读页面；扫描页面使用视觉输入或完整 OCR。
+- **ADP-003**：DOCX 必须覆盖正文、表格和可读取的内嵌内容。
+- **ADP-004**：XLSX 来源文件必须覆盖全部可见 Sheet、Cell 值和理解表头所需的结构关系。
+- **ADP-005**：TXT 必须提供完整文本；图片必须提供原始视觉输入或完整 OCR。
+- **ADP-006**：每份来源文件必须获得任务内稳定、不可跨任务复用的 `source_id`。
+- **ADP-007**：适配不得输出或持久化 DocumentUnit、Fact、语义 Chunk、Embedding 或检索索引。
+- **ADP-008**：系统不得根据相关性判断省略内容。
 
-### 3.4 表单与智能体
+### 3.4 目标表与 Form Schema
 
-- **FRM-001**：目标文件仅允许 `.xlsx`，并构建统一 Form Schema。
-- **FRM-002**：已有值默认不得覆盖。
-- **FRM-003**：字段理解必须输出语义类型、数据类型、必填性和适用约束。
-- **AGT-001**：Flask 必须使用 LangGraph 表达可暂停、可恢复的工作流。
-- **AGT-002**：每个候选必须同时返回值和 Evidence。
-- **AGT-003**：每个字段必须属于 Confirmed、Inferred、Missing 或 Conflict。
-- **AGT-004**：Missing、Conflict、Inferred 必须进入人工处理或审核。
-- **AGT-005**：模型输出必须通过 JSON Schema/Pydantic 等运行时校验。
-- **AGT-006**：客户端只发送当前任务相关的 Form Schema、Fact 和 DocumentUnit。
+- **FRM-001**：目标文件只能为 `.xlsx`。
+- **FRM-002**：目标读取必须覆盖全部相关 Sheet、Cell、Merge Range、已有值、公式和相邻关系。
+- **FRM-003**：系统必须生成包含字段 ID、标签、目标位置、数据类型和约束的 Form Schema。
+- **FRM-004**：Form Schema 中的 Sheet/Range 集合是唯一可写白名单。
+- **FRM-005**：已有值默认不得覆盖，只有用户显式确认后才可写入。
+- **FRM-006**：不能安全识别的区域必须进入 `unrecognizedRegions`，不得猜测目标位置。
 
-### 3.5 写入、校验和产物
+### 3.5 上下文预算与提交
 
-- **FIL-001**：写入必须尽量保留原样式、合并单元格、尺寸和公式。
-- **FIL-002**：输出必须写入新文件，禁止覆盖原文件。
-- **VAL-001**：必须执行必填、格式、长度和基础逻辑校验。
-- **RPT-001**：必须生成任务级统计和字段级证据报告。
-- **HIS-001**：历史任务必须可追溯原始候选、最终值、来源、推断、修改和冲突处理。
+- **CTX-001**：Provider 必须声明模型上下文上限、最大输出量、输入格式和文件限制。
+- **CTX-002**：客户端和 Flask 必须使用同一 Provider 能力版本计算或复核 Context Budget。
+- **CTX-003**：预算必须包含任务指令、目标表、Form Schema、全部来源文件、输出预留和安全余量。
+- **CTX-004**：只有 `estimatedInput + reservedOutput + safetyMargin <= providerLimit` 时才允许分析。
+- **CTX-005**：系统不得为通过预算而截断、摘要、抽样、只发部分页面/Sheet 或回退为检索。
+- **CTX-006**：预检通过但 Provider 拒绝时必须返回统一容量错误，且不得改用部分文件重试。
+- **CTX-007**：结构化输出修复和普通重试必须继续携带同一完整文件集合。
 
-### 3.6 安全与平台
+### 3.6 直接上下文分析
+
+- **ANL-001**：主分析输入必须包含目标表完整表示、Form Schema、全部来源文件和输出 Schema。
+- **ANL-002**：模型必须在任务级上下文中直接理解字段、比较来源和生成候选值。
+- **ANL-003**：主工作流不得包含 Fact 抽取、知识检索、Embedding 或向量召回节点。
+- **ANL-004**：模型输出必须经过 JSON Schema、Pydantic 或等价运行时校验。
+- **ANL-005**：未知字段、白名单外位置、非法状态和非法数据类型不得进入审核或写入。
+- **ANL-006**：每个非空 `Confirmed` 值必须至少包含一个 Source Reference。
+- **ANL-007**：模型中间判断不得保存为跨任务用户知识。
+
+### 3.7 状态与人工审核
+
+- **DEC-001**：字段状态只能为 `Confirmed`、`Inferred`、`Missing` 或 `Conflict`。
+- **DEC-002**：Conflict 必须返回全部候选及各自来源，不得静默决胜。
+- **DEC-003**：Inferred 必须标明为计算、归纳或生成，并进入人工审核。
+- **DEC-004**：Missing 必须允许用户补充或明确留空。
+- **DEC-005**：用户输入和修改只写入当前任务，不得自动用于新任务。人工输入值单条不超过 2000 字符，单次审核提交决策不超过 500 条。
+- **DEC-006**：确认写入前必须提供全字段审核。
+
+### 3.8 写入、校验和产物
+
+- **OUT-001**：写入必须只使用 Form Schema 白名单中的目标位置。
+- **OUT-002**：输出必须写入新文件，禁止覆盖原件。
+- **OUT-003**：写入必须尽量保留样式、Merge Range、行列尺寸和公式。
+- **VAL-001**：必须执行必填、格式、长度、基础逻辑和写入一致性校验。
+- **RPT-001**：报告必须包含任务级统计、字段级来源、用户操作、Provider 和版本信息。
+- **HIS-001**：历史任务必须可追溯文件清单、分析结果、来源、用户修改、校验和产物。
+- **HIS-002**：历史任务不得自动成为新任务的输入来源。
+
+### 3.9 安全与数据生命周期
 
 - **SEC-001**：Electron 必须启用 `contextIsolation` 和 sandbox，禁用 Renderer Node 集成。
-- **SEC-002**：所有系统能力只能通过类型化 Preload API 暴露。
-- **SEC-003**：Token、密码、Provider 密钥和敏感正文不得写入普通日志。
-- **SEC-004**：后端不得将客户端资料持久化为跨任务知识库。
+- **SEC-002**：系统能力只能通过类型化 Preload API 暴露。
+- **SEC-003**：所有 IPC、HTTP 和模型输出边界必须执行运行时校验。
+- **SEC-004**：分析前必须向用户展示将发送的文件清单和当前 Provider。
+- **SEC-005**：Token、密码、Provider Secret、完整正文和完整敏感字段不得进入普通日志。
+- **SEC-006**：服务端和 Provider 临时文件区不得形成跨任务资料库。
+- **SEC-007**：任务结束、取消、过期或删除后，必须按能力和保留策略清理临时 Provider 文件。
 - **PLT-001**：MVP 支持 Windows 和 macOS。
-- **PLT-002**：Provider 接口必须允许百炼整体替换为学校 AI 服务。
 
-### 3.7 多方 AI Provider
+### 3.10 Provider
 
 - **PRV-001**：MVP 必须实现 Provider Registry、Mock Provider 和百炼 Provider。
-- **PRV-002**：Provider 必须声明结构化输出、文本、图片/文件、流式、上下文限制和认证方式等能力。
-- **PRV-003**：Provider 激活前必须通过配置、健康、认证和结构化输出检查。
-- **PRV-004**：任务必须固定记录 `provider_id`、`model_id` 和 `adapter_version`，进行中任务不得随默认 Provider 静默迁移。
-- **PRV-005**：Provider 错误必须映射为统一 EasyFill 错误，业务层不得解析供应商专有错误。
-- **PRV-006**：Provider Auth Adapter 必须支持 `api_key`，并预留 `service_token` 与 `delegated_user_token`。
-- **PRV-007**：校级用户委托认证不得保存校园密码；令牌仅可加密保存于服务端会话存储。
-- **PRV-008**：MVP 必须通过 Flask CLI 提供 `list`、`validate`、`activate` 和 `status` 操作，不提供 Web 管理后台。
-- **PRV-009**：普通客户端只能读取脱敏 Provider Descriptor，不得读取或修改服务地址、Secret 和认证令牌。
-- **PRV-010**：Provider 激活失败必须保持上一个可用配置，成功激活和回滚均必须生成审计记录。
-- **PRV-011**：Provider 切换只影响新任务；原 Provider 不可用时，进行中任务必须显式失败或由管理员显式迁移。
-- **PRV-012**：所有 Provider 必须执行相同的数据最小化、证据追溯和人工审核要求。
+- **PRV-002**：Provider 必须声明结构化输出、文本、图片、文件、上下文、输出、超时和临时文件能力。
+- **PRV-003**：激活前必须通过配置、健康、认证、结构化输出和多文件上下文能力检查。
+- **PRV-004**：任务必须固定 `provider_id`、`model_id` 和 `adapter_version`。
+- **PRV-005**：Provider 切换只影响新任务，进行中任务不得静默迁移。
+- **PRV-006**：Provider 专有错误必须映射为统一 EasyFill 错误。
+- **PRV-007**：Provider Auth Adapter 必须支持 `api_key`，并预留 `service_token` 和 `delegated_user_token`。
+- **PRV-008**：校级用户委托认证不得采集或保存校园密码。
+- **PRV-009**：MVP 使用 Flask CLI 管理 Provider，不提供普通用户 Web 管理能力。
+- **PRV-010**：激活失败必须保留上一个可用配置并产生脱敏审计记录。
 
 ## 4. Interfaces & Data Contracts
 
 ### 4.1 Process Boundaries
 
-| 组件 | 输入 | 输出 | 持久化职责 |
-|---|---|---|---|
-| Renderer | 用户操作、Preload DTO | 页面状态、审核结果 | 无直接文件/数据库访问 |
-| Main/Local Services | 文件、数据库、解析、检索命令 | Unit、Fact、Form Schema、文件产物 | 本地知识库和任务产物 |
-| Flask API | 鉴权请求、任务相关上下文 | 工作流状态、字段决策、报告数据 | 用户与最小任务协调数据 |
-| LLM Provider | 脱敏后的结构化上下文 | 结构化模型结果 | 不作为知识库 |
+| 组件                | 输入                           | 输出                                  | 持久化职责                       |
+| ------------------- | ------------------------------ | ------------------------------------- | -------------------------------- |
+| Renderer            | 用户操作、Preload DTO          | 页面状态、审核输入                    | 不直接访问文件、数据库或 Flask   |
+| Main/Local Services | 用户选择文件、任务命令         | TaskFile、Form Schema、字段结果、产物 | 本地任务及文件版本               |
+| Flask API           | 鉴权、完整任务上下文、审核结果 | 远程状态、模型字段决策、统一错误      | 用户、任务绑定和最小检查点       |
+| LLM Provider        | 完整任务上下文和输出 Schema    | 结构化字段结果                        | 仅允许受控临时文件，不作为知识库 |
 
-### 4.2 DocumentUnit
+### 4.2 Task File
 
 ```ts
-type UnitType =
-  | 'section' | 'paragraph' | 'list_item' | 'key_value'
-  | 'table' | 'table_row' | 'text_block' | 'semantic_chunk'
+type TaskFileRole = "target_workbook" | "source";
+type TaskFileStatus = "pending" | "reading" | "ready" | "failed";
 
-interface DocumentUnit {
-  id: string
-  fileId: string
-  unitType: UnitType
-  title?: string
-  content: string
-  source: {
-    sheet?: string
-    range?: string
-    page?: number
-    bbox?: [number, number, number, number]
-    section?: string
-    paragraph?: number
-    table?: number
-    block?: number
-  }
-  metadata: Record<string, unknown>
-  embeddingId?: string
+interface TaskFile {
+  id: string;
+  taskId: string;
+  role: TaskFileRole;
+  sourceId?: string;
+  fileName: string;
+  extension: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentHash: string;
+  status: TaskFileStatus;
+  adapterId?: string;
+  adapterVersion?: string;
+  estimatedInputUnits?: number;
+  error?: EasyFillError;
+}
+
+interface StoredTaskFile extends TaskFile {
+  localRef: string;
 }
 ```
 
-### 4.3 Fact
+`TaskFile` 是 Main、Preload、Renderer 和 HTTP 共用的公开 DTO，不包含路径引用。`StoredTaskFile.localRef`
+只能在 Main 和本地持久层使用，禁止进入 Preload 输出和 HTTP DTO；即使它是应用管理目录中的相对引用，
+Renderer 也不得读取或提交该字段。
+
+### 4.3 Source Reference
 
 ```ts
-interface Fact {
-  id: string
-  factType: string
-  value: string
-  normalizedValue?: string
-  status: 'Extracted' | 'Confirmed'
-  sourceUnitId?: string
-  sourceTaskId?: string
-  sourceKind: 'document_unit' | 'user_confirmed'
-  confirmedByUser: boolean
-  updatedAt: string
+interface SourceLocation {
+  page?: number;
+  sheet?: string;
+  range?: string;
+  section?: string;
+  paragraph?: number;
+  lineStart?: number;
+  lineEnd?: number;
+  bbox?: [number, number, number, number];
+}
+
+interface SourceReference {
+  sourceId: string;
+  fileName: string;
+  location?: SourceLocation;
+  excerpt?: string;
 }
 ```
+
+`excerpt` 只保存支持用户审核所需的最短文本，不得替代完整任务输入。
 
 ### 4.4 Form Schema
 
 ```ts
 interface FormField {
-  id: string
-  label: string
-  semanticType?: string
-  sheet: string
-  targetRange: string
-  dataType: 'string' | 'number' | 'date' | 'boolean'
-  required: boolean
-  maxLength?: number
-  format?: string
-  existingValue?: string
-  generative: boolean
+  id: string;
+  label: string;
+  semanticType?: string;
+  sheet: string;
+  targetRange: string;
+  dataType: "string" | "number" | "date" | "boolean";
+  required: boolean;
+  maxLength?: number;
+  format?: string;
+  existingValue?: string;
+  generative: boolean;
 }
 
 interface FormSchema {
-  taskId: string
-  workbookName: string
-  fields: FormField[]
-  unrecognizedRegions: Array<{ sheet: string; range: string; reason: string }>
+  taskId: string;
+  workbookName: string;
+  fields: FormField[];
+  unrecognizedRegions: Array<{
+    sheet: string;
+    range: string;
+    reason: string;
+  }>;
 }
 ```
 
-### 4.5 Evidence and Field Decision
+### 4.5 Context Budget
 
 ```ts
-type FieldStatus = 'Confirmed' | 'Inferred' | 'Missing' | 'Conflict'
+type ContextBudgetStatus = "checking" | "fits" | "exceeded" | "unknown";
 
-interface EvidenceRef {
-  kind: 'fact' | 'document_unit' | 'user_input'
-  refId: string
-  fileName?: string
-  location?: string
-  excerpt?: string
+interface ContextBudget {
+  providerId: string;
+  modelId: string;
+  capabilityVersion: string;
+  providerLimit: number;
+  estimatedInput: number;
+  reservedOutput: number;
+  safetyMargin: number;
+  estimatedTotal: number;
+  status: ContextBudgetStatus;
+  checkedAt: string;
+  blockingReasons: string[];
+}
+```
+
+所有数值使用 Provider 明确声明的同一计量单位；单位不是 Token 时，Descriptor 必须同时返回 `contextUnit`。
+
+### 4.6 Direct Analysis Input
+
+```ts
+type ContentTransport = "native_file" | "full_text" | "full_workbook" | "image";
+
+interface WholeFileInput {
+  taskFileId: string;
+  sourceId?: string;
+  fileName: string;
+  mimeType: string;
+  contentTransport: ContentTransport;
+  contentRef: string;
+  contentHash: string;
+}
+
+interface DirectAnalysisInput {
+  taskId: string;
+  analysisVersion: number;
+  target: WholeFileInput;
+  sources: WholeFileInput[];
+  formSchema: FormSchema;
+  contextBudget: ContextBudget;
+  outputSchemaVersion: string;
+}
+```
+
+`contentRef` 可以是当前请求中的 multipart 标识、服务端临时对象或 Provider 临时文件 ID；不得是客户端绝对路径，也不得跨任务复用。
+
+### 4.7 Field Decision
+
+```ts
+type FieldStatus = "Confirmed" | "Inferred" | "Missing" | "Conflict";
+
+interface FieldCandidate {
+  value: string;
+  sources: SourceReference[];
 }
 
 interface FieldDecision {
-  fieldId: string
-  status: FieldStatus
-  candidates: Array<{
-    value: string
-    evidence: EvidenceRef[]
-    confidence?: number
-  }>
-  finalValue?: string
-  selectedCandidateIndex?: number
-  userModified: boolean
-  requiresReview: boolean
+  fieldId: string;
+  proposedValue?: string;
+  status: FieldStatus;
+  sources: SourceReference[];
+  alternatives: FieldCandidate[];
+  reason?: string;
+  finalValue?: string;
+  selectedAlternativeIndex?: number;
+  userModified: boolean;
+  requiresReview: boolean;
 }
 ```
 
-### 4.6 Task State
+### 4.8 Task State
 
 ```ts
 type TaskStatus =
-  | 'pending_analysis' | 'analyzing' | 'retrieving'
-  | 'awaiting_user_input' | 'awaiting_confirmation'
-  | 'filling' | 'validating' | 'completed' | 'failed'
+  | "draft"
+  | "preparing_files"
+  | "checking_context"
+  | "analyzing"
+  | "awaiting_user_input"
+  | "awaiting_confirmation"
+  | "filling"
+  | "validating"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+interface ProviderBinding {
+  providerId: string;
+  modelId: string;
+  adapterVersion: string;
+  capabilityVersion: string;
+}
 
 interface FillTaskState {
-  taskId: string
-  userId: string
-  status: TaskStatus
-  providerBinding: {
-    providerId: string
-    modelId: string
-    adapterVersion: string
-  }
-  formSchema?: FormSchema
-  decisions: FieldDecision[]
-  validationIssues: ValidationIssue[]
-  originalFileRef: string
-  outputFileRef?: string
-  reportRef?: string
-  error?: { code: string; message: string; retryable: boolean }
+  taskId: string;
+  userId: string;
+  name: string;
+  status: TaskStatus;
+  analysisVersion: number;
+  providerBinding: ProviderBinding;
+  targetFile?: TaskFile;
+  sourceFiles: TaskFile[];
+  formSchema?: FormSchema;
+  contextBudget?: ContextBudget;
+  decisions: FieldDecision[];
+  validationIssues: ValidationIssue[];
+  outputFileRef?: string;
+  reportRef?: string;
+  error?: EasyFillError;
 }
 ```
 
-### 4.7 Validation Report
+### 4.9 Validation Report
 
 ```ts
 interface ValidationIssue {
-  fieldId?: string
-  type: 'required' | 'format' | 'length' | 'logic'
-  severity: 'warning' | 'error'
-  message: string
+  fieldId?: string;
+  type: "required" | "format" | "length" | "logic" | "write_consistency";
+  severity: "warning" | "error";
+  message: string;
 }
 
 interface FillReport {
-  taskId: string
-  recognized: number
-  confirmed: number
-  userConfirmed: number
-  inferred: number
-  missing: number
-  risks: number
-  completionRate: number
-  evidenceCoverageRate: number
-  fields: FieldDecision[]
-  issues: ValidationIssue[]
+  taskId: string;
+  analysisVersion: number;
+  recognized: number;
+  suggested: number;
+  userModified: number;
+  inferred: number;
+  missing: number;
+  conflicts: number;
+  risks: number;
+  completionRate: number;
+  sourceCoverageRate: number;
+  sourceFiles: Array<Pick<TaskFile, "sourceId" | "fileName" | "contentHash">>;
+  fields: FieldDecision[];
+  issues: ValidationIssue[];
+  providerBinding: ProviderBinding;
 }
 ```
 
-### 4.8 HTTP API Surface
+### 4.10 HTTP API Surface
 
-| Method | Path | 说明 |
-|---|---|---|
-| POST | `/api/auth/register` | 注册 |
-| POST | `/api/auth/login` | 登录并签发 Token |
-| POST | `/api/auth/logout` | 当前会话失效 |
-| GET | `/api/health` | 健康检查 |
-| POST | `/api/tasks` | 创建远程工作流任务 |
-| POST | `/api/tasks/{id}/analyze` | 提交 Form Schema 和任务上下文 |
-| GET | `/api/tasks/{id}` | 获取状态 |
-| POST | `/api/tasks/{id}/resume` | 提交用户处理结果并恢复工作流 |
-| POST | `/api/tasks/{id}/validate` | 执行智能校验编排 |
-| GET | `/api/provider/status` | 返回当前 Provider 的脱敏描述、能力和健康状态 |
+| Method | Path                             | 说明                                   |
+| ------ | -------------------------------- | -------------------------------------- |
+| POST   | `/api/auth/register`             | 注册                                   |
+| POST   | `/api/auth/login`                | 登录并签发 Token                       |
+| POST   | `/api/auth/logout`               | 当前会话失效                           |
+| GET    | `/api/health`                    | 健康检查                               |
+| POST   | `/api/tasks`                     | 创建远程任务并固定 Provider Binding    |
+| POST   | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget          |
+| POST   | `/api/tasks/{id}/analyze`        | 提交目标表、Form Schema 和全部来源文件 |
+| GET    | `/api/tasks/{id}`                | 获取远程状态和字段结果                 |
+| POST   | `/api/tasks/{id}/resume`         | 提交用户处理结果并恢复工作流           |
+| POST   | `/api/tasks/{id}/validate`       | 编排校验并返回报告数据                 |
+| POST   | `/api/tasks/{id}/cancel`         | 取消远程调用并触发临时文件清理         |
+| GET    | `/api/provider/status`           | 返回脱敏 Provider Descriptor           |
 
-所有任务接口必须验证 Token、`user_id` 所有权和 DTO Schema。
+`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。
 
-### 4.9 Preload API Surface
+### 4.11 Preload API Surface
 
 ```ts
 interface EasyFillAPI {
-  auth: { getSession(): Promise<Session | null>; clearSession(): Promise<void> }
-  library: {
-    importFiles(): Promise<LocalFile[]>
-    listFiles(): Promise<LocalFile[]>
-    deleteFile(id: string): Promise<void>
-    reparseFile(id: string): Promise<void>
-    getFileDetail(id: string): Promise<FileDetail>
-  }
+  system: {
+    checkStartup(): Promise<StartupStatus>;
+    getDiagnostics(): Promise<Diagnostics>;
+    exportDiagnostics(): Promise<string>;
+    copyText(value: string): Promise<void>;
+  };
+  auth: {
+    register(input: RegisterInput): Promise<Session>;
+    login(input: LoginInput): Promise<Session>;
+    logout(): Promise<void>;
+    getSession(): Promise<Session | null>;
+    clearSession(): Promise<void>;
+  };
   tasks: {
-    create(input: CreateTaskInput): Promise<FillTaskState>
-    list(): Promise<FillTaskState[]>
-    get(id: string): Promise<FillTaskState>
-    submitReview(id: string, input: ReviewInput): Promise<FillTaskState>
-    export(id: string): Promise<string>
-  }
-  settings: { get(): Promise<AppSettings>; update(input: AppSettings): Promise<void> }
-  provider: { getStatus(): Promise<ProviderDescriptor> }
+    createDraft(input: CreateTaskInput): Promise<FillTaskState>;
+    list(): Promise<FillTaskState[]>;
+    get(id: string): Promise<FillTaskState>;
+    setTargetFile(id: string): Promise<TaskFile>;
+    addSourceFiles(id: string): Promise<TaskFile[]>;
+    removeTaskFile(id: string, taskFileId: string): Promise<void>;
+    prepareFiles(id: string): Promise<FillTaskState>;
+    checkCapacity(id: string): Promise<ContextBudget>;
+    analyze(id: string): Promise<FillTaskState>;
+    cancel(id: string): Promise<FillTaskState>;
+    retry(id: string): Promise<FillTaskState>;
+    submitReview(id: string, input: ReviewInput): Promise<FillTaskState>;
+    confirm(id: string): Promise<FillTaskState>;
+    reopenReview(id: string): Promise<FillTaskState>;
+    export(id: string, artifactId: string): Promise<string>;
+    delete(id: string): Promise<void>;
+  };
+  settings: {
+    get(): Promise<AppSettings>;
+    update(input: AppSettings): Promise<void>;
+  };
+  provider: {
+    getStatus(): Promise<ProviderDescriptor>;
+  };
 }
 ```
 
-### 4.10 AI Provider Contract
+### 4.12 AI Provider Contract
 
 ```ts
 interface ProviderCapabilities {
-  structuredOutput: boolean
-  textInput: boolean
-  imageInput: boolean
-  fileInput: boolean
-  streaming: boolean
-  maxContextTokens?: number
-  authModes: Array<'api_key' | 'service_token' | 'delegated_user_token'>
+  structuredOutput: boolean;
+  textInput: boolean;
+  imageInput: boolean;
+  nativeFileInput: boolean;
+  supportedMimeTypes: string[];
+  maxFilesPerRequest?: number;
+  maxFileBytes?: number;
+  maxContext: number;
+  maxOutput: number;
+  contextUnit: "token" | "provider_unit";
+  supportsCancellation: boolean;
+  supportsTemporaryFileDelete: boolean;
+  authModes: Array<"api_key" | "service_token" | "delegated_user_token">;
 }
 
 interface ProviderDescriptor {
-  providerId: string
-  displayName: string
-  adapterVersion: string
-  modelId: string
-  capabilities: ProviderCapabilities
-  health: 'unknown' | 'healthy' | 'degraded' | 'unavailable'
-  authStatus: 'unknown' | 'valid' | 'expired' | 'invalid'
-  checkedAt?: string
+  providerId: string;
+  displayName: string;
+  adapterVersion: string;
+  capabilityVersion: string;
+  modelId: string;
+  capabilities: ProviderCapabilities;
+  health: "unknown" | "healthy" | "degraded" | "unavailable";
+  authStatus: "unknown" | "valid" | "expired" | "invalid";
+  checkedAt?: string;
 }
 
 interface ProviderCheckResult {
-  providerId: string
-  configValid: boolean
-  health: ProviderDescriptor['health']
-  authStatus: ProviderDescriptor['authStatus']
-  structuredOutputValid: boolean
-  checkedAt: string
-  error?: {
-    code: ProviderErrorCode
-    message: string
-    retryable: boolean
-  }
+  providerId: string;
+  configValid: boolean;
+  health: ProviderDescriptor["health"];
+  authStatus: ProviderDescriptor["authStatus"];
+  structuredOutputValid: boolean;
+  directContextValid: boolean;
+  checkedAt: string;
+  error?: EasyFillError;
 }
 
-type ProviderErrorCode =
-  | 'PROVIDER_NOT_CONFIGURED'
-  | 'PROVIDER_CONFIG_INVALID'
-  | 'PROVIDER_UNAVAILABLE'
-  | 'PROVIDER_AUTH_FAILED'
-  | 'PROVIDER_AUTH_EXPIRED'
-  | 'PROVIDER_RATE_LIMITED'
-  | 'PROVIDER_TIMEOUT'
-  | 'PROVIDER_CAPABILITY_UNSUPPORTED'
-  | 'PROVIDER_INVALID_OUTPUT'
-  | 'PROVIDER_TASK_BINDING_UNAVAILABLE'
+interface ProviderFileRef {
+  providerFileId: string;
+  taskId: string;
+  analysisVersion: number;
+  contentHash: string;
+  expiresAt?: string;
+}
 ```
-
-Provider 统一操作：
 
 ```python
 class LLMProvider(Protocol):
@@ -382,6 +528,8 @@ class LLMProvider(Protocol):
     def health_check(self) -> ProviderCheckResult: ...
     def auth_check(self) -> ProviderCheckResult: ...
     def structured_output_check(self) -> ProviderCheckResult: ...
+    def direct_context_check(self) -> ProviderCheckResult: ...
+    def prepare_file(self, file_input: WholeFileInput) -> ProviderFileRef: ...
     def structured_generate(
         self,
         *,
@@ -390,177 +538,164 @@ class LLMProvider(Protocol):
         response_schema: type[BaseModel],
     ) -> BaseModel: ...
     def cancel(self, request_id: str) -> None: ...
+    def delete_temporary_file(self, file_id: str) -> None: ...
 ```
 
-配置激活流程必须为 `validate_config → health_check → auth_check → structured_output_check → activate`。Provider 配置由 Flask 管理端维护，Renderer 只读取脱敏后的 `ProviderDescriptor`。
+激活流程必须为：
 
-MVP 不提供 Provider Web 管理 API，使用 `flask provider list|validate|activate|status` 管理命令。管理命令不得回显明文 Secret。未来校级 API 的用户委托授权接口必须在学校认证协议确认后单独定义，不得复用 EasyFill 密码登录接口。
-
-#### 4.10.1 Provider 服务端配置
-
-```ts
-interface ProviderConfig {
-  providerId: string
-  adapterVersion: string
-  modelId: string
-  baseUrl?: string
-  authMode: 'api_key' | 'service_token' | 'delegated_user_token'
-  secretRef?: string
-  timeoutMs: number
-  maxRetries: number
-  enabled: boolean
-}
+```text
+validate_config
+→ health_check
+→ auth_check
+→ structured_output_check
+→ direct_context_check
+→ activate
 ```
 
-- `ProviderConfig` 仅存在于 Flask 服务端配置层，不得通过普通业务 API 返回。
-- `secretRef` 指向环境变量或服务端 Secret Store，不得存放明文凭据。
-- `baseUrl` 必须来自管理员配置白名单，客户端不得传入任意地址。
-- `timeoutMs` 和 `maxRetries` 由 Provider Registry 施加统一上限。
-
-#### 4.10.2 CLI 契约
-
-| 命令 | 行为 | 成功条件 |
-|---|---|---|
-| `flask provider list` | 列出已配置 Provider 的脱敏摘要 | 不回显 Secret、Token 或完整认证 Header |
-| `flask provider validate <id>` | 依次执行配置、健康、认证和结构化输出检查 | 所有必需检查通过 |
-| `flask provider activate <id>` | 校验并设为默认 Provider | 校验通过并写入激活审计 |
-| `flask provider status` | 显示当前和上一个可用 Provider | 输出 Provider Descriptor 和脱敏错误 |
-
-`activate` 必须是原子操作。任一检查失败时不得覆盖当前默认 Provider。
-
-#### 4.10.3 任务绑定与恢复
-
-- 创建任务时，服务端从当前默认 Provider 生成不可变 `providerBinding`。
-- LangGraph 检查点和 `remote_task` 必须保存该绑定。
-- 恢复、重试和历史展示必须读取任务绑定，不得重新读取当前默认 Provider。
-- 绑定 Provider 已删除或认证失效时，返回 `PROVIDER_TASK_BINDING_UNAVAILABLE` 或对应认证错误；不得静默调用其他 Provider。
-- 管理员显式迁移任务属于后续能力，MVP 不提供自动迁移接口。
-
-#### 4.10.4 双层鉴权
-
-| 鉴权层 | 保护对象 | MVP | 校级 API 阶段 |
-|---|---|---|---|
-| EasyFill JWT | EasyFill API、任务所有权和用户隔离 | 必须实现 | 保持有效 |
-| Provider Auth | 外部模型调用 | 百炼 API Key | 服务令牌或校园用户委托令牌 |
-
-EasyFill 密码、JWT 和 Provider 凭据不得相互替代。`delegated_user_token` 只允许保存加密 Token 引用、授权范围和过期时间；校园密码不得进入 EasyFill 客户端、数据库或日志。
-
-### 4.11 Unified Error Contract
+### 4.13 Unified Error Contract
 
 ```ts
 interface EasyFillError {
-  code: string
-  message: string
-  retryable: boolean
-  requestId?: string
-  details?: Record<string, string | number | boolean>
+  code: string;
+  message: string;
+  retryable: boolean;
+  requestId?: string;
+  details?: Record<string, string | number | boolean>;
 }
 ```
 
-- Provider 专有状态码和错误文本必须在 Flask 内转换为 `ProviderErrorCode`。
-- `details` 不得包含 Secret、Token、完整请求正文或供应商原始认证 Header。
-- Renderer 只能基于 EasyFill 错误码决定“重试、重新登录、联系管理员或等待恢复”，不得解析供应商错误文本。
+必需错误码：
+
+```text
+AUTH_REQUIRED
+TOKEN_EXPIRED
+FORBIDDEN
+TASK_NOT_FOUND
+TASK_INVALID_STATE
+TARGET_FILE_REQUIRED
+SOURCE_FILE_REQUIRED
+FILE_UNSUPPORTED
+FILE_UNREADABLE
+FILE_ENCRYPTED
+FILE_EMPTY
+CONTEXT_CHECK_FAILED
+CONTEXT_CAPACITY_EXCEEDED
+PROVIDER_NOT_CONFIGURED
+PROVIDER_UNAVAILABLE
+PROVIDER_AUTH_FAILED
+PROVIDER_RATE_LIMITED
+PROVIDER_TIMEOUT
+PROVIDER_CAPABILITY_UNSUPPORTED
+PROVIDER_INVALID_OUTPUT
+PROVIDER_TASK_BINDING_UNAVAILABLE
+FORM_SCHEMA_INVALID
+WRITE_RANGE_FORBIDDEN
+EXCEL_WRITE_FAILED
+```
+
+`details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
 
 ## 5. Acceptance Criteria
 
 - **AC-001**：Given 未登录用户，When 请求任务接口，Then 返回统一 401 且不泄露任务信息。
-- **AC-002**：Given 已解析文件，When 再次导入相同内容，Then 复用 Unit、Fact 和索引，不重新调用解析流程。
-- **AC-003**：Given Word、Excel、PDF、TXT、图片样本，When 解析完成，Then 每个 Unit 包含可定位 source。
-- **AC-004**：Given 一张普通或含合并单元格的 `.xlsx`，When 分析，Then 生成字段标签、目标位置和约束。
-- **AC-005**：Given 同一字段存在不同来源值，When 评估，Then 状态为 Conflict 并返回全部候选来源。
-- **AC-006**：Given 必填字段无可靠资料，When 评估，Then 工作流暂停为 Missing；用户输入后从原任务恢复。
-- **AC-007**：Given Inferred 字段，When 进入写入前审核，Then 用户必须能够确认、修改或留空。
-- **AC-008**：Given 用户确认最终值，When 写入，Then 生成新 `.xlsx`，原文件内容和路径不变。
-- **AC-009**：Given 预设格式、长度或时间异常，When 校验，Then 报告包含对应 issue。
-- **AC-010**：Given 用户选择回写，When 任务完成，Then 新 Fact 状态为 Confirmed 且下一任务优先检索到。
-- **AC-011**：Given 历史任务，When 打开详情，Then 可查看原始候选、最终值、证据、修改和报告。
-- **AC-012**：Given Windows 与 macOS 安装包，When 执行核心样本，Then 两个平台均跑通完整闭环。
-- **AC-013**：Given Mock 与百炼配置均有效，When 切换默认 Provider，Then 新任务使用新 Provider，已有任务仍保留原 Provider 信息。
-- **AC-014**：Given Provider 健康、认证或结构化输出检查失败，When 请求激活，Then 激活被拒绝并保留上一个可用配置。
-- **AC-015**：Given School Provider 实现统一契约，When 运行契约测试，Then 无需修改任务 DTO、LangGraph 节点签名和 Electron API。
-- **AC-016**：Given Provider 配置中包含 Secret 引用，When 执行任意 CLI 或状态 API，Then 输出不包含明文 Secret 和 Token。
-- **AC-017**：Given 默认 Provider 已切换，When 恢复切换前创建的任务，Then 任务仍使用原 `providerBinding`。
-- **AC-018**：Given 任务绑定的 Provider 不可用，When 恢复任务，Then 返回统一绑定不可用错误且不调用新默认 Provider。
-- **AC-019**：Given 百炼返回超时、限流、认证失败或非法结构，When Adapter 处理响应，Then 分别映射为规定的 ProviderErrorCode。
-- **AC-020**：Given 校级用户委托令牌过期，When 调用 School Provider，Then 提示重新授权且不要求用户输入校园密码到 EasyFill。
+- **AC-002**：Given 一张目标 `.xlsx` 和至少三份不同格式来源文件，When 文件准备完成，Then 所有文件均具有 Hash、读取状态和预计占用。
+- **AC-003**：Given 任一来源文件损坏，When 用户开始分析，Then 不调用 Provider，并返回具体文件错误。
+- **AC-004**：Given 完整任务超过 Provider 容量，When 执行预检，Then 状态为 `exceeded`，且分析入口禁用。
+- **AC-005**：Given 容量超限，When 系统提示用户，Then 不生成摘要、不截断页面、不创建检索索引。
+- **AC-006**：Given 容量预检通过，When 开始分析，Then Provider 输入包含目标表、Form Schema 和全部来源文件。
+- **AC-007**：Given Provider 要求重试结构化输出，When 重试，Then 文件集合和 Hash 与原分析版本一致。
+- **AC-008**：Given 普通、合并单元格或两级表头目标 Excel，When 读取，Then 生成稳定 Form Schema 和不可识别区域。
+- **AC-009**：Given 模型返回未知字段或白名单外 Range，When 校验输出，Then 结果被拒绝且不写入文件。
+- **AC-010**：Given 非空 Confirmed 值没有来源，When 校验输出，Then 状态或结果被拒绝。
+- **AC-011**：Given 多来源值冲突，When 模型返回结果，Then FieldDecision 为 Conflict 并包含全部候选来源。
+- **AC-012**：Given Missing 或 Inferred 字段，When 用户处理，Then 任务从原版本继续且不创建跨任务事实。
+- **AC-013**：Given 用户确认最终值，When 写入，Then 生成新 `.xlsx`，原文件 Hash 不变。
+- **AC-014**：Given 格式、长度、逻辑或写入不一致样本，When 校验，Then 报告包含对应 issue。
+- **AC-015**：Given 历史任务，When 打开详情，Then 可查看文件清单、分析版本、来源、修改、报告和产物。
+- **AC-016**：Given 新建任务，When 查询输入来源，Then 不会自动出现旧任务答案或用户输入。
+- **AC-017**：Given Mock 与百炼配置有效，When 切换默认 Provider，Then 新任务使用新绑定，已有任务不变。
+- **AC-018**：Given Provider 能力检查失败，When 激活，Then 保留上一个配置并记录脱敏审计。
+- **AC-019**：Given 任务取消或删除，When 清理完成，Then 可控的 Provider 临时文件引用不再保留。
+- **AC-020**：Given Windows 与 macOS 安装包，When 执行学生和教师样本，Then 均可完成审核和导出闭环。
 
 ## 6. Test Automation Strategy
 
-- **Unit**：Hash、解析器、表头重建、Fact 归一化、检索排序、状态机、校验器、Excel 写入、Provider Registry 和错误映射。
-- **Contract**：Preload DTO、HTTP DTO、LangGraph State、Provider 能力和结构化输出。
-- **Integration**：SQLite/FTS/Vector、Flask 鉴权、任务恢复、Provider 激活/回滚、任务绑定、百炼 Provider Mock。
-- **E2E**：注册登录、资料导入、任务分析、风险处理、审核、导出和回写。
-- **Golden Files**：使用固定 DOCX/XLSX/PDF/TXT/图片和复杂度受控的目标 Excel 比较解析与写入结果。
+- **Unit**：文件 Hash、完整读取适配器、Form Schema、容量计算、状态机、校验器、Excel 写入、Provider Registry 和错误映射。
+- **Contract**：Preload DTO、HTTP DTO、DirectAnalysisInput、FieldDecision、Provider 能力和结构化输出。
+- **Integration**：本地任务数据库、Flask 鉴权、整批上传、上下文复核、任务恢复、Provider 激活/回滚、取消和临时文件清理。
+- **E2E**：注册登录、目标表和多来源文件选择、容量通过/超限、分析、风险处理、审核、导出和历史版本。
+- **Golden Files**：使用固定 DOCX/XLSX/PDF/TXT/图片及目标 Excel，对完整读取、来源位置和写入结果做回归。
 - **Security**：未授权、越权、过期 Token、恶意路径、超大文件、Provider SSRF、CLI 脱敏和敏感日志测试。
-- **Provider Matrix**：Mock 与百炼执行同一组契约测试；School Provider 接入时必须加入同一矩阵。
+- **Provider Matrix**：Mock 和百炼执行同一契约测试；School Provider 接入时加入同一矩阵。
+- **Negative Architecture Test**：源码和迁移中不得新增 DocumentUnit、Fact Store、FTS、Vector 或 Embedding 业务路径。
 
 ## 7. Rationale & Context
 
-MVP 的差异化不在“模型生成一个答案”，而在保留资料结构、优先检索确定事实、给出证据、显式处理冲突与缺失，并把人工确认沉淀为可复用知识。为控制一个月工期，目标输出只支持 Excel，复杂内容生成和规则引擎不进入本期。Provider 抽象必须在 MVP 建立，因为后续校级 API 的服务协议和认证方式尚未最终确定；将百炼专有调用散落在业务节点中会造成不可控的整体重写。
+大上下文模型允许 EasyFill 取消“先构建个人知识库，再按字段检索”的业务。新的主链路减少了长期数据模型、索引一致性和知识回写成本，同时让模型在一次任务中直接比较多份材料。
+
+上下文容量仍是硬限制，因此产品采用“完整或不提交”原则。语义无损的完整内容适配可以去除文件格式噪声，但不能按相关性裁剪业务内容；如果完整任务仍然超限，必须由用户调整材料或切换 Provider。
+
+Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、文件输入、认证和临时文件能力不同。业务层必须依赖统一能力契约，而不能散落供应商专有逻辑。
 
 ## 8. Dependencies & External Integrations
 
-- **EXT-001**：阿里云百炼模型 API，MVP 的语义理解与推理服务。
-- **EXT-002**：学校 AI API，后续通过相同 Provider 接口替换。
+- **EXT-001**：阿里云百炼模型 API，提供大上下文、多文件/图片输入和结构化输出。
+- **EXT-002**：学校 AI API，后续通过相同 Provider 接口接入。
 - **EXT-003**：学校统一身份认证或服务令牌系统，供 School Provider Auth Adapter 使用。
-- **INF-001**：客户端 SQLite、FTS 和本地向量索引。
-- **INF-002**：Flask 服务和鉴权数据存储。
-- **PLT-001**：Electron、React、electron-vite。
-- **PLT-002**：Python、Flask、LangGraph、结构化输出校验组件。
-- **DAT-001**：比赛用资料样本和目标 Excel Golden Files。
+- **INF-001**：客户端任务 SQLite 和应用管理文件目录。
+- **INF-002**：Flask 服务、鉴权数据库和临时文件区。
+- **TEC-001**：Electron、React、electron-vite。
+- **TEC-002**：Python、Flask、LangGraph 和 Pydantic 等运行时校验组件。
+- **DAT-001**：不包含真实敏感信息的多文档及目标 Excel Golden Files。
 
 ## 9. Examples & Edge Cases
 
 ### 9.1 Conflict
 
-简历手机号与个人信息表不同，系统返回两个候选及来源，必须由用户选择，不得自动采用较新文件。
+简历手机号与个人信息表不同。模型返回两个候选及各自 Source Reference，必须由用户选择，不得采用“较新文件优先”等隐式规则。
 
-### 9.2 Missing Resume
+### 9.2 Context Exceeded
 
-必填紧急联系人不存在时，工作流暂停；用户补充后从 `awaiting_user_input` 恢复，不重新分析文件。
+五份扫描 PDF 加目标工作簿超过当前模型容量。系统在分析前显示预计占用和超限原因；不只发送前几页，不生成摘要，不调用 Provider。
 
-### 9.3 No Text Image
+### 9.3 Provider Rejects After Precheck
 
-证件照没有可抽取文字时，解析结果标记为空内容但成功完成；图片仍可作为本地资料资产，不生成虚假 Fact。
+本地估算通过，但 Provider 因隐含文件开销拒绝请求。任务返回 `CONTEXT_CAPACITY_EXCEEDED`，保留草稿和全部文件，不以部分材料自动重试。
 
-### 9.4 Existing Cell Value
+### 9.4 No Text Image
 
-目标单元格已有内容时生成警告并默认保留，只有用户明确确认覆盖才可写入。
+图片没有可识别文字且当前 Provider 不支持视觉输入。文件状态为 `failed`，整个分析版本被阻止；系统不得把空 OCR 当作完整读取成功。
 
-### 9.5 Unrecognized Layout
+### 9.5 Existing Cell Value
 
-无法可靠识别的 Excel 区域写入 `unrecognizedRegions`，不得猜测目标位置。
+目标单元格已有内容时默认保留。只有用户在审核中明确确认覆盖，写入器才可修改该白名单 Range。
 
-### 9.6 Provider Activation Failure
+### 9.6 Source File Changed
 
-百炼新配置的结构化输出检查失败时，`activate` 返回 `PROVIDER_INVALID_OUTPUT`，当前默认 Provider 保持不变并记录失败审计。
+用户分析后替换了一份来源文档。系统根据新 Hash 创建 Analysis Version 2，重新执行全部文件准备、容量检查和直接分析；Version 1 仍可查看。
 
 ### 9.7 Provider Switch During Task
 
-任务 A 创建时绑定百炼，管理员随后将默认 Provider 切换为 Mock。任务 A 恢复时仍调用百炼；任务 B 创建时使用 Mock。
+任务 A 创建时绑定百炼，管理员随后将默认 Provider 切换为 Mock。任务 A 恢复时仍使用百炼；任务 B 使用 Mock。任务 A 不得静默迁移或省略文件。
 
 ### 9.8 School Authorization Expired
 
-School Provider 使用校园用户委托令牌且令牌过期时，任务暂停并返回 `PROVIDER_AUTH_EXPIRED`。客户端引导用户重新授权，不采集校园密码，不自动回退到百炼。
-
-### 9.9 Provider Capability Mismatch
-
-某 Provider 不支持结构化输出时，不允许被激活为 EasyFill 默认 Provider；不得通过解析任意自然语言文本绕过能力检查。
+School Provider 委托令牌过期时返回 `PROVIDER_AUTH_EXPIRED`。客户端引导重新授权，不采集校园密码，也不自动回退到百炼。
 
 ## 10. Validation Criteria
 
-- 所有 `REQ` 对应至少一个自动化或手工验收用例。
-- 所有跨进程和 HTTP 输入均有运行时 Schema 校验。
-- `rg` 检查不得将内容生成、规则引擎、目标 DOCX 或多表填写标记为 MVP。
-- 两个比赛主场景均使用固定样本完成一次端到端录屏演示。
-- 输出文件通过程序读取和人工打开双重验证，原文件 Hash 不变。
-- PRD 第 13 节的 29 项功能均至少映射到一个 `AUTH/LIB/PAR/KNO/FRM/AGT/FIL/VAL/RPT/HIS/SEC/PLT/PRV` 要求或明确的数据契约。
-- Mock 与百炼必须通过同一 Provider Contract 测试；激活、回滚、任务绑定和错误映射测试必须通过。
-- `GET /api/provider/status`、Preload `provider.getStatus()` 和设置页只能显示 Provider Descriptor，不得暴露 ProviderConfig。
+- 每个 Requirement ID 至少映射一个自动化或手工验收用例。
+- 所有跨进程、HTTP 和模型输出 DTO 均有运行时 Schema。
+- `rg` 检查现行规范不得把 DocumentUnit、Fact、FTS、Vector、Embedding、RAG 或知识回写列为 MVP 能力。
+- 容量通过、容量超限、文件损坏和 Provider 实际拒绝四类路径均有稳定测试。
+- 两个比赛主场景均使用固定样本完成端到端演示。
+- 输出文件通过程序读取和人工打开验证，原文件 Hash 不变。
+- Mock 与百炼通过同一 Provider Contract；激活、回滚、任务绑定、错误映射和临时文件清理测试通过。
+- Provider 状态 API 和设置页只显示 Provider Descriptor，不暴露 ProviderConfig。
 
 ## 11. Related Specifications / Further Reading
 
-- [MVP 功能需求清单](./MVP功能清单.md)
+- [MVP 功能清单](./MVP功能清单.md)
 - [产品需求文档](./PRD.md)
 - [前端项目骨架](./architecture/frontend-structure.md)
 - [后端项目骨架](./architecture/backend-structure.md)

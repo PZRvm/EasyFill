@@ -1,29 +1,36 @@
 # EasyFill（易填通）
 
-EasyFill 是面向高校学生和教师的本地优先、证据可追溯智能填表 Agent。MVP 使用 Electron + React 管理本地知识库，使用 Flask + LangGraph + 阿里云百炼完成字段理解和智能体工作流，首版只填写一张目标 `.xlsx`。
+EasyFill 是面向高校学生和教师的桌面端智能填表工具。用户在一个任务中选择一张目标 `.xlsx` 和多份来源文档，系统将目标表与全部来源材料放入同一个模型上下文，由模型直接联合分析字段、来源、缺失和冲突；用户审核后生成新的 Excel 文件。
 
-当前阶段：阶段 1 前端 Mock 闭环已经完成并通过类型检查、ESLint、Vitest、生产构建和 Electron Playwright E2E；客户端数据库、本地解析、真实 Flask/AI 和 Excel 写入仍按后续阶段推进。
+当前产品基线不建设个人知识库，不生成 DocumentUnit、Fact、FTS、向量索引或 RAG，也不把任务结果回写为跨任务知识。目标 Excel 的 Form Schema 仅用于字段定位和安全写入白名单。
+
+当前阶段：阶段 1 前端 Mock 曾按旧知识库方案完成。产品范围已在 2026-08-31 重构，后续实现以 PRD 3.0 和同步后的规格、架构及开发路线为准；代码迁移由独立开发任务处理。
 
 ## 项目文档
 
-| 文档                                                       | 说明                                                                 |
-| ---------------------------------------------------------- | -------------------------------------------------------------------- |
-| [MVP 功能清单](docs/MVP功能清单.md)                        | MVP 功能范围的唯一上游基准，定义 29 项功能、完整闭环和技术约束。     |
-| [产品需求文档](docs/PRD.md)                                | 定义产品定位、用户场景、功能行为、系统边界和验收标准。               |
-| [MVP 设计规格](docs/spec-design-easyfill-mvp.md)           | 定义工程要求、DTO、HTTP/Preload 接口、验收和测试策略。               |
-| [项目开发进度](docs/process.md)                            | 记录当前完成范围、Mock 边界、验证结果和下一阶段工作。                |
-| [开发阶段计划](docs/development/development-stages.md)     | 按“前端 → 客户端数据库 → 本地服务 → Flask 后端 → 联调”拆分四周任务。 |
-| [前端界面草图](docs/design/20260815152246-前端界面草图.md) | 定义登录、资料库、任务、风险审核、结果报告等页面和 Mock 状态。       |
-| [分阶段开发路线](docs/steps/README.md)                     | 七个累计交付阶段的入口与完成门禁。                                   |
+| 文档 | 说明 |
+|---|---|
+| [产品需求文档](docs/PRD.md) | 产品定位、直接上下文业务流程、边界和验收标准 |
+| [MVP 功能清单](docs/MVP功能清单.md) | MVP 功能范围与明确不做的能力 |
+| [MVP 设计规格](docs/spec-design-easyfill-mvp.md) | DTO、HTTP/Preload 接口、Provider 契约、验收和测试策略 |
+| [项目开发进度](docs/process.md) | 已完成历史、范围重构状态和下一阶段工作 |
+| [开发阶段计划](docs/development/development-stages.md) | 从前端契约调整到直接上下文联调的阶段安排 |
+| [前端界面草图](docs/design/20260815152246-前端界面草图.md) | 任务附件、容量检查、审核、报告等页面和状态 |
+| [分阶段开发路线](docs/steps/README.md) | 七个累计交付阶段的入口与完成门禁 |
 
 ## 架构文档
 
-| 文档                                                        | 说明                                                                  | 状态          |
-| ----------------------------------------------------------- | --------------------------------------------------------------------- | ------------- |
-| [前端项目骨架说明](docs/architecture/frontend-structure.md) | electron-vite 脚手架、三进程职责、Preload API、本地知识库和安全约束。 | 已编写（2.0） |
-| [后端项目骨架说明](docs/architecture/backend-structure.md)  | Flask 分层、JWT 鉴权、LangGraph、Provider 和数据最小化边界。          | 已编写（1.0） |
-| [数据库说明](docs/architecture/database-design.md)          | 客户端 SQLite 与后端鉴权数据库的职责、表结构和数据生命周期。          | 已编写（1.0） |
+| 文档 | 说明 |
+|---|---|
+| [前端项目骨架说明](docs/architecture/frontend-structure.md) | Electron 三进程、任务文件、上下文准备、Preload API 和安全约束 |
+| [后端项目骨架说明](docs/architecture/backend-structure.md) | Flask 分层、直接上下文分析、Provider 和临时文件边界 |
+| [数据库说明](docs/architecture/database-design.md) | 本地任务附件、字段结果、产物版本及后端最小状态 |
 
 ## MVP 边界
 
-资料库可导入 PDF、Word、Excel、TXT 和图片；目标表格只接受单张 `.xlsx`。MVP 使用可替换 Provider 接入百炼，后续可切换校级 API。Markdown 内容生成、规则引擎、目标 DOCX、多表并行和独立证件照填充不属于本次 MVP。
+- 来源文档：PDF、Word、Excel、TXT 和图片。
+- 目标表格：一次只处理一张 `.xlsx`。
+- 默认处理方式：全部已选材料完整进入同一模型上下文。
+- 超限策略：阻止分析并提示调整材料或 Provider；不自动截断、摘要或回退检索。
+- AI 服务：MVP 接入可替换的 Mock/百炼 Provider，后续可切换校级 API。
+- 范围外：目标 DOCX/PDF、多目标表并行、跨任务知识库和无人工审核的自动提交。
