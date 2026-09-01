@@ -209,7 +209,7 @@ export function SettingsView(): React.JSX.Element {
     setDiagnosticsMessage('')
     try {
       const exportPath = await easyfillApi.system.exportDiagnostics()
-      setDiagnosticsMessage(`诊断包已准备：${exportPath}`)
+      setDiagnosticsMessage(`诊断已导出：${exportPath}`)
     } catch (caughtError) {
       setError(handleApiError(caughtError))
     } finally {

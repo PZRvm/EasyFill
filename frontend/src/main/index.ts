@@ -21,6 +21,8 @@ function createServices(): { core: EasyFillService; library: LibraryService } | 
       dbPath: join(userDataPath, 'easyfill.db'),
       // tasksRootDir 是文件存储根；任务目录实际布局为 <tasksRootDir>/tasks/<taskId>/。
       tasksRootDir: userDataPath,
+      // 资料库副本目录（与 LibraryService 同一路径），仅用于诊断统计口径。
+      libraryRootDir: join(userDataPath, 'library'),
       // Mock 场景只由 Main 进程环境变量选择，Renderer 无法修改或伪造场景。
       scenario: parseMockScenario(process.env['EASYFILL_MOCK_SCENARIO'])
     })

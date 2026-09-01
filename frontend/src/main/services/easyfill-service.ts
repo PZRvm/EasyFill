@@ -114,6 +114,8 @@ export interface EasyFillServiceOptions {
   dbPath: string
   /** 任务文件存储根目录（任务目录布局为 <tasksRootDir>/tasks/<taskId>/）。 */
   tasksRootDir: string
+  /** 资料库副本根目录（可选）：提供时纳入 storageBytes 统计口径。 */
+  libraryRootDir?: string
   scenario?: MockScenario
   dialogs?: EasyFillDialogs
 }
@@ -241,6 +243,8 @@ export class EasyFillService {
   private readonly dataRootDir: string
   /** 任务文件存储根：任务副本目录 <tasksRootDir>/tasks/ 的容量统计依据。 */
   private readonly tasksRootDir: string
+  /** 资料库副本根（可选）：提供时纳入 storageBytes 统计口径。 */
+  private readonly libraryRootDir: string | undefined
   // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
   private session: Session | null = null
   // 设置内存态只保留两项可编辑值；localDataPath 由 Main 从数据根实时派生（只读）。
@@ -257,6 +261,7 @@ export class EasyFillService {
     this.dbPath = options.dbPath
     this.dataRootDir = dirname(options.dbPath)
     this.tasksRootDir = options.tasksRootDir
+    this.libraryRootDir = options.libraryRootDir
     // 服务自己打开数据库并执行迁移；close() 统一关闭连接。
     // 重启持久化测试依赖"同一路径先后构造两次服务"验证跨实例可见性。
     this.db = openDatabase(options.dbPath)
@@ -1028,8 +1033,7 @@ export class EasyFillService {
    * 系统诊断（真实统计）：
    * - 计数走仓储（owner 隔离：只统计当前登录用户的任务与资料库条目）；
    * - databaseSizeBytes 为库文件字节数；storageBytes 为库文件 + 任务受控副本目录
-   *   （<tasksRootDir>/tasks）合计（资料库副本目录由 LibraryService 管辖，不在
-   *   核心服务注入边界内，暂不并入）；
+   *   （<tasksRootDir>/tasks）+ 资料库副本目录（提供 libraryRootDir 时）合计；
    * - schemaVersion 取自迁移链末位版本（MIGRATIONS 唯一入口，不在服务层执行 SQL）。
    */
   getDiagnostics(): SystemDiagnostics {
@@ -1037,19 +1041,38 @@ export class EasyFillService {
     const taskCount = listTasksByOwner(this.db, ownerLocalId).length
     const libraryEntryCount = listLibraryEntries(this.db, ownerLocalId).total
     const databaseSizeBytes = this.databaseSizeBytes()
+    const storageBytes =
+      databaseSizeBytes +
+      directorySizeBytes(join(this.tasksRootDir, 'tasks')) +
+      (this.libraryRootDir ? directorySizeBytes(this.libraryRootDir) : 0)
     return {
       databaseSizeBytes,
       taskCount,
       libraryEntryCount,
-      storageBytes: databaseSizeBytes + directorySizeBytes(join(this.tasksRootDir, 'tasks')),
+      storageBytes,
       schemaVersion: schemaVersionLabel(),
       checkedAt: nowIso()
     }
   }
 
-  exportDiagnostics(): string {
+  /**
+   * 导出诊断信息：经系统保存对话框写盘 JSON 快照，返回保存文件名。
+   *
+   * 快照只含聚合统计与版本号（getDiagnostics 同源），不含路径、凭据或任务正文；
+   * 用户取消保存对话框与其他文件选择同样返回 FILE_SELECTION_CANCELLED。
+   */
+  async exportDiagnostics(): Promise<string> {
     this.assertSession()
-    return 'mock-export://easyfill-diagnostics'
+    const snapshot = this.getDiagnostics()
+    const picked = await (
+      await this.resolveDialogs()
+    ).showSaveDialog({
+      title: '导出诊断信息',
+      defaultPath: `easyfill-diagnostics-${snapshot.checkedAt.slice(0, 10)}.json`
+    })
+    if (picked.canceled || !picked.filePath) throw cancelledSelectionError()
+    await writeFile(picked.filePath, JSON.stringify(snapshot, null, 2))
+    return basename(picked.filePath)
   }
 
   getSettings(): AppSettings {
