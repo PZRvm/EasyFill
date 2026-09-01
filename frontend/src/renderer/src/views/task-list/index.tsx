@@ -86,12 +86,14 @@ export function TaskListView(): React.JSX.Element {
    * 沿用旧数据直至新页返回，不做中途骨架屏闪烁。
    */
   useEffect(() => {
+    // 序号丢弃过期响应 + active 拦截卸载后 setState（与 use-task-draft 的双保护一致）。
+    let active = true
     const seq = requestSeq.current + 1
     requestSeq.current = seq
     void easyfillApi.tasks
       .list({ filter, page, pageSize })
       .then((result) => {
-        if (seq !== requestSeq.current) return
+        if (!active || seq !== requestSeq.current) return
         setTasks(result.items)
         setTotal(result.total)
         setError(null)
@@ -107,15 +109,19 @@ export function TaskListView(): React.JSX.Element {
         setLoading(false)
       })
       .catch((caughtError: unknown) => {
-        if (seq !== requestSeq.current) return
+        if (!active || seq !== requestSeq.current) return
         setError(handleApiError(caughtError))
         setLoading(false)
       })
+    return () => {
+      active = false
+    }
   }, [filter, handleApiError, page, pageSize, reloadToken])
 
   // 统计区计数：并行取四个筛选值的服务端 total（每页条数取契约最小值 5，
   // 只消费 total，本地 SQLite 计数代价极低）；失败静默，不打断列表本身。
   useEffect(() => {
+    let active = true
     const seq = summarySeq.current + 1
     summarySeq.current = seq
     const countQuery = { page: 1, pageSize: 5 } as const
@@ -126,7 +132,7 @@ export function TaskListView(): React.JSX.Element {
       easyfillApi.tasks.list({ ...countQuery, filter: 'completed' })
     ])
       .then(([all, activeFilter, pending, completed]) => {
-        if (seq !== summarySeq.current) return
+        if (!active || seq !== summarySeq.current) return
         setSummary({
           total: all.total,
           active: activeFilter.total,
@@ -137,6 +143,9 @@ export function TaskListView(): React.JSX.Element {
       .catch(() => {
         // 统计条是辅助信息：拉取失败保持上一次计数，不弹错误面板。
       })
+    return () => {
+      active = false
+    }
   }, [reloadToken])
 
   // 筛选或每页条数变化都重置回第 1 页，避免停留在语义已变的页码上。

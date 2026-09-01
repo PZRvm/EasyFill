@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { copyFile, mkdir, rm, rmdir, stat } from 'node:fs/promises'
+import { copyFile, mkdir, rename, rm, rmdir, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, posix, resolve, sep, win32 } from 'node:path'
 import { createEasyFillError } from '@shared/errors'
 import { SOURCE_FILE_WHITELIST } from '../task-file-store'
@@ -42,14 +42,26 @@ export interface StoredLibraryObject {
   mimeType: string
 }
 
+// 删除暂存：把副本改名为 .trash-<ts> 同目录暂存文件后的操作句柄。
+// 供服务层实现"事务外物化清理"：rename（原子且快）→ unlink 暂存文件 → 提交行删除；
+// unlink 失败时 restore 改回原名，条目保留。全程不触碰数据库。
+export interface StagedLibraryRemoval {
+  unlink(): Promise<void>
+  restore(): Promise<void>
+}
+
 export interface LibraryFileStore {
   // 把源文件复制进资料库（流式计算 SHA-256），返回纯对象副本描述。
+  // 0 字节文件统一拒绝（FILE_EMPTY）：空文件没有可归档内容，避免入库后才被
+  // 数据库 CHECK 或出参契约的 positive 校验以原始错误炸出。
   copyIntoLibrary(sourcePath: string): Promise<StoredLibraryObject>
   // 把 POSIX 相对 storageKey 解析为根目录内的平台绝对路径；只做路径与安全校验，
   // 不检查文件存在性。任何穿越形态统一抛 INVALID_INPUT。
   resolve(storageKey: string): string
   // 删除单个已登记副本，幂等：文件不存在时静默成功。
   removeObject(storageKey: string): Promise<void>
+  // 把副本改名暂存，返回 unlink/restore 句柄（见 StagedLibraryRemoval）。
+  stageForRemoval(storageKey: string): Promise<StagedLibraryRemoval>
 }
 
 // 流式计算 SHA-256：分块读取逐块喂给 hash 实例，任意大小的文件都不整文件载入内存。
@@ -132,6 +144,10 @@ export function createLibraryFileStore(rootDir: string): LibraryFileStore {
         await mkdir(dirname(destination), { recursive: true })
         await copyFile(sourcePath, destination)
         const { size } = await stat(destination)
+        if (size === 0) {
+          // 竞态兜底：源在检查后被截断为空。走 catch 清理半成品后抛同一错误码。
+          throw createEasyFillError('FILE_EMPTY', '文件为空，无法保存到资料库', false)
+        }
         const contentHash = await sha256File(destination)
         return {
           storageKey,
@@ -164,6 +180,18 @@ export function createLibraryFileStore(rootDir: string): LibraryFileStore {
       // force 保证幂等：键指向的文件已被清理时静默成功，不向服务层抛错。
       assertSafeStorageKey(storageKey)
       await rm(absolutePathOf(storageKey), { force: true })
+    },
+
+    async stageForRemoval(storageKey) {
+      assertSafeStorageKey(storageKey)
+      const originalPath = absolutePathOf(storageKey)
+      const stagedPath = `${originalPath}.trash-${Date.now()}`
+      // 同目录 rename 原子且快：把"副本仍存在"的窗口压缩到文件系统单操作内。
+      await rename(originalPath, stagedPath)
+      return {
+        unlink: () => rm(stagedPath, { force: true }),
+        restore: () => rename(stagedPath, originalPath)
+      }
     }
   }
 }

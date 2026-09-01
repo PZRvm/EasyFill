@@ -349,12 +349,20 @@ describe('LibraryService 删除：副本清理成功才提交', () => {
   it('注入删除失败：回滚保持条目并抛 LIBRARY_FILE_CLEANUP_FAILED（retryable）', async () => {
     const workspace = await setup()
     const file = await createFile(workspace.userFiles, '本科成绩单.pdf', 'bytes')
-    // 真实复制 + 注入 removeObject 失败：模拟磁盘占用等清理故障。
+    // 真实复制 + 注入暂存删除失败：模拟磁盘占用等清理故障。
+    // 新删除流程为"事务外物化清理"：改名暂存成功但 unlink 失败 → 恢复原名保留条目。
     const realStore = createLibraryFileStore(workspace.libraryDir)
     const failingStore: LibraryFileStore = {
       ...realStore,
-      removeObject: async () => {
-        throw new Error('injected removeObject failure')
+      stageForRemoval: async (storageKey) => {
+        const staged = await realStore.stageForRemoval(storageKey)
+        return {
+          unlink: async () => {
+            await staged.restore()
+            throw new Error('injected unlink failure')
+          },
+          restore: staged.restore
+        }
       }
     }
     const rootDir = workspace.rootDir

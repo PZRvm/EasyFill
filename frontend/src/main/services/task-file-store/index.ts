@@ -169,6 +169,12 @@ export function createTaskFileStore(rootDir: string): TaskFileStore {
         )
       }
 
+      // 前置拒绝 0 字节文件（与资料库域统一口径）：空目标表/来源没有可分析内容，
+      // 阶段 3 的完整读取也必然失败；复制前拒绝可避免空文件进入任务目录。
+      if ((await stat(sourcePath).catch(() => null))?.size === 0) {
+        throw createEasyFillError('FILE_EMPTY', '文件为空，无法加入任务', false)
+      }
+
       await mkdir(join(taskDir(taskId), 'files'), { recursive: true })
       // 同任务多次复制用 UUID 文件名避免覆盖既有副本；保留扩展名供后续阶段识别类型。
       const pathRef = posix.join('tasks', taskId, 'files', `${randomUUID()}${extension}`)
@@ -176,6 +182,10 @@ export function createTaskFileStore(rootDir: string): TaskFileStore {
       try {
         await copyFile(sourcePath, destination)
         const { size } = await stat(destination)
+        if (size === 0) {
+          // 竞态兜底：源在检查后被截断为空。走 catch 清理半成品后抛同一错误码。
+          throw createEasyFillError('FILE_EMPTY', '文件为空，无法加入任务', false)
+        }
         const contentHash = await sha256File(destination)
         return { pathRef, sizeBytes: size, contentHash, extension, mimeType }
       } catch (error) {

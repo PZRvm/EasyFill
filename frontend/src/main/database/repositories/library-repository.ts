@@ -341,42 +341,28 @@ export function updateLibraryEntryMetadata(
 }
 
 /**
- * 事务删除：先删条目行（entry_tag 经外键级联），再执行服务层注入的物理副本删除，
- * 成功后才 COMMIT；副本删除抛错则整体 ROLLBACK（行保留）并把错误原样上抛，
- * 由服务层收敛为 LIBRARY_FILE_CLEANUP_FAILED。
+ * 事务删除条目行（entry_tag 关联行经 ON DELETE CASCADE 级联清理）。
  *
- * 为什么不用 withTransaction：该助手只接受同步回调，COMMIT 不会等待文件系统
- * Promise；这里必须把异步副本清理夹在行删除与提交之间，故手写 BEGIN/COMMIT。
- * 同理不做保存点嵌套——本函数只允许在顶层（无活动事务）调用。
+ * 分层约定：物理副本的清理由服务层在调用本函数**之前**完成——文件系统操作
+ * 不得夹在数据库事务的 BEGIN/COMMIT 之间，否则 await 期间同连接的其他写会
+ * 经保存点被卷进未提交事务（ROLLBACK 时"已成功"的写入消失），写锁也会跨
+ * IO 持有（其他连接排队吃满 busy_timeout）。对外语义仍满足 database-design
+ * §2.12"副本删除成功后才提交"：调用方先物化清理副本，再提交行删除。
  *
- * 条目不存在或 owner 不符时返回 null（不开启事务、不触发副本删除）。
+ * 条目不存在或 owner 不符时返回 null。
  */
-export async function removeLibraryEntryInTransaction(
+export function deleteLibraryEntry(
   db: Database.Database,
   ownerLocalId: string,
-  entryId: string,
-  deleteCopy?: (storageKey: string) => Promise<void>
-): Promise<StoredLibraryEntry | null> {
+  entryId: string
+): StoredLibraryEntry | null {
   const existing = getLibraryEntryById(db, ownerLocalId, entryId)
   if (!existing) return null
-  if (db.inTransaction) {
-    throw new Error('removeLibraryEntryInTransaction 必须在无活动事务的顶层调用')
-  }
-
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    // 条目行删除后 entry_tag 关联行由 ON DELETE CASCADE 级联清理；
-    // 若后续副本删除失败，ROLLBACK 会连同这些关联行一并恢复。
+  withTransaction(db, () => {
     db.prepare('DELETE FROM library_entry WHERE id = ? AND owner_local_id = ?').run(
       entryId,
       ownerLocalId
     )
-    if (deleteCopy) await deleteCopy(existing.storageKey)
-    db.exec('COMMIT')
-  } catch (error) {
-    // 防御：回调若自行结束了事务，再 ROLLBACK 只会掩盖原始错误。
-    if (db.inTransaction) db.exec('ROLLBACK')
-    throw error
-  }
+  })
   return existing
 }

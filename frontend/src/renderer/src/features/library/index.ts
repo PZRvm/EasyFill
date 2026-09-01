@@ -100,12 +100,14 @@ export function useLibraryPageState(): LibraryPageState {
    * 沿用旧数据直至新页返回，不做中途骨架屏闪烁。
    */
   useEffect(() => {
+    // 序号丢弃过期响应 + active 拦截卸载后 setState（与 use-task-draft 的双保护一致）。
+    let active = true
     const seq = requestSeq.current + 1
     requestSeq.current = seq
     void easyfillApi.library
       .list(buildQuery())
       .then((result) => {
-        if (seq !== requestSeq.current) return
+        if (!active || seq !== requestSeq.current) return
         setEntries(result.items)
         setTotal(result.total)
         setError(null)
@@ -121,23 +123,31 @@ export function useLibraryPageState(): LibraryPageState {
         setLoading(false)
       })
       .catch((caughtError: unknown) => {
-        if (seq !== requestSeq.current) return
+        if (!active || seq !== requestSeq.current) return
         setError(handleApiError(caughtError))
         setLoading(false)
       })
+    return () => {
+      active = false
+    }
   }, [buildQuery, handleApiError, page, pageSize, reloadToken])
 
   // 标签池刷新（挂载与数据变更后）：无筛选第 1 页（每页取契约最大 20）汇总可选
   // 标签；失败静默保持上一次选项。
   useEffect(() => {
+    let active = true
     void easyfillApi.library
       .list({ page: 1, pageSize: DEFAULT_PAGE_SIZE })
       .then((result) => {
+        if (!active) return
         setAvailableTags(collectLibraryTags(result.items))
       })
       .catch(() => {
         // 标签池是辅助信息：拉取失败不弹错误面板。
       })
+    return () => {
+      active = false
+    }
   }, [reloadToken])
 
   // 数据变更后的统一重拉：上传、删除与错误面板重试都走这里（当前页 + 标签池）。

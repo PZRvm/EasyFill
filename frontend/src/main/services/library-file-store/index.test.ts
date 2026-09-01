@@ -174,3 +174,45 @@ describe('createLibraryFileStore 资料库文件存储', () => {
     })
   })
 })
+
+// 递归列出目录下全部文件相对路径（含 .trash 暂存文件），供清理与暂存断言。
+async function listAllFiles(dir: string, base = dir): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  const files: string[] = []
+  for (const entry of entries) {
+    const child = path.join(dir, entry.name)
+    if (entry.isDirectory()) files.push(...(await listAllFiles(child, base)))
+    else files.push(path.relative(base, child))
+  }
+  return files.sort()
+}
+
+describe('library-file-store 边界：空文件与暂存删除', () => {
+  it('0 字节文件复制前即拒绝 FILE_EMPTY，且不在存储根留下任何痕迹', async () => {
+    const store = createLibraryFileStore(rootDir)
+    const emptyPath = await writeSource('空文件.txt', '')
+    await expect(store.copyIntoLibrary(emptyPath)).rejects.toMatchObject({
+      code: 'FILE_EMPTY'
+    })
+    expect(await listAllFiles(rootDir)).toEqual([])
+  })
+
+  it('stageForRemoval：暂存后原键失联；restore 改回原名；unlink 后彻底清理', async () => {
+    const store = createLibraryFileStore(rootDir)
+    const sourcePath = await writeSource('暂存测试.pdf', 'staged-bytes')
+    const stored = await store.copyIntoLibrary(sourcePath)
+
+    const staged = await store.stageForRemoval(stored.storageKey)
+    const filesAfterStage = await listAllFiles(rootDir)
+    expect(filesAfterStage).toHaveLength(1)
+    expect(filesAfterStage[0]).toContain('.trash-')
+
+    await staged.restore()
+    expect(existsSync(store.resolve(stored.storageKey))).toBe(true)
+    expect(await listAllFiles(rootDir)).toHaveLength(1)
+
+    const stagedAgain = await store.stageForRemoval(stored.storageKey)
+    await stagedAgain.unlink()
+    expect(await listAllFiles(rootDir)).toEqual([])
+  })
+})

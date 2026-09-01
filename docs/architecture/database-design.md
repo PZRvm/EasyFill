@@ -356,6 +356,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 - 外键开启，任务版本和产物写入使用事务。
 - 文件路径只保存应用目录相对引用，跨平台禁止硬编码分隔符。
 - 时间统一使用 UTC，界面按本地时区显示。
+- 空文件口径（阶段 2 统一）：0 字节文件在文件存储层即拒绝（`FILE_EMPTY`，不可重试），任务域与资料库域一致，不进入任何表；`task_file.size_bytes` 的 `>= 0` 与 `library_entry.size_bytes` 的 `> 0` 约束仅为数据库层兜底，正常路径不会触达。
 - Analysis Version、文件集合 Hash、Provider Binding 和 Form Schema 必须一致。
 - 旧知识库表如已存在，迁移策略必须先备份，再停止业务读写；是否删除由单独代码迁移任务决定，本文不授权直接销毁用户数据。
 - 本地存储位置约定（阶段 2 落地）：数据库 `userData/easyfill.db`；任务目录 `userData/tasks/<taskId>/`；资料库副本 `userData/library/<storage_key>`（日期分桶 + UUID 文件名并保留扩展名）。`path_ref`/`storage_key` 一律以 POSIX 风格相对引用入库，Windows 分隔符只在 Main 解析时转换。

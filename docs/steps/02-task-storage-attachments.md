@@ -17,7 +17,7 @@
   - `library_entry`、`library_tag`、`library_entry_tag` 三表、迁移与仓储；
   - 真实系统文件对话框、副本复制入库（含 Hash 计算与重复提示）、存储键和删除清理；
   - library 域 IPC 由 Mock 切换为真实仓储实现，Preload 白名单不变。
-  - 裁决列表筛选与分页的服务端化：阶段 1.5/分页功能采用"拉全量 + 客户端过滤切片"过渡实现，`library.list(query)` 的服务端筛选参数至今无 UI 消费者；接入 SQLite 后统一裁决（推荐服务端 LIMIT/OFFSET + 筛选参数化，或删除 query 参数与 Mock 服务端筛选，二选一不留双轨）。
+  - 裁决列表筛选与分页的服务端化【已裁决并落地 2026-09-02】：采用"服务端 LIMIT/OFFSET + 筛选参数化"，`tasks.list` 与 `library.list` 输入携带筛选与分页参数、输出统一 `PagedResult` 信封（`shared/contracts/pagination.ts`），两列表页客户端过滤/切片双轨已删除。
 
 ## 3. 开发顺序
 

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { type Dirent, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, posix } from 'node:path'
 import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
@@ -1011,9 +1011,23 @@ export class EasyFillService {
     if (picked.canceled || !picked.filePath) throw cancelledSelectionError()
     await copyFile(this.store.resolve(pathRef), picked.filePath)
 
+    // 文件已真实写盘：活动登记失败不得否定导出成功（对齐阶段 1 结果页同型修复），
+    // 降级为 task_event 记录，避免用户重试导出再次弹保存对话框覆盖同一文件。
     const now = nowIso()
     const next = appendActivity(current, 'exported', `已导出 ${artifact.fileName}`, undefined, now)
-    this.saveTaskState(next)
+    try {
+      this.saveTaskState(next)
+    } catch (activityError) {
+      appendTaskEvent(this.db, {
+        taskId,
+        eventType: 'export_activity_save_failed',
+        errorCode: 'EXPORT_ACTIVITY_SAVE_FAILED',
+        detail: {
+          artifactId,
+          message: activityError instanceof Error ? activityError.message : String(activityError)
+        }
+      })
+    }
     // 返回非本地路径引用：保存位置由系统对话框告知用户，Renderer 不接收路径。
     return `export://${artifactId}`
   }
@@ -1023,10 +1037,16 @@ export class EasyFillService {
     const removed = deleteTaskById(this.db, taskId)
     if (!removed) throw taskError('TASK_NOT_FOUND', '未找到要删除的任务', false)
     // 行删成功才清目录；目录清理失败受控处理（不抛错）。
-    // 注意：task_event 外键随任务行级联删除，已删除任务无法再追加事件，故仅记录日志。
+    // 注意：task_event 外键随任务行级联删除，已删除任务无法再追加事件，故改为
+    // 在数据根追加 cleanup-failures.log（生产环境无控制台时仍可发现孤儿目录）。
     try {
       await this.store.removeTaskDir(taskId)
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const line = `${new Date().toISOString()} taskId=${taskId} error=${message}\n`
+      await appendFile(join(this.dataRootDir, 'cleanup-failures.log'), line, 'utf8').catch(
+        () => undefined
+      )
       console.error(`[EasyFillService] 任务目录清理失败：${taskId}`, error)
     }
   }

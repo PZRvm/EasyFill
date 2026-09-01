@@ -11,6 +11,9 @@ files:
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
 asarUnpack:
   - resources/**
+  # better-sqlite3 含 .node 原生模块：electron-builder 默认也会自动解包，这里显式
+  # 声明做自我文档化，避免打包配置漂移时原生模块被埋进 asar 导致运行时加载失败。
+  - '**/node_modules/better-sqlite3/**'
 win:
   executableName: 易填通
   icon: resources/icon.png

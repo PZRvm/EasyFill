@@ -17,11 +17,11 @@ import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase, withTransaction } from '../database'
 import {
+  deleteLibraryEntry,
   findByOwnerAndHash,
   getLibraryEntryById,
   insertLibraryEntry,
   listLibraryEntries as queryStoredLibraryEntries,
-  removeLibraryEntryInTransaction,
   updateLibraryEntryMetadata
 } from '../database/repositories/library-repository'
 import type {
@@ -260,32 +260,34 @@ export class LibraryService {
     return toEntryDto(updated)
   }
 
-  // ===== 删除：事务删除（副本清理成功才提交）=====
+  // ===== 删除：副本清理成功才提交（事务外物化清理，事务内只做同步 SQL）=====
 
   async removeLibraryEntry(entryId: string): Promise<void> {
     const ownerLocalId = this.assertSession().user.id
-    // 仓储在事务内先删行、再执行这里注入的物理副本删除、成功才 COMMIT；
-    // 副本删除失败时仓储 ROLLBACK 保持条目，错误在此收敛为契约错误码。
-    const removed = await removeLibraryEntryInTransaction(
-      this.db,
-      ownerLocalId,
-      entryId,
-      async (storageKey) => {
-        try {
-          await this.store.removeObject(storageKey)
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error)
-          // 契约规定该错误可重试；details 携带 entryId 便于排查（不含任何路径）。
-          throw createEasyFillError(
-            'LIBRARY_FILE_CLEANUP_FAILED',
-            `资料文件清理失败，条目已保留，请重试：${reason}`,
-            true,
-            { entryId }
-          )
-        }
-      }
-    )
-    if (!removed) throw libraryError('LIBRARY_ENTRY_NOT_FOUND', '未找到指定资料条目')
+    const existing = getLibraryEntryById(this.db, ownerLocalId, entryId)
+    if (!existing) throw libraryError('LIBRARY_ENTRY_NOT_FOUND', '未找到指定资料条目')
+
+    // 第一阶段（事务外，文件系统）：改名暂存 → 删除暂存文件。任何文件系统操作都不
+    // 夹在 BEGIN/COMMIT 之间，避免 await 期间同连接其他写被卷进未提交事务、
+    // 写锁跨 IO 持有。清理失败时恢复原名并保留条目（对外语义与架构文档一致）。
+    const staged = await this.store.stageForRemoval(existing.storageKey)
+    try {
+      await staged.unlink()
+    } catch (error) {
+      // 恢复失败仅残留 .trash 暂存文件（内容仍在磁盘），不影响条目正确性。
+      await staged.restore().catch(() => undefined)
+      const reason = error instanceof Error ? error.message : String(error)
+      // 契约规定该错误可重试；details 携带 entryId 便于排查（不含任何路径）。
+      throw createEasyFillError(
+        'LIBRARY_FILE_CLEANUP_FAILED',
+        `资料文件清理失败，条目已保留，请重试：${reason}`,
+        true,
+        { entryId }
+      )
+    }
+
+    // 第二阶段（同步事务）：物理副本已不存在，删除条目行（entry_tag 级联清理）。
+    deleteLibraryEntry(this.db, ownerLocalId, entryId)
   }
 
   // ===== 内部：会话、对话框、标签校验与副本回收 =====
