@@ -1,0 +1,4 @@
+interface:
+  display_name: "EasyFill 计划并行执行"
+  short_description: "分析计划可并行性，按波次派发 subagent 并行执行并逐波过检查点"
+  default_prompt: "Use $subagent-execute-plan to execute the latest EasyFill development plan with parallel subagents and per-wave checkpoints."

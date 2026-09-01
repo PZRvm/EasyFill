@@ -1,0 +1,4 @@
+interface:
+  display_name: "EasyFill 开发计划"
+  short_description: "调研现状并编写可验收的 EasyFill 阶段计划"
+  default_prompt: "Use $write-plan to create an executable development plan for the next EasyFill stage."

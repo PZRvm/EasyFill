@@ -1,0 +1,4 @@
+interface:
+  display_name: "EasyFill 代码审查"
+  short_description: "按八项清单审查 EasyFill 代码改动并生成待办"
+  default_prompt: "Use $code-review to review the current EasyFill changes and record findings without fixing code."
