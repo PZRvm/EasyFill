@@ -375,13 +375,16 @@ export function useTaskDraft(): UseTaskDraftResult {
 
   // 错误面板的重试动作按错误来源回到对应操作（取消类错误不会进入错误面板）；
   // source 作用域按最近失败来源区分：资料库复制失败按原 entryId 列表重发，
-  // 系统文件选择失败则重开对话框。
+  // 系统文件选择失败则重开对话框。资料库来源失败的重试在闭包构造时快照
+  // entryId 列表（ref 为 null 时不构造该分支），消除对"ref 与 scopedError 恒同步"
+  // 的隐式依赖：后续新增 source 作用域错误路径也不会把 null 传进 handler。
+  const failedLibraryIds = failedLibraryEntryIds.current
   const retryAction =
     scopedError?.scope === 'target'
       ? () => void handleSelectTarget()
       : scopedError?.scope === 'source'
-        ? failedLibraryEntryIds.current
-          ? () => void handleAddSourcesFromLibrary(failedLibraryEntryIds.current as string[])
+        ? failedLibraryIds
+          ? () => void handleAddSourcesFromLibrary(failedLibraryIds)
           : () => void handleAddSources()
         : scopedError?.scope === 'files'
           ? () => void handlePrepareAndCheck()

@@ -7,7 +7,7 @@ import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
 import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
-import { isEasyFillError } from '@shared/errors'
+import { isEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
 import {
   deleteLibraryEntry,
@@ -154,6 +154,16 @@ function expectError(thrown: unknown): void {
 function tryCall(action: () => unknown): unknown {
   try {
     return action()
+  } catch (error) {
+    return error
+  }
+}
+
+/** 异步版本：捕获 Promise 拒绝（同步 tryCall 会把未 await 的 Promise 当返回值漏掉）。 */
+async function tryCallAsync(action: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await action()
+    return undefined
   } catch (error) {
     return error
   }
@@ -1042,5 +1052,84 @@ describe('EasyFillService 从资料库加入来源材料', () => {
     expect(captured).toMatchObject({ code: 'INTERNAL_ERROR', retryable: false })
     expect(ws.service.getTask(draft.taskId).sourceFiles).toBeUndefined()
     await expect(readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))).rejects.toThrow()
+  })
+})
+
+// 审查修复轮（20260902123753）：批次回收、重复归一与 ENOENT 转译。
+describe('EasyFillService 资料库来源审查修复', () => {
+  it('重复 entryId 归一：同一文件只复制一次，结果与单次加入一致', async () => {
+    const ws = await setup()
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/dup-normalize.pdf',
+      fileName: '重复选择.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'duplicate-id-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '重复条目任务' })
+
+    const sources = await ws.service.addSourceFilesFromLibrary(draft.taskId, [
+      entryId,
+      entryId,
+      entryId
+    ])
+    expect(sources).toHaveLength(1)
+    expect(sources[0]).toMatchObject({ fileName: '重复选择.pdf' })
+  })
+
+  it('批次第 2 项复制失败：第 1 项已复制副本被回收，任务零文件零行', async () => {
+    const ws = await setup()
+    // 第 1 条目有物理副本，第 2 条目只有 DB 行、副本文件缺失（制造复制中途失败）。
+    const okEntry = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/batch-ok.pdf',
+      fileName: '批次第一项.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'batch-first-bytes'
+    })
+    const missingEntry = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/batch-missing.pdf',
+      fileName: '批次第二项.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'batch-second-bytes'
+    })
+    await rm(join(ws.libraryDir, '2026/09/batch-missing.pdf'))
+    const draft = ws.service.createTaskDraft({ name: '批次失败任务' })
+
+    // 物理副本缺失 → 复制阶段 ENOENT → 转译为 LIBRARY_ENTRY_NOT_FOUND（中文提示）。
+    const thrown = await tryCallAsync(() =>
+      ws.service.addSourceFilesFromLibrary(draft.taskId, [okEntry, missingEntry])
+    )
+    expectError(thrown)
+    expect(thrown).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND' })
+    expect((thrown as EasyFillError).message).toContain('条目副本已不存在')
+
+    // 第 1 项已复制的副本被批次回收：无 DB 行且 files 目录为空（零孤儿副本；
+    // 目录本身由首次复制创建后留存，属任务目录骨架，任务删除时统一清理）。
+    expect(ws.service.getTask(draft.taskId).sourceFiles).toBeUndefined()
+    expect(await readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))).toEqual([])
+  })
+
+  it('失效条目错误 details 携带失效 entryId（不含路径）', async () => {
+    const ws = await setup()
+    const validEntry = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/details-ok.pdf',
+      fileName: '有效条目.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'details-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '失效条目任务' })
+
+    const thrown = await tryCallAsync(() =>
+      ws.service.addSourceFilesFromLibrary(draft.taskId, [validEntry, 'entry-gone'])
+    )
+    expectError(thrown)
+    expect(thrown).toMatchObject({
+      code: 'LIBRARY_ENTRY_NOT_FOUND',
+      retryable: false,
+      details: { entryIds: 'entry-gone' }
+    })
   })
 })

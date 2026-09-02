@@ -139,8 +139,23 @@ function clone<T>(value: T): T {
   return structuredClone(value)
 }
 
-function taskError(code: string, message: string, retryable: boolean): EasyFillError {
-  return createEasyFillError(code, message, retryable)
+function taskError(
+  code: string,
+  message: string,
+  retryable: boolean,
+  details?: EasyFillError['details']
+): EasyFillError {
+  return createEasyFillError(code, message, retryable, details)
+}
+
+/** 判别携带 Node 错误码的异常（如复制源消失的 ENOENT），用于转译底层 IO 错误。 */
+function isNodeErrorWithCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === code
+  )
 }
 
 function nowIso(): string {
@@ -564,22 +579,50 @@ export class EasyFillService {
     const record = getTaskById(this.db, id)
     this.assertFileCollectionEditable(record.status)
 
+    // 入口归一去重：绕过 UI 的重复 entryId 不做整文件复制（结果一致但纯浪费 IO，
+    // 且重复项会虚占 20 的数量上限）；保序去重后重新过一遍契约上限。
+    const uniqueIds = [...new Set(ids)]
+    const { entryIds: normalizedIds } = addSourceFilesFromLibraryInputSchema.parse({
+      taskId: id,
+      entryIds: uniqueIds
+    })
+
     // 先全部校验再开始复制：任一条目不存在（含跨 owner 不可见，仓储按 owner 隔离
-    // 读取、不泄露存在性）即整体失败，保证零复制零写入，不产生半写状态。
-    const entries = ids.map((entryId) => {
+    // 读取、不泄露存在性）即整体失败，保证零复制零写入，不产生半写状态；
+    // 失效 entryId 进 details（不含任何路径），便于定位是哪几条已失效。
+    const missingEntryIds: string[] = []
+    const entries = normalizedIds.map((entryId) => {
       const entry = getLibraryEntryById(this.db, session.user.id, entryId)
       if (!entry) {
-        throw taskError('LIBRARY_ENTRY_NOT_FOUND', '未找到要加入的资料库条目', false)
+        missingEntryIds.push(entryId)
+        return null
       }
       return entry
     })
+    if (missingEntryIds.length > 0) {
+      throw taskError(
+        'LIBRARY_ENTRY_NOT_FOUND',
+        '所选资料条目已不存在（可能已被删除），请重新打开选择器重选',
+        false,
+        { entryIds: missingEntryIds.join(',') }
+      )
+    }
     const libraryStore = this.resolveLibraryStore()
     // storageKey 只在 Main 内解析为库内绝对路径，Renderer 全程零路径。
     const picks = entries.map((entry) => ({
-      sourcePath: libraryStore.resolve(entry.storageKey),
-      fileName: entry.fileName
+      sourcePath: libraryStore.resolve(entry!.storageKey),
+      fileName: entry!.fileName
     }))
-    return this.appendSourceFiles(id, picks)
+    try {
+      return await this.appendSourceFiles(id, picks)
+    } catch (error) {
+      // 校验与复制之间存在竞态窗口：条目副本若被并发删除/暂存改名，copyIntoTask
+      // 会抛原始 ENOENT（英文）。转译为契约错误码与中文提示，不把底层错误直达用户。
+      if (isNodeErrorWithCode(error, 'ENOENT')) {
+        throw taskError('LIBRARY_ENTRY_NOT_FOUND', '条目副本已不存在，请刷新资料库后重选', false)
+      }
+      throw error
+    }
   }
 
   /**
@@ -599,33 +642,58 @@ export class EasyFillService {
     const existingHashes = new Set((current.sourceFiles ?? []).map((file) => file.contentHash))
     const newFileRefs = new Map<string, string>()
     const additions: TaskFile[] = []
+    // 本批已成功复制、尚未落库的副本引用：批次中途失败时整体回收，
+    // 避免"文件已写、数据库零行"的跨资源孤儿（对齐资料库上传的整批回收口径）。
+    const batchCopiedRefs: string[] = []
     let fileSeq = this.nextFileSequence(current)
     let sourceSeq = this.nextSourceSequence(current)
-    for (const { sourcePath, fileName } of picks) {
-      const copy = await this.store.copyIntoTask(taskId, sourcePath, 'source')
-      if (existingHashes.has(copy.contentHash)) {
-        // 重复内容即时清理副本并跳过：按内容 Hash 复用，容量不会二次累计。
-        await this.store.removeFile(copy.pathRef)
-        continue
+    try {
+      for (const { sourcePath, fileName } of picks) {
+        const copy = await this.store.copyIntoTask(taskId, sourcePath, 'source')
+        batchCopiedRefs.push(copy.pathRef)
+        if (existingHashes.has(copy.contentHash)) {
+          // 重复内容即时清理副本并跳过：按内容 Hash 复用，容量不会二次累计。
+          await this.store.removeFile(copy.pathRef)
+          batchCopiedRefs.pop()
+          continue
+        }
+        existingHashes.add(copy.contentHash)
+        const file: TaskFile = {
+          id: `${taskId}-file-${fileSeq}`,
+          taskId,
+          role: 'source',
+          sourceId: `source-${sourceSeq}`,
+          fileName,
+          extension: copy.extension,
+          mimeType: copy.mimeType,
+          sizeBytes: copy.sizeBytes,
+          contentHash: copy.contentHash,
+          status: 'pending',
+          estimatedInputUnits: estimateInputUnits(copy.sizeBytes)
+        }
+        fileSeq += 1
+        sourceSeq += 1
+        additions.push(file)
+        newFileRefs.set(file.id, copy.pathRef)
       }
-      existingHashes.add(copy.contentHash)
-      const file: TaskFile = {
-        id: `${taskId}-file-${fileSeq}`,
-        taskId,
-        role: 'source',
-        sourceId: `source-${sourceSeq}`,
-        fileName,
-        extension: copy.extension,
-        mimeType: copy.mimeType,
-        sizeBytes: copy.sizeBytes,
-        contentHash: copy.contentHash,
-        status: 'pending',
-        estimatedInputUnits: estimateInputUnits(copy.sizeBytes)
+    } catch (batchError) {
+      // 本批复制中途失败：尽力回收已复制的副本（DB 侧尚无任何行，回收后回到
+      // 零复制零写入状态）；单个回收失败记 task_event，不掩盖原始错误。
+      for (const pathRef of batchCopiedRefs) {
+        try {
+          await this.store.removeFile(pathRef)
+        } catch (reclaimError) {
+          const message =
+            reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
+          appendTaskEvent(this.db, {
+            taskId,
+            eventType: FILE_CLEANUP_FAILED_EVENT,
+            errorCode: 'TASK_FILE_CLEANUP_FAILED',
+            detail: { pathRef, message }
+          })
+        }
       }
-      fileSeq += 1
-      sourceSeq += 1
-      additions.push(file)
-      newFileRefs.set(file.id, copy.pathRef)
+      throw batchError
     }
 
     if (additions.length === 0) {
