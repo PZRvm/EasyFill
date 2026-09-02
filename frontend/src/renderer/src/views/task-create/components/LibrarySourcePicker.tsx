@@ -360,8 +360,9 @@ export function LibrarySourcePicker({
   const [selectedTag, setSelectedTag] = useState('')
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
-  // 对话框内不提供每页条数切换：固定契约默认 20 条，分页栏为无框纯翻页形态。
-  const pageSize = DEFAULT_PAGE_SIZE
+  // 对话框内不提供每页条数切换：固定每页 5 条（对话框可视高度有限，紧凑翻页），
+  // 分页栏为无框纯翻页形态；标签池汇总请求仍取契约最大 20 以覆盖更多条目。
+  const pageSize = 5
   // 已选条目集合按 entryId 记录（跨页、跨筛选保持），确认时整体上送。
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
   // 错误重拉信号：自增一次即按当前筛选重新请求当前页（保留用户已输入的条件）。

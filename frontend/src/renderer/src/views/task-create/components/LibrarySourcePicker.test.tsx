@@ -82,7 +82,7 @@ const baseEntries: LibraryEntry[] = [
   })
 ]
 
-/** 批量夹具：固定每页 20 条后，多页场景需要 >20 条（42 条 = 3 页）。 */
+/** 批量夹具：选择器固定每页 5 条，12 条即形成 3 页的多页场景。 */
 function buildBulkEntries(count: number, taggedCount: number): LibraryEntry[] {
   return Array.from({ length: count }, (_, index) =>
     createEntry({
@@ -188,56 +188,58 @@ describe('任务创建页资料库来源选择器', () => {
     expect(within(dialog).getByText('第 1 / 1 页 · 共 4 条')).toBeInTheDocument()
     expect(within(dialog).getByText('已选 0 / 20 份')).toBeInTheDocument()
 
-    // 挂载时的当前页请求与标签池请求都显式携带分页默认参数。
+    // 挂载时的当前页请求固定每页 5 条；标签池汇总请求仍取契约最大 20 条。
+    expect(apiMocks.library.list).toHaveBeenCalledWith({ page: 1, pageSize: 5 })
     expect(apiMocks.library.list).toHaveBeenCalledWith({ page: 1, pageSize: 20 })
   })
 
   it('名称搜索与标签筛选按服务端过滤请求，且筛选变化重置回第 1 页', async () => {
     const user = userEvent.setup()
-    // 42 条（3 页）/ 标签命中 22 条（2 页）：固定每页 20 条构造多页场景；
+    // 12 条（3 页）/ 标签命中 6 条（2 页）：固定每页 5 条构造多页场景；
     // 对话框内不提供每页条数切换（负向断言）。
-    mockLibraryServer(() => buildBulkEntries(42, 22))
+    mockLibraryServer(() => buildBulkEntries(12, 6))
     renderPicker()
 
     await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
     expect(screen.queryByRole('combobox', { name: '每页显示条数' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    expect(screen.getByText('第 2 / 3 页 · 共 42 条')).toBeInTheDocument()
+    expect(screen.getByText('第 2 / 3 页 · 共 12 条')).toBeInTheDocument()
 
     await user.selectOptions(screen.getByRole('combobox', { name: '按标签筛选' }), '个人信息')
-    expect(screen.getByText('第 1 / 2 页 · 共 22 条')).toBeInTheDocument()
+    expect(screen.getByText('第 1 / 2 页 · 共 6 条')).toBeInTheDocument()
     expect(apiMocks.library.list).toHaveBeenLastCalledWith({
       tag: '个人信息',
       page: 1,
-      pageSize: 20
+      pageSize: 5
     })
 
-    // 标签命中的 22 条中名称含"3"的只有第 3、13 条。
+    // 标签命中的 6 条中名称含"3"的只有第 3 条。
     await user.type(screen.getByRole('textbox', { name: '搜索资料名称' }), '3')
-    expect(screen.getByText('第 1 / 1 页 · 共 2 条')).toBeInTheDocument()
+    expect(screen.getByText('第 1 / 1 页 · 共 1 条')).toBeInTheDocument()
     // 关键词请求在标签筛选仍然生效时叠加携带 tag 字段。
     expect(apiMocks.library.list).toHaveBeenLastCalledWith({
       tag: '个人信息',
       keyword: '3',
       page: 1,
-      pageSize: 20
+      pageSize: 5
     })
   })
 
   it('翻页请求携带目标页码，卡片随新页数据刷新', async () => {
     const user = userEvent.setup()
-    mockLibraryServer(() => buildBulkEntries(42, 0))
+    mockLibraryServer(() => buildBulkEntries(12, 0))
     renderPicker()
 
     await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
-    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 1, pageSize: 20 })
+    // 挂载期第一笔是当前页请求（每页 5 条），随后才是标签池汇总（每页 20 条）。
+    expect(apiMocks.library.list).toHaveBeenNthCalledWith(1, { page: 1, pageSize: 5 })
 
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    expect(screen.getByText('第 2 / 3 页 · 共 42 条')).toBeInTheDocument()
-    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 2, pageSize: 20 })
-    // 每页 20 条时第 2 页展示第 21、22 条，第 1 页的条目不再出现。
-    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 21' })).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 22' })).toBeInTheDocument()
+    expect(screen.getByText('第 2 / 3 页 · 共 12 条')).toBeInTheDocument()
+    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 2, pageSize: 5 })
+    // 每页 5 条时第 2 页展示第 6-10 条，第 1 页的条目不再出现。
+    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 6' })).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 10' })).toBeInTheDocument()
     expect(screen.queryByRole('checkbox', { name: '选择 批量演示资料 1' })).not.toBeInTheDocument()
   })
 
@@ -245,7 +247,7 @@ describe('任务创建页资料库来源选择器', () => {
     const user = userEvent.setup()
     const onConfirm = vi.fn()
     const onClose = vi.fn()
-    mockLibraryServer(() => buildBulkEntries(42, 0))
+    mockLibraryServer(() => buildBulkEntries(12, 0))
     renderPicker(onClose, onConfirm)
 
     await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
@@ -256,13 +258,13 @@ describe('任务创建页资料库来源选择器', () => {
     expect(screen.getByText('已选 1 / 20 份')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    await user.click(screen.getByRole('checkbox', { name: '选择 批量演示资料 21' }))
+    await user.click(screen.getByRole('checkbox', { name: '选择 批量演示资料 6' }))
     expect(screen.getByText('已选 2 / 20 份')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '确认添加 2 份' })).toBeEnabled()
 
     await user.click(screen.getByRole('button', { name: '确认添加 2 份' }))
     expect(onConfirm).toHaveBeenCalledTimes(1)
-    expect(onConfirm).toHaveBeenCalledWith(['library-entry-bulk-1', 'library-entry-bulk-21'])
+    expect(onConfirm).toHaveBeenCalledWith(['library-entry-bulk-1', 'library-entry-bulk-6'])
     expect(onClose).not.toHaveBeenCalled()
   })
 
