@@ -136,7 +136,7 @@
 
 任务：
 
-- 客户端 v2 迁移：`fill_task.task_type`、`analysis_version.prompt`（生成必填 / 填表可选）、`task_artifact.artifact_type` 扩 `markdown`（database-design §2.13）。
+- 客户端 v2 迁移：`fill_task.task_type`、`analysis_version.prompt`（生成必填 / 填表可选）、`task_artifact.artifact_type` 扩 `markdown`（database-design §2.13）；服务端 v2 迁移：`remote_task.task_type` 与 `remote_task.prompt_hash`（database-design §3.9）。
 - 后端生成 API：复用逐文件 MarkItDown 适配与两级 Context Budget，单次模型生成 Markdown，非空与长度校验后登记产物。
 - 生成任务状态机为填表任务子集（不进入 awaiting_user_input/filling/validating）。
 - 客户端接线真实生成链路；结果页 Markdown 预览、复制与 `.md` 导出真实化；重新提问生成新版本，旧版本保留。
