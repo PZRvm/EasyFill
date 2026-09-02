@@ -1,23 +1,24 @@
 # 后端项目骨架说明
 
-> 版本：2.1（2026-09-01 明确本地资料库为纯客户端能力【3.1 追加】）
+> 版本：2.4（2026-09-02 工程裁决：src 直挂模块、AI 目录收拢 agent/、venv + requirements.txt、api 按模块纵向切分）
 >
-> 更新日期：2026-08-31
+> 更新日期：2026-09-02
 >
-> 范围基准：[PRD 3.0](../PRD.md) 与 [MVP 功能清单 3.0](../MVP功能清单.md)
+> 范围基准：[PRD 3.3](../PRD.md) 与 [MVP 功能清单 3.3](../MVP功能清单.md)
 
 ## 1. 后端职责
 
-Flask 后端负责用户鉴权、任务所有权、Provider 管理、上下文容量复核、完整任务上下文提交、模型结构化输出校验、人工介入状态和校验编排。
+Flask 后端负责用户鉴权、任务所有权、来源文件完整内容适配（任务执行时逐文件调用 MarkItDown【3.3 变更】）、Provider 管理、上下文容量精确复核、完整任务上下文提交、模型结构化输出校验、人工介入状态和校验编排。
 
 ```text
 Electron 任务
 ├── 一张目标 .xlsx
 ├── Form Schema
-└── 全部来源文档
-        ↓ 整批提交
+└── 全部来源文档（原始文件）
+        ↓ 整批上传（multipart）
 Flask API
-        ↓ 容量与完整性复核
+        ↓ 逐文件 MarkItDown 内容适配【3.3 变更】
+        ↓ 容量与完整性复核（基于适配后实际内容）
 Direct-Context Workflow
         ↓
 LLM Provider（百炼，后续可替换学校服务）
@@ -33,14 +34,18 @@ LLM Provider（百炼，后续可替换学校服务）
 
 ## 2. 推荐技术栈
 
-- Python 3.12+
+- Python 3.12+（本机 3.13.9）
+- 依赖管理：venv 虚拟环境 + `requirements.txt` / `requirements-dev.txt`【2026-09-02 裁决】
 - Flask：HTTP API 与管理命令
 - Pydantic：请求、响应和模型输出校验
+- MarkItDown：来源文件完整内容适配（任务执行时逐文件调用，覆盖 PDF/DOCX/XLSX/TXT/图片）【3.3 变更】
 - LangGraph：任务状态、有限重试和 Human-in-the-loop
-- SQLAlchemy + 迁移工具：用户、远程任务、检查点和 Provider 配置
+- SQLAlchemy 2.x + Alembic：用户、远程任务、检查点和 Provider 配置建模与迁移（SQLite 变更走 batch 模式，迁移连接显式关闭外键后再由业务连接校验完整性）
 - JWT：EasyFill 会话鉴权
 - Provider SDK 或受控 HTTP Client：百炼及后续学校服务
-- pytest：单元、契约和集成测试
+- ruff：lint 与格式化；pytest：单元、契约和集成测试
+
+依赖版本以 `requirements.txt` 的 pip freeze 固化为准，安装时选取适配本机 Python 3.13 的最新稳定版（2026-09 基线：Flask 3.1.3、SQLAlchemy 2.0.52、Alembic 1.19.1、Pydantic 2.13.5、ruff 0.16.5、pytest 9.1.1，均官方支持 Python 3.13）。
 
 LangGraph 只表达任务编排，不增加检索或逐文档事实抽取节点。
 
@@ -48,76 +53,103 @@ LangGraph 只表达任务编排，不增加检索或逐文档事实抽取节点�
 
 ```text
 backend/
-├── pyproject.toml
-├── .env.example
-├── src/easyfill/
+├── requirements.txt               # 运行时依赖（pip freeze 固化版本）
+├── requirements-dev.txt           # 开发依赖（pytest、ruff）
+├── ruff.toml                      # lint 与格式化配置（行宽 100）
+├── .env.example                   # 环境变量样例（无真实 Secret）
+├── alembic.ini
+├── data/                          # 运行时 SQLite（gitignore）
+├── src/                           # 单一项目，模块直挂 src/，不建 easyfill 包名层【2026-09-02 裁决】
 │   ├── app.py
 │   ├── config.py
-│   ├── api/
-│   │   ├── auth.py
-│   │   ├── health.py
-│   │   ├── provider.py
-│   │   └── tasks.py
-│   ├── auth/
-│   │   ├── service.py
-│   │   ├── password.py
-│   │   └── jwt.py
-│   ├── workflows/
-│   │   ├── graph.py
-│   │   ├── state.py
-│   │   ├── routing.py
-│   │   └── nodes/
-│   │       ├── verify_task_files.py
-│   │       ├── verify_context_budget.py
-│   │       ├── analyze_direct_context.py
-│   │       ├── validate_model_output.py
-│   │       ├── await_human_review.py
-│   │       ├── validate_fill_result.py
-│   │       └── build_report.py
-│   ├── providers/
-│   │   ├── base.py
-│   │   ├── registry.py
-│   │   ├── file_lifecycle.py
-│   │   ├── auth/
-│   │   │   ├── api_key.py
-│   │   │   ├── service_token.py
-│   │   │   └── delegated_user.py
-│   │   ├── mock.py
-│   │   ├── bailian.py
-│   │   └── school.py
-│   ├── schemas/
-│   │   ├── auth.py
-│   │   ├── task_file.py
-│   │   ├── context_budget.py
-│   │   ├── form_schema.py
-│   │   ├── direct_analysis.py
-│   │   ├── field_decision.py
-│   │   └── report.py
-│   ├── services/
-│   │   ├── task_service.py
-│   │   ├── context_service.py
-│   │   ├── analysis_service.py
-│   │   ├── temporary_file_service.py
-│   │   └── validation_service.py
+│   ├── errors.py
+│   ├── schemas/                   # 仅跨模块共享 Schema（统一响应信封等），模块私有 Schema 不放这里
+│   │   └── responses.py
+│   ├── api/                       # 按模块纵向切分，每模块固定 router.py + service.py + schema.py 三件套【2026-09-02 裁决】
+│   │   ├── health/                # 简单模块示例：三件套文件即可
+│   │   │   ├── router.py          # 路由与请求校验（GET /api/health）
+│   │   │   ├── service.py         # 模块业务编排（DB 连通探针）
+│   │   │   └── schema.py          # 模块请求/响应模型
+│   │   ├── provider/
+│   │   │   ├── router.py
+│   │   │   ├── service.py
+│   │   │   └── schema.py
+│   │   ├── auth/                  # 阶段 4：service 内容多时由 service.py 升级为 service/ 目录按功能拆分
+│   │   │   ├── router.py
+│   │   │   ├── service/
+│   │   │   │   ├── auth_service.py
+│   │   │   │   ├── password.py
+│   │   │   │   └── jwt.py
+│   │   │   └── schema.py
+│   │   └── tasks/                 # 阶段 4：service 与 schema 均升级为目录的完整示例
+│   │       ├── router.py
+│   │       ├── service/
+│   │       │   ├── task_service.py
+│   │       │   ├── capacity_service.py
+│   │       │   ├── analysis_service.py
+│   │       │   ├── temporary_file_service.py
+│   │       │   └── validation_service.py
+│   │       └── schema/
+│   │           ├── task_file.py
+│   │           ├── context_budget.py
+│   │           ├── form_schema.py
+│   │           ├── direct_analysis.py
+│   │           ├── field_decision.py
+│   │           └── report.py
+│   ├── agent/                     # AI 相关目录统一收拢【2026-09-02 裁决】
+│   │   ├── providers/             # LLM Provider 抽象与适配（Registry、Mock、百炼、School）
+│   │   │   ├── base.py
+│   │   │   ├── registry.py
+│   │   │   ├── file_lifecycle.py
+│   │   │   ├── auth/
+│   │   │   │   ├── api_key.py
+│   │   │   │   ├── service_token.py
+│   │   │   │   └── delegated_user.py
+│   │   │   ├── mock.py
+│   │   │   ├── bailian.py
+│   │   │   └── school.py
+│   │   ├── workflows/             # LangGraph 直接上下文工作流（State、路由与节点）
+│   │   │   ├── graph.py
+│   │   │   ├── state.py
+│   │   │   ├── routing.py
+│   │   │   └── nodes/
+│   │   │       ├── verify_task_files.py
+│   │   │       ├── adapt_source_files.py
+│   │   │       ├── verify_context_budget.py
+│   │   │       ├── analyze_direct_context.py
+│   │   │       ├── validate_model_output.py
+│   │   │       ├── await_human_review.py
+│   │   │       ├── validate_fill_result.py
+│   │   │       └── build_report.py
+│   │   └── adaptation/            # MarkItDown 逐文件内容适配
+│   │       ├── markitdown_adapter.py
+│   │       └── completeness.py
 │   ├── commands/
 │   │   └── provider.py
-│   ├── persistence/
-│   │   ├── models.py
-│   │   ├── repositories.py
-│   │   └── migrations/
-│   └── errors.py
+│   └── persistence/
+│       ├── db.py
+│       ├── models.py
+│       ├── repositories.py
+│       └── migrations/
 └── tests/
     ├── unit/
     ├── contract/
     └── integration/
+
+说明：
+- `src` 是唯一顶层包（应用入口 `flask --app src.app`）。
+- providers、workflows、adaptation 均为 AI 相关能力，统一收纳于 `src/agent/` 之下，阶段 4 起逐模块填充实现。
+- `src/api/` 按模块纵向切分：每个模块目录固定包含 `router.py`、`service.py`、`schema.py`；当 `service.py` 或 `schema.py` 内容膨胀时，升级为 `service/`、`schema/` 目录并按功能拆分多个文件（目录内 `__init__.py` 聚合导出，`router.py` 只依赖聚合入口）。
+- 跨模块共享的 Schema（统一响应信封等）放顶层 `src/schemas/`，不得放入单一模块；模块间不互相 import 对方内部文件。
 ```
 
 ## 4. 分层约束
 
 | 层 | 可以做 | 禁止做 |
 |---|---|---|
-| API | 鉴权、DTO 校验、multipart/文件引用接收、调用应用服务 | 拼 Prompt、直接访问 Provider、保存客户端路径 |
-| Service | 所有权、整批文件校验、上下文预算、用例编排、事务边界 | 建设资料库、索引或跨任务用户记忆 |
+| 模块 router（`api/<模块>/router.py`） | 鉴权、DTO 校验、multipart/文件引用接收、调用本模块 service | 拼 Prompt、直接访问 Provider 或数据库、保存客户端路径 |
+| 模块 service（`api/<模块>/service.py` 或 `service/` 目录） | 所有权、整批文件校验、来源文件逐文件 MarkItDown 适配调度、上下文预算、用例编排、事务边界 | 建设资料库、索引或跨任务用户记忆；跨模块 import 其他模块内部文件 |
+| Adaptation | 逐文件调用 MarkItDown 生成模型可读表示、完整性校验、适配版本记录【3.3 变更】 | 按相关性裁剪内容、生成 Fact/Embedding/索引、跨任务缓存适配结果 |
 | Workflow | 状态转换、有限重试、人工暂停和恢复 | 逐文档事实抽取、相关片段检索、信任未校验模型文本 |
 | Provider | 文件准备、模型调用、取消、临时文件删除、错误归一化 | 包含业务状态机或 Excel 写入规则 |
 | Persistence | 用户、远程任务、绑定、最小检查点和审计 | 保存长期个人资料库、客户端绝对路径或完整敏感日志 |
@@ -126,42 +158,45 @@ backend/
 
 ```mermaid
 flowchart LR
-    A["Verify Task Files"] --> B["Verify Context Budget"]
-    B --> C{"完整任务可一次处理?"}
-    C -->|"否"| D["Return Blocking Error"]
-    C -->|"是"| E["Analyze Direct Context"]
-    E --> F["Validate Model Output"]
-    F --> G{"输出有效?"}
-    G -->|"否，仍可重试"| E
-    G -->|"否，停止"| H["Return Provider Error"]
-    G -->|"是"| I{"存在风险字段?"}
-    I -->|"是"| J["Interrupt for Human Review"]
-    J --> K["Resume"]
-    I -->|"否"| L["Ready to Fill"]
-    K --> L
-    L --> M["Validate Fill Result"]
-    M --> N["Build Report"]
+    A["Verify Task Files"] --> B["Adapt Source Files (MarkItDown)"]
+    B --> C["Verify Context Budget"]
+    C --> D{"完整任务可一次处理?"}
+    D -->|"否"| E["Return Blocking Error"]
+    D -->|"是"| F["Analyze Direct Context"]
+    F --> G["Validate Model Output"]
+    G --> H{"输出有效?"}
+    H -->|"否，仍可重试"| F
+    H -->|"否，停止"| I["Return Provider Error"]
+    H -->|"是"| J{"存在风险字段?"}
+    J -->|"是"| K["Interrupt for Human Review"]
+    K --> L["Resume"]
+    J -->|"否"| M["Ready to Fill"]
+    L --> M
+    M --> N["Validate Fill Result"]
+    N --> O["Build Report"]
 ```
 
 约束：
 
+- `Adapt Source Files` 对每份来源文件分别调用 MarkItDown，独立转换、独立成败；任一文件转换失败或产出为空时整批失败，不跳过、不降级【3.3 变更】。
 - `Analyze Direct Context` 是唯一主模型分析节点。
-- 该节点的输入包含目标表完整表示、Form Schema 和全部来源文件。
+- 该节点的输入包含目标表完整表示、Form Schema 和全部来源文件的适配结果。
 - 重试时文件集合、Hash、Analysis Version 和 Provider Binding 必须保持不变。
 - 不得增加 `Retrieve Knowledge`、`Match Retrieved Evidence`、Fact 抽取或向量召回节点。
 - 客户端负责实际 Excel 写入；后端只接收写入摘要并编排校验。
 
 ## 6. 上下文与整批提交
 
-后端必须再次校验客户端提交的 Context Budget，不能只信任客户端结果。
+后端必须基于逐文件 MarkItDown 适配后的实际内容精确计算并复核 Context Budget，不能只信任客户端的元数据粗估【3.3 变更】。
 
 校验至少包括：
 
 - 目标表存在且只有一张；
 - 来源文件至少一份；
+- 每份来源文件的 MarkItDown 适配成功且产出覆盖文件可读内容；
 - 文件数量、单文件大小、MIME 和输入模式符合 Provider 能力；
 - 客户端能力版本与任务 Provider Binding 一致；
-- 预计输入、预留输出和安全余量不超过 Provider 上限；
+- 基于适配结果的预计输入、预留输出和安全余量不超过 Provider 上限；
 - 所有上传对象或 Provider 临时文件引用均属于当前任务和用户。
 
 整批原子语义：
@@ -303,7 +338,8 @@ Renderer 不得解析供应商错误文本。
 ## 12. 测试与验收门禁
 
 - 未登录、越权和过期 Token 请求被拒绝。
-- 任一文件准备失败时不发生模型调用。
+- 五类 Golden Files 经逐文件 MarkItDown 适配后全部预期内容进入 Provider 输入表示【3.3 变更】。
+- 任一文件适配或准备失败时不发生模型调用。
 - 容量超限时不创建摘要、片段或部分分析结果。
 - 主模型调用包含目标表、Form Schema 和全部来源文件引用。
 - 重试保持相同 Analysis Version 和文件 Hash 集合。

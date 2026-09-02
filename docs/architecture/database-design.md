@@ -1,8 +1,10 @@
-# 数据库说明
+# 数据库说明（含 ER 图与表职责说明）
 
-> 版本：2.1（2026-09-01 追加本地资料库表【3.1 追加】）
+> 原 `docs/database/er-diagram.md`（全字段 ER 图 + 表职责 + 两库边界）已于 2026-09-03 合并进本文档（§2.1 / §3.1 / §8），该文件与 `docs/database/` 目录随之删除；本文档是数据库结构的唯一权威来源。
+
+> 版本：3.2（2026-09-03 prompt 必填范围修正：生成必填、填表选填【3.8 修订】；同日早前：时间口径改为中国标准时间——服务端北京墙钟、客户端 Unix 毫秒 + DTO 输出 +08:00 北京时间）
 >
-> 更新日期：2026-08-31
+> 更新日期：2026-09-03
 
 ## 1. 数据存储原则
 
@@ -11,34 +13,251 @@ EasyFill 只持久化完成和复现填表任务所需的数据，不建设个�
 | 数据层 | 位置 | 保存内容 | 明确不保存 |
 |---|---|---|---|
 | 客户端 SQLite | Electron 本地 | 本地任务、任务文件、Form Schema、字段决策、来源引用、用户操作、校验和产物引用 | 密码、Provider Key、DocumentUnit、Fact、FTS、Vector |
-| 本地文件目录 | Electron 本地 | 目标表、来源文件受控副本、完整内容适配临时文件、输出文件和报告 | 服务端凭据、跨任务知识索引 |
+| 本地文件目录 | Electron 本地 | 目标表、来源文件受控副本、输出文件和报告（适配在服务端执行，不产生本地适配临时文件【3.3 变更】） | 服务端凭据、跨任务知识索引 |
 | 后端数据库 | Flask 服务端 | 用户、会话、远程任务、工作流检查点、Provider Binding、临时文件引用和审计 | 客户端绝对路径、长期个人资料库、完整正文日志 |
 
 客户端任务数据库用于历史、恢复和产物版本；后端数据库只服务鉴权、远程工作流和 Provider 文件生命周期。
 
 ## 2. 客户端数据库
 
-### 2.1 核心实体
+15 张业务表（任务域 12 + 资料库域 3）总览：
+
+| 表 | 职责 | 域 |
+|---|---|---|
+| `fill_task` | 任务主表：名称、状态机当前态、活跃分析版本与失败摘要 | 任务 |
+| `task_file` | 任务文件：目标表与来源文件受控副本记录（Hash、状态、相对引用） | 任务 |
+| `analysis_version` | 不可变分析版本：绑定文件集合 Hash、Provider Binding 与容量结果 | 任务 |
+| `form_schema` | 目标工作簿结构快照：Schema 版本与不可识别区域 | 任务 |
+| `form_field` | 表单字段：写入白名单位置、类型与约束 | 任务 |
+| `field_decision` | 字段决策：四类状态、建议值、最终值与审核标记 | 任务 |
+| `field_candidate` | 冲突候选值：按稳定顺序保存全部候选 | 任务 |
+| `source_reference` | 来源引用：决策/候选指向本任务来源文件与位置 | 任务 |
+| `user_action` | 用户操作审计：冲突选择、补充、修改与覆盖确认 | 任务 |
+| `validation_issue` | 校验问题：类型、严重级别与可读信息 | 任务 |
+| `task_artifact` | 任务产物：原始/输出/报告/预览的版本化文件登记 | 任务 |
+| `task_event` | 任务事件：状态变化、错误码、耗时与用量摘要 | 任务 |
+| `library_entry` | 资料库条目：仅元数据 + 副本存储键 | 资料库 |
+| `library_tag` | 资料库标签：用户空间内唯一命名 | 资料库 |
+| `library_entry_tag` | 条目-标签关联表 | 资料库 |
+
+### 2.1 ER 图（全字段）
+
+15 张业务表全字段关系图（列、类型与约束注释逐列对齐迁移 DDL；任务域 12 + 资料库域 3；时间列 INTEGER Unix 毫秒（DTO 北京时间读出）、布尔列 INTEGER 0/1）：
 
 ```mermaid
 erDiagram
-    FILL_TASK ||--o{ TASK_FILE : contains
-    FILL_TASK ||--o{ ANALYSIS_VERSION : produces
-    ANALYSIS_VERSION ||--o| FORM_SCHEMA : uses
-    FORM_SCHEMA ||--o{ FORM_FIELD : contains
-    ANALYSIS_VERSION ||--o{ FIELD_DECISION : returns
-    FIELD_DECISION ||--o{ FIELD_CANDIDATE : has
-    FIELD_DECISION ||--o{ SOURCE_REFERENCE : cites
-    FIELD_CANDIDATE ||--o{ SOURCE_REFERENCE : cites
-    FILL_TASK ||--o{ USER_ACTION : records
-    FILL_TASK ||--o{ VALIDATION_ISSUE : reports
-    FILL_TASK ||--o{ TASK_ARTIFACT : produces
-    FILL_TASK ||--o{ TASK_EVENT : tracks
-    LIBRARY_ENTRY ||--o{ LIBRARY_ENTRY_TAG : has
-    LIBRARY_TAG ||--o{ LIBRARY_ENTRY_TAG : groups
+    fill_task {
+        text id PK "本地任务 UUID"
+        text owner_local_id "本地用户空间隔离键"
+        text remote_task_id "可空，逻辑关联服务端 remote_task.id"
+        text name "任务名称"
+        text status "draft…cancelled 共 11 态"
+        integer active_analysis_version "可空，当前分析版本号"
+        integer created_at "Unix 毫秒（北京时间读出）"
+        integer updated_at "Unix 毫秒（北京时间读出）"
+        integer completed_at "可空，完成时间"
+        text error_code "可空，脱敏错误码"
+        text error_message "可空，失败摘要"
+        text presentation_json "仅 { progress, steps } 展示快照"
+    }
+    task_file {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        text role "target_workbook 或 source"
+        text source_id "任务内稳定 ID，目标表为空，部分唯一索引"
+        text name "文件名"
+        text extension "扩展名"
+        text mime_type "MIME 类型"
+        integer size_bytes "字节数，CHECK >= 0"
+        text content_hash "SHA-256，完整性与重复提示"
+        text path_ref "应用目录内相对引用，永不外发"
+        text status "pending/reading/ready/failed"
+        text adapter_id "可空，后端适配器标识"
+        text adapter_version "可空，MarkItDown 封装版本，服务端回填"
+        integer estimated_input_units "可空，预计占用粗估值"
+        text error_code "可空，读取失败错误码"
+        text error_message "可空，读取失败摘要"
+        integer created_at "Unix 毫秒（北京时间读出）"
+        integer updated_at "Unix 毫秒（北京时间读出）"
+    }
+    analysis_version {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        integer version "UNIQUE(task_id, version)，版本只增"
+        text file_set_hash "文件集合 Hash 稳定摘要"
+        text provider_id "Provider Binding"
+        text model_id "Provider Binding"
+        text adapter_version "适配器版本"
+        text capability_version "能力版本"
+        integer context_limit "Provider 容量上限"
+        integer estimated_input "预计输入占用"
+        integer reserved_output "输出预留"
+        integer safety_margin "安全余量"
+        text budget_status "checking/fits/exceeded/unknown"
+        text budget_context_json "仅 { checkedAt, blockingReasons }"
+        text output_schema_version "模型输出 Schema 版本"
+        text request_id "可空，Provider 请求 ID"
+        integer started_at "可空，执行开始（Unix 毫秒）"
+        integer finished_at "可空，执行结束（Unix 毫秒）"
+        text status "prepared/analyzing/succeeded/failed/cancelled"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    form_schema {
+        text id PK
+        text analysis_version_id FK, UK "UNIQUE，每版本至多一份"
+        text workbook_name "目标工作簿名"
+        text schema_version "Schema 结构版本"
+        text unrecognized_regions_json "不可识别区域列表，默认 []"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    form_field {
+        text id PK
+        text form_schema_id FK "ON DELETE CASCADE"
+        text label "字段显示名"
+        text semantic_type "可空，语义类型"
+        text sheet "写入白名单位置"
+        text target_range "写入白名单位置"
+        text data_type "string/number/date/boolean"
+        integer required "0/1"
+        integer max_length "可空，长度约束"
+        text format "可空，格式约束"
+        text existing_value "可空，原表已有值快照"
+        integer generative "0/1，是否允许生成性内容"
+        integer sort_order "稳定排序，默认 0"
+    }
+    field_decision {
+        text id PK
+        text analysis_version_id FK "ON DELETE CASCADE"
+        text field_id "UNIQUE(analysis_version_id, field_id)"
+        text label "字段标签版本内快照"
+        integer required "必填性版本内快照"
+        text status "Confirmed/Inferred/Missing/Conflict"
+        text proposed_value "可空，模型建议值"
+        text reason "可空，推断/缺失/冲突说明"
+        text final_value "可空，审核后最终值"
+        integer selected_candidate_index "可空，冲突选择"
+        integer user_modified "0/1，默认 0"
+        integer requires_review "0/1"
+        text model_output_json "可空，Schema 校验后最小原始对象"
+        integer created_at "Unix 毫秒（北京时间读出）"
+        integer updated_at "Unix 毫秒（北京时间读出）"
+    }
+    field_candidate {
+        text id PK
+        text decision_id FK "ON DELETE CASCADE"
+        text value "候选值"
+        float confidence "可空，模型置信度"
+        integer sort_order "稳定排序，默认 0"
+    }
+    source_reference {
+        text id PK
+        text decision_id FK "与 candidate_id 二选一，CHECK 强制"
+        text candidate_id FK "与 decision_id 二选一，CHECK 强制"
+        text source_id "仅指向本任务来源文件"
+        text file_name_snapshot "审核展示用名称快照"
+        text location_json "可空，page/sheet/range/line/bbox"
+        text excerpt "可空，最短依据"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    user_action {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        text analysis_version_id FK "可空，版本级追溯"
+        text field_id "可空，操作针对字段"
+        text action "动作枚举，服务层定义"
+        text detail_json "可空，禁止写入任何凭据"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    validation_issue {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        text analysis_version_id FK "可空，版本级追溯"
+        text field_id "可空，关联字段"
+        text type "required/format/length/logic/write_consistency"
+        text severity "warning/error"
+        text message "可读问题描述"
+        integer artifact_version "可空，关联产物版本"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    task_artifact {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        text analysis_version_id FK "ON DELETE CASCADE"
+        text artifact_type "original_excel/output_excel/report/preview"
+        integer artifact_version "UNIQUE(task_id, type, version)"
+        text file_name "产物文件名"
+        text path_ref "本地相对引用"
+        text content_hash "完整性校验"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    task_event {
+        text id PK
+        text task_id FK "ON DELETE CASCADE"
+        text event_type "事件类型"
+        text status "可空，事件时任务状态"
+        text error_code "可空，脱敏错误码"
+        integer duration_ms "可空，耗时"
+        text usage_json "可空，用量摘要"
+        text detail_json "可空，最小上下文，不含正文"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    library_entry {
+        text id PK "条目 UUID"
+        text owner_local_id "与 fill_task 同源"
+        text name "1-80 字符"
+        text description "可空，<=500 字符"
+        text file_name "入库文件只读信息"
+        text extension "扩展名"
+        text mime_type "MIME 类型"
+        integer size_bytes "CHECK > 0"
+        text content_hash "完整性 Hash，同 owner 重复提示"
+        text storage_key UK "相对存储键，不入 Renderer DTO"
+        integer created_at "Unix 毫秒（北京时间读出）"
+        integer updated_at "Unix 毫秒（北京时间读出）"
+    }
+    library_tag {
+        text id PK
+        text owner_local_id "用户空间隔离键"
+        text name "1-24 字符，UNIQUE(owner_local_id, name)"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+    library_entry_tag {
+        text entry_id PK, FK "复合主键，ON DELETE CASCADE"
+        text tag_id PK, FK "复合主键，上限 20 由服务层保证"
+        integer created_at "Unix 毫秒（北京时间读出）"
+    }
+
+    fill_task ||--o{ task_file : contains
+    fill_task ||--o{ analysis_version : produces
+    analysis_version ||--o| form_schema : uses
+    form_schema ||--o{ form_field : contains
+    analysis_version ||--o{ field_decision : returns
+    field_decision ||--o{ field_candidate : has
+    field_decision ||--o{ source_reference : cites
+    field_candidate ||--o{ source_reference : cites
+    analysis_version ||--o{ task_artifact : versions
+    fill_task ||--o{ user_action : records
+    fill_task ||--o{ validation_issue : reports
+    fill_task ||--o{ task_artifact : produces
+    fill_task ||--o{ task_event : tracks
+    library_entry ||--o{ library_entry_tag : has
+    library_tag ||--o{ library_entry_tag : groups
 ```
 
+图注：
+
+- `path_ref`（`task_file`、`task_artifact`）与 `storage_key`（`library_entry`）一律为应用管理目录内的
+  POSIX 风格相对引用，禁止绝对路径；`path_ref` 不发送给 Flask，`storage_key` 不进入任何 Renderer DTO。
+- `source_reference.decision_id` / `candidate_id` 二选一（数据库 CHECK 强制），两条 cites 边
+  不会同时成立。
+- `user_action`、`validation_issue` 另带可空 `analysis_version_id` 外键（以列标注，不另画边），
+  用于版本级追溯；`task_artifact.analysis_version_id` 为非空外键，单独画 `versions` 边。
+- 每任务单目标表与 `source_id` 任务内唯一由部分唯一索引在数据库层强制（见迁移 DDL）。
+- 演进登记【3.5 追加，3.6/3.8 修订】（PRD 3.5/3.6/3.8，迁移 v2 待实施，详见 §2.13）：`fill_task.task_type`、`analysis_version.prompt`（生成任务必填 / 填表任务选填）、`task_artifact.artifact_type` 扩 `markdown`；落地前图中不画这三处，避免与现行 DDL 漂移。
+
 ### 2.2 `fill_task`
+
+任务主表：一个填表任务的本地聚合根，保存名称、状态机当前态、活跃分析版本与失败摘要；`owner_local_id` 实现本地用户空间隔离（阶段 2 取客户端会话 `userId`）。
 
 | 字段 | 说明 |
 |---|---|
@@ -48,7 +267,7 @@ erDiagram
 | `name` | 任务名称 |
 | `status` | 当前任务状态 |
 | `active_analysis_version` | 当前分析版本号 |
-| `created_at` / `updated_at` | UTC 时间 |
+| `created_at` / `updated_at` | Unix 毫秒时间戳（DTO 读出为北京时间） |
 | `completed_at` | 可空，完成时间 |
 | `error_code` / `error_message` | 可空，失败摘要 |
 | `presentation_json` | 可空，最小 UI 表现快照 `{ progress, steps }`（阶段 2 落地；只允许存进度与步骤展示态，禁止存放业务字段） |
@@ -71,6 +290,8 @@ cancelled
 
 ### 2.3 `task_file`
 
+任务文件表：记录目标表（`target_workbook`）与来源文件（`source`）的受控副本；`path_ref` 是应用管理目录内的相对引用，永不外发给 Renderer 或 Flask。
+
 | 字段 | 说明 |
 |---|---|
 | `id` / `task_id` | 文件标识和任务外键 |
@@ -81,10 +302,10 @@ cancelled
 | `content_hash` | 完整性、重复提示和历史追溯 |
 | `path_ref` | 应用管理目录中的相对引用 |
 | `status` | pending/reading/ready/failed |
-| `adapter_id` / `adapter_version` | 完整内容适配器版本 |
-| `estimated_input_units` | 当前能力版本下的预计占用 |
+| `adapter_id` / `adapter_version` | 后端适配器（MarkItDown 及封装）版本，由服务端适配结果回填【3.3 变更】 |
+| `estimated_input_units` | 当前能力版本下的预计占用（客户端元数据粗估，可被服务端精确值覆盖【3.3 变更】） |
 | `error_code` / `error_message` | 文件读取失败摘要 |
-| `created_at` / `updated_at` | UTC 时间 |
+| `created_at` / `updated_at` | Unix 毫秒时间戳（DTO 读出为北京时间） |
 
 约束：
 
@@ -94,6 +315,8 @@ cancelled
 - `path_ref` 必须是应用管理目录相对引用，不发送给 Flask。
 
 ### 2.4 `analysis_version`
+
+分析版本表：不可变版本记录——文件集合、Form Schema 或 Provider Binding 任一变化必须新建版本，不得原地覆盖；每版本同时绑定容量检查数值结果与执行状态。
 
 | 字段 | 说明 |
 |---|---|
@@ -107,6 +330,7 @@ cancelled
 | `safety_margin` | 安全余量 |
 | `budget_status` | checking/fits/exceeded/unknown |
 | `budget_context_json` | 可空，容量检查表现快照 `{ checkedAt, blockingReasons }`（阶段 2 落地；与容量数值列配套，禁止存放其他字段） |
+| `prompt` | **任务提示词（生成任务必填、填表任务选填【3.8 修订】）**：生成任务的生成指令/问题、填表任务的填写口径与特殊约定；本质是提供给 AI 的提示词，填写后随版本进入模型上下文；修改即新版本【3.6/3.7 追加，v2 迁移待实施】 |
 | `output_schema_version` | 模型输出 Schema 版本 |
 | `request_id` | 可空，Provider 请求 ID |
 | `started_at` / `finished_at` | 执行时间 |
@@ -116,7 +340,20 @@ cancelled
 
 ### 2.5 `form_schema` 与 `form_field`
 
-`form_schema` 保存目标工作簿名、Schema 版本和不可识别区域。`form_field` 至少保存：
+`form_schema` 是目标工作簿的结构快照（每个分析版本至多一份），`form_field` 是其中的字段清单——两者共同构成 Excel 写入白名单（spec §4.4）。
+
+`form_schema`：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | Schema UUID |
+| `analysis_version_id` | 所属分析版本外键，`UNIQUE`（每版本至多一份 Schema） |
+| `workbook_name` | 目标工作簿名 |
+| `schema_version` | Schema 结构版本 |
+| `unrecognized_regions_json` | 不可识别区域列表（sheet/range/reason），默认 `[]` |
+| `created_at` | 创建时间（Unix 毫秒） |
+
+`form_field`：
 
 | 字段 | 说明 |
 |---|---|
@@ -128,12 +365,16 @@ cancelled
 | `max_length` / `format` | 可空约束 |
 | `existing_value` | 原表已有值快照 |
 | `generative` | 是否允许生成性内容 |
+| `sort_order` | 字段稳定排序（列表与写入顺序） |
 
 ### 2.6 `field_decision`
+
+字段决策表：模型对单个字段的判定结果（四类状态）与用户审核后的最终值；同一分析版本内每字段至多一条决策。
 
 | 字段 | 说明 |
 |---|---|
 | `id` / `analysis_version_id` / `field_id` | 标识与关联 |
+| `label` / `required` | 字段标签与必填性的版本内快照（审核展示用） |
 | `status` | Confirmed/Inferred/Missing/Conflict |
 | `proposed_value` | 模型建议值，可空 |
 | `reason` | 推断、缺失或冲突说明 |
@@ -147,9 +388,17 @@ cancelled
 
 ### 2.7 `field_candidate` 与 `source_reference`
 
-`field_candidate` 保存冲突候选值和稳定顺序。
+`field_candidate` 保存某条字段决策的冲突候选值，按稳定顺序排列：
 
-`source_reference` 至少包含：
+| 字段 | 说明 |
+|---|---|
+| `id` | 候选 UUID |
+| `decision_id` | 所属字段决策外键 |
+| `value` | 候选值 |
+| `confidence` | 可空，模型置信度 |
+| `sort_order` | 候选稳定排序 |
+
+`source_reference` 保存决策/候选的来源引用，至少包含：
 
 | 字段 | 说明 |
 |---|---|
@@ -159,28 +408,44 @@ cancelled
 | `file_name_snapshot` | 审核展示用名称快照 |
 | `location_json` | page/sheet/range/section/paragraph/line/bbox |
 | `excerpt` | 审核所需最短依据，可空 |
+| `created_at` | 创建时间（Unix 毫秒） |
 
 来源引用不指向 Fact 或 DocumentUnit，不建立跨任务外键。
 
 ### 2.8 `user_action`
 
-记录：
+用户操作表：人工审核过程的操作审计，记录冲突候选选择、Missing 补充或留空、Inferred 接受/编辑/留空、手动修改、已有值覆盖确认、返回审核和重新生成、任务取消或删除确认。
 
-- 冲突候选选择；
-- Missing 补充或留空；
-- Inferred 接受、编辑或留空；
-- 手动修改；
-- 已有值覆盖确认；
-- 返回审核和重新生成；
-- 任务取消或删除确认。
+| 字段 | 说明 |
+|---|---|
+| `id` | 操作 UUID |
+| `task_id` | 任务外键 |
+| `analysis_version_id` | 可空，所属分析版本 |
+| `field_id` | 可空，操作针对的字段 |
+| `action` | 动作枚举（由服务层对齐契约定义，DDL 不设 CHECK 以免锁死扩展） |
+| `detail_json` | 可空，操作上下文 |
+| `created_at` | 操作时间（Unix 毫秒） |
 
-不得保存 Token、Provider Secret 或校园密码。
+不得保存 Token、Provider Secret 或校园密码（服务层字段白名单守卫）。
 
 ### 2.9 `validation_issue`
 
-保存 `required`、`format`、`length`、`logic`、`write_consistency`，以及 `severity`、`field_id`、产物版本和可读信息。
+校验问题表：写入与导出前确定性校验（必填、格式、长度、逻辑、写入一致性）产出的告警与错误。
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 问题 UUID |
+| `task_id` / `analysis_version_id` | 任务与所属版本（版本可空） |
+| `field_id` | 可空，关联字段 |
+| `type` | required/format/length/logic/write_consistency |
+| `severity` | warning/error |
+| `message` | 可读问题描述 |
+| `artifact_version` | 可空，关联产物版本 |
+| `created_at` | 创建时间（Unix 毫秒） |
 
 ### 2.10 `task_artifact`
+
+任务产物表：版本化的产物文件登记（原始目标文件、输出 Excel、报告、预览）；`UNIQUE(task_id, artifact_type, artifact_version)`，原始文件记录不可被输出文件替换。
 
 | 字段 | 说明 |
 |---|---|
@@ -188,15 +453,28 @@ cancelled
 | `analysis_version_id` | 对应分析版本 |
 | `artifact_type` | original_excel/output_excel/report/preview |
 | `artifact_version` | 产物版本 |
+| `file_name` | 产物文件名 |
 | `path_ref` | 本地相对文件引用 |
 | `content_hash` | 完整性校验 |
-| `created_at` | 创建时间 |
+| `created_at` | 创建时间（Unix 毫秒） |
 
 原始文件记录不可被输出文件替换。
 
 ### 2.11 `task_event`
 
-保存任务状态变化、远程请求摘要、重试、取消和清理结果。只记录 ID、状态、错误码、耗时和用量，不记录完整正文。
+任务事件表：任务状态变化、远程请求摘要、重试、取消和清理结果的时序记录——只记录状态、错误码、耗时和用量摘要，不记录完整正文。
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 事件 UUID |
+| `task_id` | 任务外键 |
+| `event_type` | 事件类型 |
+| `status` | 可空，事件发生时的任务状态 |
+| `error_code` | 可空，脱敏错误码 |
+| `duration_ms` | 可空，耗时 |
+| `usage_json` | 可空，用量摘要（请求 ID、Token 数等脱敏字段） |
+| `detail_json` | 可空，最小上下文（不含正文与凭据） |
+| `created_at` | 事件时间（Unix 毫秒） |
 
 ### 2.12 `library_entry`、`library_tag` 与 `library_entry_tag`【3.1 追加】
 
@@ -214,7 +492,7 @@ cancelled
 | `size_bytes` | 副本大小 |
 | `content_hash` | 入库时计算的完整性 Hash；同用户空间内用于重复提示查询 |
 | `storage_key` | Main 内部存储引用（应用管理目录下的相对键）；不出现在任何 Renderer DTO |
-| `created_at` / `updated_at` | UTC 时间 |
+| `created_at` / `updated_at` | Unix 毫秒时间戳（DTO 读出为北京时间） |
 
 `library_tag`：
 
@@ -233,17 +511,163 @@ cancelled
 - 删除条目时在同一事务中删除关联 `library_entry_tag` 行；物理副本删除成功后才提交事务，失败回滚并保持条目（`LIBRARY_FILE_CLEANUP_FAILED`）。
 - 不建立资料库全文索引、FTS 虚表或向量表。
 
+### 2.13 演进登记：生成任务结构（PRD 3.5，迁移 v2 待实施）【3.5 追加】
+
+生成任务（PRD §5.14）复用现有 15 表，不新增、不删除任何表；计划以 v2 迁移落地三处结构演进（实施随阶段 4.5，落地后本节字段表与 ER 图同步更新）：
+
+- `fill_task` 增加 `task_type`（`form_fill` / `generate`，CHECK 约束，默认 `form_fill` 兼容既有数据）；
+- `analysis_version.prompt`：已正式登记于 §2.4 字段表【3.7/3.8 修订】——任务提示词，生成任务必填、填表任务选填（可空列），随版本进入模型上下文；v2 迁移待实施；
+- `task_artifact.artifact_type` 的 CHECK 扩展 `markdown` 枚举值。
+
+生成任务不使用 `form_schema`、`form_field`、`field_decision`、`field_candidate`、`source_reference` 五表（表结构不变，生成任务行不落这五表）；`task_file` 对生成任务只出现 `source` 角色文件（每任务单目标表的部分唯一索引不受影响——零个目标表合法）。
+
 ## 3. 后端数据库
 
-### 3.1 `user_account`
+7 张 MVP 表总览（`provider_user_grant` 为校级阶段预留，不建表）：
+
+| 表 | 职责 |
+|---|---|
+| `user_account` | 用户账户：唯一登录名、密码哈希与账户状态 |
+| `auth_session` | 会话与 Token 撤销记录（只存 Token ID，不存明文 Token） |
+| `remote_task` | 远程任务：工作流状态、Analysis Version 与固定 Provider Binding |
+| `workflow_checkpoint` | LangGraph 工作流恢复检查点（最小结构化 State，不含正文） |
+| `provider_temporary_file` | Provider 临时文件引用与清理状态跟踪 |
+| `provider_config` | Provider 配置：当前 + 上一个可用配置，Secret 只存引用 |
+| `provider_activation_audit` | Provider 校验/激活/回滚审计（只追加） |
+
+> 阶段 3 实现细化（2026-09-02）：下表补齐字段类型/长度、应用层默认值与索引约定，实现位于 `backend/src/persistence/models.py` 与 `backend/src/persistence/migrations/versions/0001_initial.py`。通用约定：主键为 36 位 UUID 字符串；时间列统一中国标准时间（Asia/Shanghai，UTC+8；SQLite naive 存储北京墙钟）；默认值均为应用层默认（DDL 不设 server default）；任何表不得出现保存客户端绝对路径的列。
+
+### 3.1 ER 图（全字段）
+
+7 张 MVP 表全字段关系图（主键 UUID 字符串、中国标准时间 naive DateTime（北京墙钟）、应用层默认）：
+
+```mermaid
+erDiagram
+    %% provider_user_grant：校级 API 阶段预留，MVP 不建表（集成测试断言其不存在）
+    user_account {
+        text id PK "UUID"
+        text login_name UK "登录名或邮箱，唯一"
+        text password_hash "强哈希+随机盐，不存明文"
+        text status "active/disabled，默认 active"
+        datetime created_at "北京时间（CST）"
+        datetime updated_at "北京时间，行更新时刷新"
+    }
+    auth_session {
+        text token_id PK "Token 标识（如 jti），非 Token 本体"
+        text user_id FK "user_account.id，索引"
+        integer session_version "默认 1，提升后旧 Token 失效"
+        datetime issued_at "北京时间（CST）"
+        datetime expires_at "北京时间，索引，供过期清理"
+        datetime revoked_at "可空，撤销时间"
+    }
+    remote_task {
+        text id PK "UUID，远程任务 ID"
+        text user_id FK "user_account.id，索引"
+        text client_task_id "客户端 fill_task.id，仅逻辑关联；复合索引非唯一"
+        text status "默认 created，枚举随阶段 4 定稿"
+        integer analysis_version "默认 1"
+        text provider_id "Provider Binding，创建后不可变"
+        text model_id "Provider Binding，创建后不可变"
+        text adapter_version "适配器版本"
+        text capability_version "能力版本"
+        text file_set_hash "文件集合 SHA-256 摘要"
+        text error_code "可空，脱敏错误码"
+        datetime created_at "北京时间（CST）"
+        datetime updated_at "北京时间，行更新时刷新"
+    }
+    workflow_checkpoint {
+        text id PK "UUID"
+        text remote_task_id FK "remote_task.id"
+        integer analysis_version "三元组唯一约束成员"
+        integer version "默认 1，UNIQUE(任务,版本,序号)"
+        text workflow_state "恢复点工作流状态"
+        json field_decisions_json "可空，字段决策最小快照"
+        json user_input_json "可空，人工审核用户输入"
+        json provider_binding_json "可空，Binding 快照，恢复校验"
+        json request_summary_json "可空，脱敏请求摘要"
+        datetime created_at "北京时间（CST）"
+    }
+    provider_temporary_file {
+        text id PK "UUID，本地记录 ID"
+        text remote_task_id FK "remote_task.id"
+        integer analysis_version "三元组唯一约束成员"
+        text provider_id "所属 Provider"
+        text provider_file_id "三元组唯一约束成员"
+        text source_id "可空，对应任务来源文件；目标表为空"
+        boolean is_target "默认 false"
+        text content_hash "文件一致性"
+        datetime created_at "北京时间（CST）"
+        datetime expires_at "北京时间，索引，供清理扫描"
+        text cleanup_status "pending/deleted/expired/failed"
+        text cleanup_error_code "可空，脱敏错误码"
+    }
+    provider_config {
+        text id PK "UUID"
+        text provider_id "索引；部分唯一 WHERE is_active"
+        text adapter_version "适配器版本"
+        text capability_version "能力版本"
+        text model_id "模型 ID"
+        json service_config_json "可空，非敏感服务配置"
+        text secret_ref "可空，Secret 引用，绝不存值"
+        json capability_snapshot_json "可空，能力快照"
+        text health_status "默认 unknown"
+        text auth_status "默认 unknown"
+        boolean is_active "默认 false"
+        datetime checked_at "可空，最近检查时间"
+        datetime created_at "北京时间（CST）"
+        datetime updated_at "北京时间（CST）"
+    }
+    provider_activation_audit {
+        text id PK "UUID"
+        text provider_id "索引"
+        text action "verify/activate/rollback"
+        text operator "操作者"
+        text old_version "可空，旧版本摘要"
+        text new_version "可空，新版本摘要"
+        text result_code "脱敏结果码"
+        datetime created_at "北京时间，只追加无 updated_at"
+    }
+
+    user_account ||--o{ auth_session : issues
+    user_account ||--o{ remote_task : owns
+    remote_task ||--o{ workflow_checkpoint : saves
+    remote_task ||--o{ provider_temporary_file : registers
+```
+
+图注：
+
+- `provider_config` 独立实体：无外键、不关联任务生命周期；表内保留历史配置行（当前 + 上一个可用），
+  激活项靠 `is_active` 与部分唯一索引约束。
+- `provider_activation_audit` 为追加型审计表：只插入不更新，经 `provider_id` 与
+  `provider_config` 逻辑关联，不建外键。
+- `provider_user_grant` 属校级 API 阶段预留：MVP 不建表、不生成迁移（图中仅以注释标注）。
+
+### 3.2 `user_account`
 
 保存用户 ID、唯一登录名或邮箱、密码哈希、状态、创建时间和更新时间。
 
-### 3.2 `auth_session`
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID |
+| `login_name` | String(80) | 非空，唯一（登录名或邮箱） |
+| `password_hash` | String(255) | 非空；强哈希 + 随机盐（算法阶段 4 定稿），不存明文 |
+| `status` | String(20) | 非空，默认 `active`；值域 `active`/`disabled`（阶段 4 鉴权定稿） |
+| `created_at` / `updated_at` | DateTime | 非空，北京时间（CST）；`updated_at` 行更新时刷新 |
+
+### 3.3 `auth_session`
 
 保存 Token ID、用户 ID、签发/过期/撤销时间和会话版本。不得保存明文 Token。
 
-### 3.3 `remote_task`
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `token_id` | String(64) | 主键；Token 标识（如 JWT `jti`），不是 Token 本体 |
+| `user_id` | String(36) | 非空，外键 `user_account.id`；索引 |
+| `session_version` | Integer | 非空，默认 1；提升后旧 Token 失效 |
+| `issued_at` | DateTime | 非空，北京时间（CST） |
+| `expires_at` | DateTime | 非空，北京时间（CST）；索引（过期清理扫描） |
+| `revoked_at` | DateTime | 可空，北京时间（CST）；撤销时间 |
+
+### 3.4 `remote_task`
 
 保存：
 
@@ -255,35 +679,90 @@ cancelled
 
 不得保存客户端绝对路径。任务创建后固定 Provider Binding。
 
-### 3.4 `workflow_checkpoint`
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID（远程任务 ID） |
+| `user_id` | String(36) | 非空，外键 `user_account.id`；索引 |
+| `client_task_id` | String(36) | 非空；客户端任务 ID，与客户端库仅逻辑关联；复合索引 `(user_id, client_task_id)`（非唯一，允许客户端任务重建远程绑定） |
+| `status` | String(40) | 非空，默认 `created`；工作流状态枚举随阶段 4 定稿 |
+| `analysis_version` | Integer | 非空，默认 1 |
+| `provider_id` / `model_id` / `adapter_version` / `capability_version` | String(64) | 非空；Provider Binding，任务创建后不可变更 |
+| `file_set_hash` | String(64) | 非空；文件集合 SHA-256 摘要 |
+| `error_code` | String(64) | 可空；脱敏错误码，不保存错误正文 |
+| `created_at` / `updated_at` | DateTime | 非空，北京时间（CST） |
+
+### 3.5 `workflow_checkpoint`
 
 只保存恢复所需的最小结构化 State：状态、字段决策、用户输入、版本、Provider Binding 和请求摘要。完整文件正文不得作为长期检查点数据保存。
 
-### 3.5 `provider_temporary_file`
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID |
+| `remote_task_id` | String(36) | 非空，外键 `remote_task.id`；参与唯一约束 |
+| `analysis_version` | Integer | 非空；所属 Analysis Version |
+| `version` | Integer | 非空，默认 1；检查点递增序号 |
+| `workflow_state` | String(40) | 非空；恢复点工作流状态 |
+| `field_decisions_json` | JSON | 可空；字段决策最小结构化快照 |
+| `user_input_json` | JSON | 可空；人工审核用户输入 |
+| `provider_binding_json` | JSON | 可空；Provider Binding 快照（provider/model/adapter/capability），恢复时校验一致性 |
+| `request_summary_json` | JSON | 可空；请求摘要（请求 ID、用量、耗时等脱敏字段） |
+| `created_at` | DateTime | 非空，北京时间（CST） |
 
-| 字段 | 说明 |
-|---|---|
-| `id` | 本地记录 ID |
-| `remote_task_id` / `analysis_version` | 所属任务版本 |
-| `provider_id` | 所属 Provider |
-| `provider_file_id` | Provider 临时对象 ID |
-| `source_id` / `is_target` | 对应任务文件 |
-| `content_hash` | 文件一致性 |
-| `created_at` / `expires_at` | 生命周期 |
-| `cleanup_status` | pending/deleted/expired/failed |
-| `cleanup_error_code` | 可空，脱敏错误 |
+约束：`UNIQUE(remote_task_id, analysis_version, version)`，防止同一恢复点重复登记。
+
+### 3.6 `provider_temporary_file`
+
+Provider 临时文件表：登记上传到 Provider 的每个临时对象（任务级、版本级定位），并跟踪其生命周期与清理状态；临时引用不可跨任务复用，任务结束、取消、过期或删除后按能力清理。
+
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID（本地记录 ID） |
+| `remote_task_id` | String(36) | 非空，外键 `remote_task.id`；所属任务 |
+| `analysis_version` | Integer | 非空；所属任务版本；参与唯一约束 |
+| `provider_id` | String(64) | 非空；所属 Provider |
+| `provider_file_id` | String(128) | 非空；Provider 临时对象 ID；参与唯一约束 |
+| `source_id` | String(64) | 可空；对应任务来源文件 `source_id`，目标表为空 |
+| `is_target` | Boolean | 非空，默认 false；目标表标记 |
+| `content_hash` | String(64) | 非空；文件一致性 |
+| `created_at` | DateTime | 非空，北京时间（CST） |
+| `expires_at` | DateTime | 非空，北京时间（CST）；索引（过期清理扫描） |
+| `cleanup_status` | String(20) | 非空，默认 `pending`；pending/deleted/expired/failed |
+| `cleanup_error_code` | String(64) | 可空，脱敏错误 |
 
 必须对 `(remote_task_id, analysis_version, provider_file_id)` 建立唯一约束。
 
-### 3.6 `provider_config` 与激活审计
+### 3.7 `provider_config` 与激活审计
 
-`provider_config` 保存 Provider ID、适配器/能力版本、模型 ID、非敏感服务配置、Secret 引用、能力快照、健康/认证状态、是否激活和检查时间。
+`provider_config` 保存 Provider ID、适配器/能力版本、模型 ID、非敏感服务配置、Secret 引用、能力快照、健康/认证状态、是否激活和检查时间。表内保留历史配置行（当前 + 上一个可用），激活项靠 `is_active` 标记。
 
-`provider_activation_audit` 保存校验、激活和回滚的操作者、时间、旧/新版本和脱敏结果，不保存明文凭据。
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID |
+| `provider_id` | String(64) | 非空；索引；部分唯一索引 `UNIQUE(provider_id) WHERE is_active`（同一 Provider 至多一个激活配置） |
+| `adapter_version` / `capability_version` / `model_id` | String(64) | 非空 |
+| `service_config_json` | JSON | 可空；非敏感服务配置（基地址、超时等） |
+| `secret_ref` | String(255) | 可空；Secret 引用（环境变量名/密钥库键名），绝不保存 Secret 值 |
+| `capability_snapshot_json` | JSON | 可空；能力快照（上下文上限、MIME、文件数限制等） |
+| `health_status` / `auth_status` | String(20) | 非空，默认 `unknown`；值域随 Provider Registry 定稿 |
+| `is_active` | Boolean | 非空，默认 false |
+| `checked_at` | DateTime | 可空，北京时间（CST）；最近检查时间 |
+| `created_at` / `updated_at` | DateTime | 非空，北京时间（CST） |
 
-### 3.7 `provider_user_grant`（校级 API 阶段）
+`provider_activation_audit` 保存校验、激活和回滚的操作者、时间、旧/新版本和脱敏结果，不保存明文凭据。审计表只追加：无 `updated_at` 列，仓储层不提供更新方法（阶段 4 守卫）。
 
-仅在学校 API 需要用户委托时保存加密令牌引用、过期时间、授权范围和撤销时间。不得保存校园密码。MVP 只预留迁移。
+| 字段 | 类型 | 约束与默认值 |
+|---|---|---|
+| `id` | String(36) | 主键，UUID |
+| `provider_id` | String(64) | 非空；索引 |
+| `action` | String(20) | 非空；`verify`/`activate`/`rollback` |
+| `operator` | String(80) | 非空；操作者 |
+| `old_version` / `new_version` | String(64) | 可空；旧/新版本摘要（适配器与能力版本组合） |
+| `result_code` | String(64) | 非空；脱敏结果码 |
+| `created_at` | DateTime | 非空，北京时间（CST） |
+
+### 3.8 `provider_user_grant`（校级 API 阶段）
+
+仅在学校 API 需要用户委托时保存加密令牌引用、过期时间、授权范围和撤销时间。不得保存校园密码。MVP 只预留迁移：阶段 3 不建表、不生成迁移（集成测试断言其不存在）。
 
 ## 4. 数据生命周期
 
@@ -293,20 +772,20 @@ cancelled
 创建 fill_task
 → 复制目标表和来源文件到任务目录
 → 计算 Hash
-→ 完整读取与格式适配检查
+→ 元数据级校验（类型/大小/数量，不解析内容）
 → 保存 task_file 状态
 → 构建 Form Schema
 → 创建 analysis_version
 ```
 
-文件适配结果只用于当前任务调用；不得建立跨任务结构化事实或索引。
+来源文件内容适配在 Flask 任务执行时逐文件调用 MarkItDown 完成；适配结果只用于当前任务调用，不得建立跨任务结构化事实或索引【3.3 变更】。
 
 ### 4.2 上下文检查与分析
 
 ```text
-计算 Context Budget
-→ 客户端标记 fits
-→ Flask 复核
+客户端基于元数据粗估并标记 fits（提示性）
+→ Flask 逐文件 MarkItDown 适配
+→ 基于适配后内容精确复核 Context Budget【3.3 变更】
 → 为全部文件准备 Provider 临时引用
 → 整批模型分析
 → 校验字段结果
@@ -355,7 +834,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 - 应用启动前备份并执行可回滚迁移。
 - 外键开启，任务版本和产物写入使用事务。
 - 文件路径只保存应用目录相对引用，跨平台禁止硬编码分隔符。
-- 时间统一使用 UTC，界面按本地时区显示。
+- 时间口径统一中国标准时间（Asia/Shanghai，UTC+8）【2026-09-03 裁决】：服务端时间列存北京墙钟（naive）；客户端时间列存 Unix 毫秒（时区无关的时间 instant，本身无时区归属），仓储读出与 DTO 一律输出 `+08:00` 北京时间 ISO 字符串（契约 `z.string().datetime({ offset: true })`）。
 - 空文件口径（阶段 2 统一）：0 字节文件在文件存储层即拒绝（`FILE_EMPTY`，不可重试），任务域与资料库域一致，不进入任何表；`task_file.size_bytes` 的 `>= 0` 与 `library_entry.size_bytes` 的 `> 0` 约束仅为数据库层兜底，正常路径不会触达。
 - Analysis Version、文件集合 Hash、Provider Binding 和 Form Schema 必须一致。
 - 旧知识库表如已存在，迁移策略必须先备份，再停止业务读写；是否删除由单独代码迁移任务决定，本文不授权直接销毁用户数据。
@@ -366,7 +845,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 
 - 客户端数据库不得保存密码和 Provider Secret。
 - Token 优先进入系统安全凭据存储。
-- SQL 查询必须参数化，后端仓储查询必须包含 `user_id`。
+- SQL 查询必须参数化；任务级归属校验（`user_id` 所有权）由服务层在调用仓储前执行（backend-structure §4 分层：所有权属 Service 层职责），仓储的任务级方法按 `remote_task_id` 定位；阶段 4 服务层落地时必须补越权守卫测试（未登录/越权/过期 Token 被拒）。
 - 调试导出默认脱敏身份证号、手机号和邮箱。
 - 普通日志只保存文件 Hash 和任务标识，不保存完整正文。
 - Provider 临时文件引用视为敏感标识，不向普通客户端或日志公开。
@@ -383,3 +862,25 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 - 客户端和后端均不存在现行 DocumentUnit、Fact、FTS、Vector 或知识回写表。
 - Provider 临时文件能够在完成、取消或删除后进入删除或过期状态。
 - 原始目标文件记录不会被输出文件覆盖。
+
+## 8. 两库边界与关联约定（原 er-diagram 并入）
+
+- **职责分离**：客户端 SQLite（`userData/easyfill.db`）承载本地任务历史、恢复与产物版本；
+  服务端 SQLite（`backend/data/easyfill-server.db`）只承载鉴权、远程任务绑定、工作流检查点、
+  Provider 临时文件登记与审计。
+- **零共享表、零跨库外键**：两库表名交集为空（15 张客户端表 ∩ 7 张服务端表 = ∅，以测试常量断言），
+  任何一库的表结构中不存在指向对方库表的外键定义。
+- **逻辑关联仅经标识**：
+  - 任务：客户端 `fill_task.remote_task_id` 与服务端 `remote_task.id` 互存对方标识
+    （服务端侧为 `remote_task.client_task_id`），均为普通列、无约束依赖；客户端任务删除后可重建
+    远程绑定（`(user_id, client_task_id)` 复合索引刻意非唯一）。
+  - 用户：鉴权接入 Flask（阶段 4）之前，客户端 `owner_local_id` 取本地会话 `userId`（单本地用户）；
+    引入真实账户后再评估归属迁移，当前不做跨库用户外键。
+- **正文与凭据不入库清单**：
+  - 文件正文、完整 Prompt、DocumentUnit / Fact / FTS / Vector —— 两库均不建、不存；
+    检查点 JSON 列只保存最小结构化快照。
+  - 明文 Token（`auth_session` 只存 Token 标识）、明文密码（只存强哈希 + 盐）、
+    Provider Secret 值（`provider_config` 只存 `secret_ref` 引用）、校园密码。
+  - 客户端绝对路径 —— 两库表结构均无 path 类列；客户端 `path_ref` / `storage_key`
+    只存应用管理目录内相对引用。
+  - 错误正文 —— 服务端只保存脱敏 `error_code` / `result_code`，不保存错误详情与堆栈。

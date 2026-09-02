@@ -1,8 +1,8 @@
 # 前端项目骨架说明
 
-> 版本：3.1（2026-09-01 追加本地资料库（仅元数据）页面与目录【3.1 追加】）
+> 版本：3.5（2026-09-03 提示词必填范围修正：生成必填/填表选填【3.8 修订】）
 >
-> 更新日期：2026-08-31
+> 更新日期：2026-09-02
 >
 > 工程：Electron + React + TypeScript + electron-vite
 
@@ -10,7 +10,7 @@
 
 定义 EasyFill Electron 客户端的三进程边界、目录结构、任务文件职责、完整上下文准备、Preload API 和 MVP 工程约束。
 
-客户端负责目标表和来源文件的安全选择、本地任务保存、完整内容适配、Form Schema、容量展示、人工审核、Excel 写入和任务产物。客户端不建设资料库、Fact Store、FTS、向量索引或跨任务知识库。
+客户端负责目标表和来源文件的安全选择（元数据级校验）、本地任务保存、目标 Excel 读取与 Form Schema、容量状态展示、人工审核、Excel 写入和任务产物。来源文件的完整内容适配由 Flask 后端在任务执行时逐文件调用 MarkItDown 完成，客户端不解析来源文件内容【3.3 变更】。客户端不建设 Fact Store、FTS、向量索引、跨任务知识库，也不做资料库内容分析。
 
 ## 2. 当前脚手架
 
@@ -51,8 +51,8 @@ npm run build
 - BrowserWindow 生命周期、安全配置、导航和系统菜单；
 - 目标表与来源文件选择、应用任务目录、Hash、复制和删除；
 - 目标 Excel 完整读取、Form Schema、写入、预览和导出；
-- PDF、DOCX、XLSX、TXT、图片的完整内容适配调度；
-- 上下文占用估算及 Provider 能力版本协同；
+- 来源文件的元数据级校验（类型、大小、数量）与读取状态展示；内容适配在后端执行【3.3 变更】；
+- 基于文件元数据的上下文占用粗估及 Provider 能力版本协同【3.3 变更】；
 - 本地任务 SQLite、字段结果、来源引用、报告和产物版本；
 - Flask HTTP Client、Token 安全存取、上传、取消和任务轮询；
 - 向 Renderer 暴露受限 IPC Handler。
@@ -102,12 +102,6 @@ frontend/
     │   ├── services/
     │   │   ├── backend-client/
     │   │   ├── task-file-store/
-    │   │   ├── document-adapters/
-    │   │   │   ├── word/
-    │   │   │   ├── excel/
-    │   │   │   ├── pdf/
-    │   │   │   ├── text/
-    │   │   │   └── image/
     │   │   ├── form-schema/
     │   │   ├── context-budget/
     │   │   ├── excel-writer/
@@ -166,19 +160,13 @@ frontend/
 |---|---|
 | `backend-client/` | Flask URL、JWT Header、multipart/文件引用、超时、取消、错误映射和轮询 |
 | `library-file-store/` | 资料库文件副本的复制入库、Hash、存储键与删除清理；不读取文件内容【3.1 追加】 |
-| `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、相对引用和清理 |
-| `document-adapters/` | 整份文件读取和 Provider 可读形式转换，不抽取事实或建立索引 |
-| `document-adapters/word/` | 完整 DOCX 正文、表格和可读取内嵌内容 |
-| `document-adapters/excel/` | 来源 XLSX 的全部可见 Sheet/Cell；目标 Excel 的结构读取 |
-| `document-adapters/pdf/` | 全部 PDF 页面、文字、图像或 OCR 调度 |
-| `document-adapters/text/` | 完整 TXT 内容和行定位 |
-| `document-adapters/image/` | 原始视觉输入或完整 OCR |
+| `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
 | `form-schema/` | 目标字段、约束、不可识别区域和写入白名单 |
-| `context-budget/` | 本地占用估算、能力版本、输出预留和容量状态 |
+| `context-budget/` | 基于元数据的保守占用粗估、能力版本和容量状态展示；精确计算在后端【3.3 变更】 |
 | `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式 |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
 
-适配器可以去除文件格式噪声，但不得按相关性省略业务内容，不得输出可跨任务复用的语义块。
+来源文件的完整内容适配（原 `document-adapters/` 职责）已迁移至 Flask 后端，客户端不再包含任何来源文件内容解析模块【3.3 变更】。
 
 ### 5.2 Database
 
@@ -208,11 +196,11 @@ frontend/
 | `register/` | 用户注册和反馈 |
 | `login/` | 登录、会话恢复和错误处理 |
 | `task-list/` | 创建、筛选、恢复和查看历史任务 |
-| `task-create/` | 选择目标表、多份来源文档并显示容量检查；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加】 |
-| `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复 |
+| `task-create/` | 任务类型二选一：填表 = 一张目标表 + 多份来源文档 + 选填任务提示词（PromptField 组件，提供给 AI 的提示词）；生成 = 多份来源文件 + 必填任务提示词（无目标表）【3.8 修订】；容量检查；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加，3.5/3.6/3.7 修订】；重新执行编辑态（移除/新增文件、修改提示词）【3.6 追加】 |
+| `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复；填表与生成两类任务共用（生成任务展示生成阶段文案）【3.7 修订】 |
 | `task-resolve/` | 处理 Missing、Conflict、Inferred 并查看来源 |
 | `task-review/` | 全字段审核、已有值覆盖和确认写入 |
-| `task-result/` | 校验、预览、产物版本、历史和导出 |
+| `task-result/` | 校验、预览、产物版本、历史和导出；展示本版本任务提示词快照【3.7 修订】；生成任务展示 MarkdownPreview 与 `.md` 导出，提供"重新执行"入口【3.5/3.6 追加】 |
 | `settings/` | Flask、Provider、上下文/文件能力和本地任务存储 |
 | `library/` | 资料库列表、上传、标签筛选、名称搜索与删除确认；无任何分析入口【3.1 追加】 |
 | `library-entry/` | 资料条目编辑：名称/描述/标签与只读文件信息；含条目不存在态【3.1 追加】 |
@@ -222,7 +210,7 @@ frontend/
 | 目录 | 能力职责 |
 |---|---|
 | `session/` | 会话状态和表单校验，不保存密码 |
-| `task-create/` | 草稿、任务名称、提交条件与资料库来源选择编排【3.2 追加】 |
+| `task-create/` | 草稿、任务名称、提交条件与资料库来源选择编排【3.2 追加】；任务类型切换、**任务提示词输入（生成任务必填校验 + 长度上限，填表任务选填）**【3.8 修订】与重新执行编辑编排【3.5/3.6/3.7 修订】 |
 | `task-files/` | 文件选择结果、删除确认、读取状态和重复提示 |
 | `context-capacity/` | Context Budget 展示、阻断原因和刷新 |
 | `task-progress/` | 轮询、取消、重试和状态路由 |
@@ -259,6 +247,8 @@ frontend/
 
 路由只能从目录入口导入，不得跨目录引用其他界面的内部文件。
 
+生成任务不新增独立路由：复用任务域页面（`task-create` 类型切换、`task-progress`、`task-result` 的 Markdown 形态），由 `taskType` 驱动条件渲染——无目标表区块、结果区渲染 MarkdownPreview【3.7 修订】。
+
 ### 6.2 公共组件
 
 建议公共组件：
@@ -273,6 +263,8 @@ ErrorPanel
 FileDropZone
 FileReadStatusBadge
 ContextBudgetBar
+PromptField
+MarkdownPreview
 LoadingState
 Pagination
 SelectField
@@ -341,12 +333,13 @@ export function FileRow({ failed }: { failed: boolean }) {
 ```text
 选择目标 .xlsx
 → Main 复制到任务目录并计算 Hash
-→ 构建 Form Schema 和目标完整表示
+→ 构建 Form Schema 和写入白名单
 → 选择多份来源文档
-→ Main 复制、计算 Hash、执行完整内容适配检查
-→ 估算 Context Budget
-→ Flask 复核预算与 Provider 能力
-→ 整批提交目标表、Form Schema 和全部来源文件
+→ Main 复制、计算 Hash、执行元数据级校验
+→ 基于元数据粗估 Context Budget
+→ 整批上传目标表、Form Schema 和全部来源文件到 Flask
+→ Flask 逐文件调用 MarkItDown 适配并精确复核容量【3.3 变更】
+→ Provider 直接分析
 → 接收并保存 FieldDecision / SourceReference
 → Renderer 处理风险字段并审核
 → Main 写入新 Excel
@@ -455,7 +448,7 @@ window.easyfill = {
 
 - Shared：TaskFile、ContextBudget、TaskState、FieldDecision 和错误 Schema。
 - Preload：每个方法只调用指定 Channel，不能注入任意路径或 Channel。
-- Main：任务目录、Hash、完整适配、容量估算、Form Schema 和写入白名单。
+- Main：任务目录、Hash、元数据级校验、容量粗估、Form Schema 和写入白名单。
 - Renderer：文件空状态、读取失败、容量检查、超限阻断、风险处理和审核。
 - E2E：容量通过完整闭环、容量超限、文件损坏、AI 超时、Token 过期、写入失败和导出失败。
 - 安全：Renderer 无 Node/文件/数据库/Provider 直接访问，日志和构建产物无 Secret。
