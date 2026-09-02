@@ -29,6 +29,19 @@ EasyFill 是一个 Electron 桌面应用，后续将接入 Flask 后端。需求
 - `npm run build:mac` / `npm run build:win`：生成对应平台安装包。
 - `npm run hooks:install`：重新启用仓库 `.githooks/` 下的 Git Hooks。
 
+后端源码位于 `backend/`（Flask + SQLAlchemy + Alembic），使用 venv 管理，首次执行：
+
+```bash
+cd backend && python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+```
+
+在 `backend/` 下（激活 `.venv` 后）执行：
+
+- `ruff check .`：Python lint 检查。
+- `ruff format --check .`：格式检查。
+- `pytest`：运行后端单元、契约与集成测试。
+
 ## 编码风格与命名约定
 
 使用 TypeScript、两空格缩进、单引号、不写分号，单行不超过 100 字符，由 Prettier 和 ESLint 统一检查。React 组件和类型使用 `PascalCase`，函数和变量使用 `camelCase`，CSS 类名使用 kebab-case 和 BEM 风格。
