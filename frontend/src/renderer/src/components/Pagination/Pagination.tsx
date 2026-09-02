@@ -42,6 +42,7 @@ export interface PaginationProps {
   // 是否保留"纸面白窄条 + 描边"外框（默认保留）；无边框模式用于深色/同底容器内。
   framed?: boolean
   onPageChange: (page: number) => void
+  // 每页条数变化回调；未提供时下拉不渲染（无论 pageSizeSelector 取值）。
   onPageSizeChange?: (pageSize: number) => void
 }
 

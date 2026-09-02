@@ -651,7 +651,7 @@ export function LibrarySourcePicker({
               })}
             </ul>
 
-            {/* 对话框内分页为无框纯翻页形态：固定每页 20 条、按钮靠右
+            {/* 对话框内分页为无框纯翻页形态：固定每页 5 条、按钮靠右
                 （pageSizeSelector/framed 由共享组件修饰类实现）。 */}
             {total > 0 ? (
               <Pagination
