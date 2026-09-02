@@ -69,6 +69,20 @@ const Wrapper = styled.div`
   display: grid;
   gap: ${({ theme }) => theme.spacing.md};
 
+  /* 对话框主体内容容器：Dialog body 本身是纯块级滚动区（无 gap），搜索行、
+     列表、分页栏与说明文字的纵向间隔由本容器统一提供。 */
+  .library-picker__body {
+    display: grid;
+    gap: ${({ theme }) => theme.spacing.md};
+  }
+
+  /* 分页栏作用域覆盖：对话框 body 与分页栏同为纸面白底，共享组件的薄雾描边
+     （subtle）在白底上不可见；此处改用钢线描边（与输入框同一 Token）。
+     选择器叠加两层类名保证特异性高于 Pagination 自身规则。 */
+  .library-picker__body .library-picker__pagination .pagination__bar {
+    border-color: ${({ theme }) => theme.colors.border.default};
+  }
+
   /* 筛选行：搜索框 + 标签下拉 + 已选计数，样式口径与 LibraryToolbar 同构。 */
   .library-picker__filters {
     display: flex;
@@ -533,7 +547,7 @@ export function LibrarySourcePicker({
             }
           />
         ) : (
-          <>
+          <div className="library-picker__body">
             <div className="library-picker__filters">
               <span className="library-picker__search-wrap">
                 <span className="library-picker__search-icon" aria-hidden="true">
@@ -648,21 +662,24 @@ export function LibrarySourcePicker({
               })}
             </ul>
 
-            {/* 分页栏复用列表共享组件：结果集为空时不渲染（上方已由空态接管）。 */}
+            {/* 分页栏复用列表共享组件：结果集为空时不渲染（上方已由空态接管）；
+                外层容器承载对话框内的描边覆盖（见 Wrapper 内样式说明）。 */}
             {total > 0 ? (
-              <Pagination
-                page={page}
-                pageSize={pageSize}
-                total={total}
-                onPageChange={setPage}
-                onPageSizeChange={changePageSize}
-              />
+              <div className="library-picker__pagination">
+                <Pagination
+                  page={page}
+                  pageSize={pageSize}
+                  total={total}
+                  onPageChange={setPage}
+                  onPageSizeChange={changePageSize}
+                />
+              </div>
             ) : null}
 
             <p className="library-picker__footer-note">
               加入任务的是资料副本：重新计算内容校验值并按内容去重，与资料库条目互不影响。
             </p>
-          </>
+          </div>
         )}
       </Dialog>
     </Wrapper>
