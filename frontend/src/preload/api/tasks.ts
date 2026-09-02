@@ -23,6 +23,9 @@ export const tasksApi = Object.freeze({
     invokeEasyFill(IPC_CHANNELS.tasks.setTargetFile, { taskId }),
   addSourceFiles: (taskId: string): Promise<TaskFile[]> =>
     invokeEasyFill(IPC_CHANNELS.tasks.addSourceFiles, { taskId }),
+  // 从资料库加入来源材料【3.2 追加】：只转发 entryId 列表，副本路径由 Main 解析。
+  addSourceFilesFromLibrary: (taskId: string, entryIds: string[]): Promise<TaskFile[]> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.addSourceFilesFromLibrary, { taskId, entryIds }),
   removeTaskFile: (taskId: string, taskFileId: string): Promise<void> =>
     invokeEasyFill(IPC_CHANNELS.tasks.removeTaskFile, { taskId, taskFileId }),
   prepareFiles: (taskId: string): Promise<FillTaskState> =>

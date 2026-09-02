@@ -18,12 +18,19 @@ import type {
   TaskListQuery,
   TaskStatus
 } from '@shared/contracts/task'
-import { taskListQuerySchema, taskStatusesForFilter } from '@shared/contracts/task'
+import {
+  addSourceFilesFromLibraryInputSchema,
+  taskListQuerySchema,
+  taskStatusesForFilter
+} from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { MIGRATIONS, closeDatabase, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
-import { listLibraryEntries } from '../database/repositories/library-repository'
+import {
+  getLibraryEntryById,
+  listLibraryEntries
+} from '../database/repositories/library-repository'
 import {
   MISSING_TARGET_FILE_NAME,
   createTask,
@@ -68,6 +75,8 @@ import {
   validationIssuesFor
 } from './analysis-mock-engine'
 import type { MockScenario } from './analysis-mock-engine'
+import { createLibraryFileStore } from './library-file-store'
+import type { LibraryFileStore } from './library-file-store'
 import {
   SOURCE_FILE_WHITELIST,
   TARGET_WORKBOOK_WHITELIST,
@@ -254,6 +263,8 @@ export class EasyFillService {
     autoCheckUpdates: mockSettings.autoCheckUpdates
   }
   private closed = false
+  /** 惰性创建的资料库副本存储：首次从资料库加入来源材料时才构造（见 resolveLibraryStore）。 */
+  private libraryFileStore?: LibraryFileStore
 
   constructor(options: EasyFillServiceOptions) {
     this.scenario = options.scenario ?? 'success'
@@ -526,13 +537,71 @@ export class EasyFillService {
       throw cancelledSelectionError()
     }
 
+    // 系统文件来源的展示 fileName 取源文件 basename，与历史行为一致。
+    return this.appendSourceFiles(
+      taskId,
+      picked.filePaths.map((sourcePath) => ({ sourcePath, fileName: basename(sourcePath) }))
+    )
+  }
+
+  /**
+   * 从本地资料库多选条目，把其受控副本复制为任务来源材料【3.2 追加】。
+   *
+   * 复制语义（docs/steps/02.5）：
+   * - 复制即事实：加入后的材料是任务目录内独立副本（重新计算 Hash、独立 pathRef），
+   *   与资料库条目零外键零引用——删除任务不清理资料库，删除条目不影响已加入材料；
+   * - fileName 覆盖为条目入库文件名快照（不用副本 UUID 名）；extension/mimeType
+   *   仍取 copyIntoTask 结果——副本存储键保留扩展名，与白名单同源；
+   * - 与系统文件来源共用 appendSourceFiles 助手，按 contentHash 交叉去重。
+   */
+  async addSourceFilesFromLibrary(taskId: string, entryIds: string[]): Promise<TaskFile[]> {
+    const session = this.assertSession()
+    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过输入契约（entryIds 1..20、严格模式）。
+    const { taskId: id, entryIds: ids } = addSourceFilesFromLibraryInputSchema.parse({
+      taskId,
+      entryIds
+    })
+    const record = getTaskById(this.db, id)
+    this.assertFileCollectionEditable(record.status)
+
+    // 先全部校验再开始复制：任一条目不存在（含跨 owner 不可见，仓储按 owner 隔离
+    // 读取、不泄露存在性）即整体失败，保证零复制零写入，不产生半写状态。
+    const entries = ids.map((entryId) => {
+      const entry = getLibraryEntryById(this.db, session.user.id, entryId)
+      if (!entry) {
+        throw taskError('LIBRARY_ENTRY_NOT_FOUND', '未找到要加入的资料库条目', false)
+      }
+      return entry
+    })
+    const libraryStore = this.resolveLibraryStore()
+    // storageKey 只在 Main 内解析为库内绝对路径，Renderer 全程零路径。
+    const picks = entries.map((entry) => ({
+      sourcePath: libraryStore.resolve(entry.storageKey),
+      fileName: entry.fileName
+    }))
+    return this.appendSourceFiles(id, picks)
+  }
+
+  /**
+   * 复制+去重+组装的共享私有助手（系统对话框与资料库两条来源路径共用，避免两份
+   * 循环漂移导致去重/序号/清理不一致）：
+   * - 入参为"来源绝对路径 + 展示 fileName"列表——系统来源取源文件 basename，
+   *   资料库来源取条目入库文件名快照；
+   * - 与现有来源同 contentHash 的副本即时 removeFile 清理并跳过：按内容 Hash
+   *   复用，容量不会二次累计；
+   * - 返回保存后的完整来源列表（全部来源而非仅新增），与 addSourceFiles 历史形状一致。
+   */
+  private async appendSourceFiles(
+    taskId: string,
+    picks: Array<{ sourcePath: string; fileName: string }>
+  ): Promise<TaskFile[]> {
     const current = this.loadTaskState(taskId)
     const existingHashes = new Set((current.sourceFiles ?? []).map((file) => file.contentHash))
     const newFileRefs = new Map<string, string>()
     const additions: TaskFile[] = []
     let fileSeq = this.nextFileSequence(current)
     let sourceSeq = this.nextSourceSequence(current)
-    for (const sourcePath of picked.filePaths) {
+    for (const { sourcePath, fileName } of picks) {
       const copy = await this.store.copyIntoTask(taskId, sourcePath, 'source')
       if (existingHashes.has(copy.contentHash)) {
         // 重复内容即时清理副本并跳过：按内容 Hash 复用，容量不会二次累计。
@@ -545,7 +614,7 @@ export class EasyFillService {
         taskId,
         role: 'source',
         sourceId: `source-${sourceSeq}`,
-        fileName: basename(sourcePath),
+        fileName,
         extension: copy.extension,
         mimeType: copy.mimeType,
         sizeBytes: copy.sizeBytes,
@@ -1221,6 +1290,22 @@ export class EasyFillService {
   }
 
   // ===== 内部：对话框与物理副本 =====
+
+  /**
+   * 惰性创建资料库副本存储：首次从资料库加入来源材料时才构造（构造函数不强制
+   * libraryRootDir，避免既有装配与单测被迫补配置）。
+   * libraryRootDir 缺失属装配错误：生产 main/index.ts 恒注入 userData/library，
+   * 缺省只可能来自装配缺陷或测试遗漏，静默降级会掩盖问题，故直接抛 INTERNAL_ERROR。
+   */
+  private resolveLibraryStore(): LibraryFileStore {
+    if (!this.libraryFileStore) {
+      if (!this.libraryRootDir) {
+        throw taskError('INTERNAL_ERROR', '资料库存储根目录未配置，无法从资料库加入来源材料', false)
+      }
+      this.libraryFileStore = createLibraryFileStore(this.libraryRootDir)
+    }
+    return this.libraryFileStore
+  }
 
   private async resolveDialogs(): Promise<EasyFillDialogs> {
     if (this.injectedDialogs) return this.injectedDialogs

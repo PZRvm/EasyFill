@@ -19,6 +19,7 @@ export const IPC_CHANNELS = {
     get: 'tasks:get',
     setTargetFile: 'tasks:set-target-file',
     addSourceFiles: 'tasks:add-source-files',
+    addSourceFilesFromLibrary: 'tasks:add-source-files-from-library',
     removeTaskFile: 'tasks:remove-task-file',
     prepareFiles: 'tasks:prepare-files',
     checkCapacity: 'tasks:check-capacity',

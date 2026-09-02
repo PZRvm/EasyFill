@@ -44,6 +44,9 @@ describe('Main IPC 严格边界', () => {
     core = new EasyFillService({
       dbPath: join(rootDir, 'easyfill.db'),
       tasksRootDir: rootDir,
+      // 从资料库加入来源材料（2.5）需要资料库副本根；与 library 服务指向同
+      // 一临时根下的 library 目录，保持与生产装配一致。
+      libraryRootDir: join(rootDir, 'library'),
       dialogs: {
         showOpenDialog: vi.fn(),
         showSaveDialog: vi.fn()
@@ -197,6 +200,53 @@ describe('Main IPC 严格边界', () => {
     expect(rejected).toMatchObject({
       ok: false,
       error: { code: 'INVALID_INPUT', retryable: false }
+    })
+  })
+
+  // 阶段 2.5 步骤 3：资料库来源 Channel 与 Handler 对应、双向 Zod 在边界生效。
+  it('从资料库加入来源材料：空 entryIds 在边界被拒，合法入参转发 Service', async () => {
+    login()
+    const draft = core.createTaskDraft({ name: '资料库边界任务' })
+    const addFromLibrarySpy = vi.spyOn(core, 'addSourceFilesFromLibrary')
+    registerIpcHandlers(services)
+
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.tasks.addSourceFilesFromLibrary)
+
+    // 空 entryIds 违反契约 min(1)，在输入 Schema 边界被拒且不触达 Service。
+    const rejected = await handler?.({}, { taskId: draft.taskId, entryIds: [] })
+    expect(addFromLibrarySpy).not.toHaveBeenCalled()
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT', retryable: false }
+    })
+
+    // 携带路径的越权输入同样在边界被拒。
+    const smuggled = await handler?.(
+      {},
+      {
+        taskId: draft.taskId,
+        entryIds: ['library-entry-1'],
+        path: '/private/成绩单.pdf'
+      }
+    )
+    expect(smuggled).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT', retryable: false }
+    })
+
+    // 合法入参经边界校验后原样转发 Service；条目归属由服务层校验（此处条目
+    // 不存在，统一错误信封返回 LIBRARY_ENTRY_NOT_FOUND）。
+    const forwarded = await handler?.(
+      {},
+      {
+        taskId: draft.taskId,
+        entryIds: ['library-entry-missing']
+      }
+    )
+    expect(addFromLibrarySpy).toHaveBeenCalledWith(draft.taskId, ['library-entry-missing'])
+    expect(forwarded).toMatchObject({
+      ok: false,
+      error: { code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false }
     })
   })
 

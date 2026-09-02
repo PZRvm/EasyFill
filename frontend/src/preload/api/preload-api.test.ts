@@ -24,7 +24,7 @@ describe('类型化 Preload API', () => {
     electronMocks.invoke.mockResolvedValue({ ok: true, data: undefined })
   })
 
-  it('33 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('34 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -56,6 +56,7 @@ describe('类型化 Preload API', () => {
     await tasksApi.get('task-1')
     await tasksApi.setTargetFile('task-1')
     await tasksApi.addSourceFiles('task-1')
+    await tasksApi.addSourceFilesFromLibrary('task-1', ['library-entry-1'])
     await tasksApi.removeTaskFile('task-1', 'task-file-1')
     await tasksApi.prepareFiles('task-1')
     await tasksApi.checkCapacity('task-1')
@@ -77,6 +78,8 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
+    // tasks 域 16→17 方法（2.5 新增从资料库加入）：逐一绑定唯一 Channel，无重复。
+    expect(taskChannels).toHaveLength(17)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     expect(electronMocks.invoke.mock.calls).toEqual([
       [IPC_CHANNELS.system.checkStartup, undefined],
@@ -93,6 +96,10 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.get, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.setTargetFile, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.addSourceFiles, { taskId: 'task-1' }],
+      [
+        IPC_CHANNELS.tasks.addSourceFilesFromLibrary,
+        { taskId: 'task-1', entryIds: ['library-entry-1'] }
+      ],
       [IPC_CHANNELS.tasks.removeTaskFile, { taskId: 'task-1', taskFileId: 'task-file-1' }],
       [IPC_CHANNELS.tasks.prepareFiles, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.checkCapacity, { taskId: 'task-1' }],

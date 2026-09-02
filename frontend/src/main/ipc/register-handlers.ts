@@ -14,6 +14,7 @@ import { appSettingsSchema, appSettingsUpdateInputSchema } from '@shared/contrac
 import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
 import {
+  addSourceFilesFromLibraryInputSchema,
   contextBudgetSchema,
   createTaskDraftInputSchema,
   fillTaskStateSchema,
@@ -141,6 +142,14 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     taskIdInputSchema,
     z.array(taskFileSchema),
     ({ taskId }) => service.addSourceFiles(taskId)
+  )
+  // 从资料库加入来源材料【3.2 追加】：Renderer 只传 taskId + entryId 列表，
+  // 副本定位与复制全部在 Main（输出与 addSourceFiles 同为全部来源列表）。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.addSourceFilesFromLibrary,
+    addSourceFilesFromLibraryInputSchema,
+    z.array(taskFileSchema),
+    ({ taskId, entryIds }) => service.addSourceFilesFromLibrary(taskId, entryIds)
   )
   registerValidatedHandler(
     IPC_CHANNELS.tasks.removeTaskFile,

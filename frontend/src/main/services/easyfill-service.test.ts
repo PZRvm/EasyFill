@@ -1,15 +1,19 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { loginInputSchema, type LoginInput } from '@shared/contracts/auth'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
-import { fillTaskStateSchema, reviewInputSchema } from '@shared/contracts/task'
+import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
 import { isEasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
-import { insertLibraryEntry } from '../database/repositories/library-repository'
+import {
+  deleteLibraryEntry,
+  getLibraryEntryById,
+  insertLibraryEntry
+} from '../database/repositories/library-repository'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
 import type { MockScenario } from './analysis-mock-engine'
@@ -64,6 +68,8 @@ interface Workspace {
   profilePath: string
   resumePath: string
   transcriptPath: string
+  /** 资料库副本根目录（setup 内创建的临时目录）：addSourceFilesFromLibrary 的装配来源。 */
+  libraryDir: string
   service: EasyFillService
   /** 关闭当前服务后，在同一路径上重建并登录（模拟应用重启）；可覆盖场景。 */
   reopen: (dialogs?: EasyFillDialogs, scenario?: MockScenario) => EasyFillService
@@ -79,7 +85,12 @@ async function createFile(dir: string, name: string, content: string): Promise<s
 
 /** 建立临时工作区与已登录服务；默认对话框脚本：先选目标表，再加两份来源。 */
 async function setup(
-  options: { scenario?: MockScenario; dialogs?: EasyFillDialogs } = {}
+  options: {
+    scenario?: MockScenario
+    dialogs?: EasyFillDialogs
+    /** 省略 libraryRootDir 装配（仅装配缺失分支用例使用，模拟生产注入遗漏）。 */
+    omitLibraryRootDir?: boolean
+  } = {}
 ): Promise<Workspace> {
   const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-service-'))
   const userFiles = join(rootDir, 'user-files')
@@ -88,6 +99,9 @@ async function setup(
   const profilePath = await createFile(userFiles, '个人信息.xlsx', 'profile-bytes')
   const resumePath = await createFile(userFiles, '个人简历.docx', 'resume-bytes')
   const transcriptPath = await createFile(userFiles, '成绩单.pdf', 'transcript-bytes')
+  // 资料库副本根（临时目录）：从资料库加入来源材料的装配前提，与任务副本目录隔离。
+  const libraryDir = join(rootDir, 'library')
+  await mkdir(libraryDir, { recursive: true })
 
   const dbPath = join(rootDir, 'easyfill.db')
   const defaultDialogs = scriptedDialogs({ open: [[targetPath], [profilePath, resumePath]] })
@@ -95,6 +109,7 @@ async function setup(
     new EasyFillService({
       dbPath,
       tasksRootDir: rootDir,
+      libraryRootDir: options.omitLibraryRootDir ? undefined : libraryDir,
       scenario: scenario ?? options.scenario,
       dialogs: dialogs ?? options.dialogs ?? defaultDialogs
     })
@@ -107,6 +122,7 @@ async function setup(
     profilePath,
     resumePath,
     transcriptPath,
+    libraryDir,
     service,
     reopen: (dialogs, scenario) => {
       // 关闭旧连接再重建：模拟"应用退出后重新启动"，且保证测试结束只留一个连接。
@@ -158,6 +174,47 @@ async function driveToReview(service: EasyFillService): Promise<string> {
   service.checkTaskCapacity(taskId)
   service.analyzeTask(taskId)
   return taskId
+}
+
+/** 预置资料库条目的输入：storageKey 为库内 POSIX 相对键，content 为副本文件内容。 */
+interface SeededLibraryEntry {
+  storageKey: string
+  fileName: string
+  extension: string
+  mimeType: string
+  content: string
+  /** 归属 owner（默认当前登录用户 user-mock-001；跨 owner 用例显式传其他值）。 */
+  ownerLocalId?: string
+}
+
+/**
+ * 预置资料库条目：手工放置物理副本 + 第二连接构造 DB 行。
+ * 选型说明（计划允许的两条路径中取简单者）：被测方法只消费"条目行 + 副本文件"，
+ * 不经过上传链路本身；副本目录布局与上传语义已由 library 域自己的测试覆盖，
+ * 这里无需引入 LibraryService 依赖，保持装配最小。
+ */
+async function seedLibraryEntry(ws: Workspace, seed: SeededLibraryEntry): Promise<string> {
+  const absolute = join(ws.libraryDir, ...seed.storageKey.split('/'))
+  await mkdir(dirname(absolute), { recursive: true })
+  await writeFile(absolute, seed.content, 'utf8')
+  const db = openDatabase(join(ws.rootDir, 'easyfill.db'))
+  try {
+    const entry = insertLibraryEntry(db, {
+      ownerLocalId: seed.ownerLocalId ?? 'user-mock-001',
+      name: seed.fileName,
+      fileName: seed.fileName,
+      extension: seed.extension,
+      mimeType: seed.mimeType,
+      sizeBytes: Buffer.byteLength(seed.content, 'utf8'),
+      // 条目行的 contentHash 只是入库完整性记录：任务侧复制时重新计算 Hash，
+      // 不消费该值，故此处用确定性占位即可。
+      contentHash: `sha256-seed-${seed.storageKey}`,
+      storageKey: seed.storageKey
+    })
+    return entry.entryId
+  } finally {
+    closeDatabase(db)
+  }
 }
 
 describe('EasyFillService 重启持久化', () => {
@@ -742,5 +799,248 @@ describe('EasyFillService 文件名标记注入（Provider 启动健康时的中
     }
     expectError(analyzeError)
     expect(analyzeError).toMatchObject({ code: 'PROVIDER_TIMEOUT', retryable: true })
+  })
+})
+
+// 阶段 2.5 步骤 2：从资料库加入来源材料的复制语义（fileName 快照、跨来源去重、
+// 零联动互不影响、owner 隔离与装配错误分支）。
+describe('EasyFillService 从资料库加入来源材料', () => {
+  it('成功加入多个条目：fileName 为条目入库文件名、sourceId 连续编号、副本为独立 pathRef', async () => {
+    const ws = await setup()
+    const internshipId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-internship.docx',
+      fileName: '实习证明.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'internship-bytes'
+    })
+    const awardId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-award.pdf',
+      fileName: '获奖证书.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'award-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '资料库来源任务' })
+
+    const sources = await ws.service.addSourceFilesFromLibrary(draft.taskId, [
+      internshipId,
+      awardId
+    ])
+
+    // fileName 快照：条目入库文件名而非副本 UUID 名；extension/mimeType 取自副本
+    // 存储键扩展名（白名单同源）。
+    expect(sources.map((file) => file.fileName)).toEqual(['实习证明.docx', '获奖证书.pdf'])
+    expect(sources.map((file) => file.extension)).toEqual(['.docx', '.pdf'])
+    expect(sources.map((file) => file.sourceId)).toEqual(['source-1', 'source-2'])
+    expect(sources.every((file) => file.taskId === draft.taskId && file.role === 'source')).toBe(
+      true
+    )
+    for (const file of sources) expect(() => taskFileSchema.parse(file)).not.toThrow()
+
+    // 复制即事实：任务目录生成独立 UUID 副本，库内原件内容不变。
+    const copies = await readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))
+    expect(copies).toHaveLength(2)
+    expect(copies.every((name) => !name.includes('实习证明'))).toBe(true)
+    await expect(
+      readFile(join(ws.libraryDir, '2026/09/seed-internship.docx'), 'utf8')
+    ).resolves.toBe('internship-bytes')
+
+    // 落库读回一致，版本从草稿 1 推进到 2（一次文件集合变化）。
+    const task = ws.service.getTask(draft.taskId)
+    expect(task.sourceFiles?.map((file) => file.fileName)).toEqual([
+      '实习证明.docx',
+      '获奖证书.pdf'
+    ])
+    expect(task.analysisVersion).toBe(2)
+  })
+
+  it('任一条目不存在抛 LIBRARY_ENTRY_NOT_FOUND，且零复制零写入无半写', async () => {
+    const ws = await setup()
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-existing.docx',
+      fileName: '既有条目.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'existing-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '半写防护任务' })
+
+    let captured: unknown
+    try {
+      await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId, 'library-entry-missing'])
+    } catch (error) {
+      captured = error
+    }
+    expectError(captured)
+    expect(captured).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false })
+
+    // 校验先于复制：来源集合未变、版本未推进、任务目录无任何副本。
+    const task = ws.service.getTask(draft.taskId)
+    expect(task.sourceFiles).toBeUndefined()
+    expect(task.analysisVersion).toBe(1)
+    await expect(readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))).rejects.toThrow()
+  })
+
+  it('跨 owner 条目对当前用户不可见，错误与不存在一致（不泄露存在性）', async () => {
+    const ws = await setup()
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-foreign.pdf',
+      fileName: '他人条目.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'foreign-bytes',
+      ownerLocalId: 'other-owner-999'
+    })
+    const draft = ws.service.createTaskDraft({ name: '跨用户隔离任务' })
+
+    let captured: unknown
+    try {
+      await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
+    } catch (error) {
+      captured = error
+    }
+    expectError(captured)
+    expect(captured).toMatchObject({ code: 'LIBRARY_ENTRY_NOT_FOUND', retryable: false })
+    expect(ws.service.getTask(draft.taskId).sourceFiles).toBeUndefined()
+  })
+
+  it('与既有系统文件来源同 Hash 交叉去重：冗余副本即时清理、容量不重复累计', async () => {
+    const ws = await setup()
+    // 默认脚本驱动：target + 系统来源 source-1（个人信息.xlsx，profile-bytes）+ source-2。
+    const taskId = await driveFiles(ws.service)
+    const before = ws.service.getTask(taskId)
+    const beforeCopies = await readdir(join(ws.rootDir, 'tasks', taskId, 'files'))
+
+    // 条目名不同、副本内容与系统来源一致：加入时按重算 contentHash 去重。
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-profile.xlsx',
+      fileName: '个人信息-归档版.xlsx',
+      extension: '.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      content: 'profile-bytes'
+    })
+    const sources = await ws.service.addSourceFilesFromLibrary(taskId, [entryId])
+
+    // 返回全部来源：条目名不出现，Hash 集合与加入前一致（复用既有行）。
+    expect(sources.map((file) => file.fileName)).toEqual(['个人信息.xlsx', '个人简历.docx'])
+    expect(sources.map((file) => file.contentHash)).toEqual(
+      before.sourceFiles?.map((file) => file.contentHash)
+    )
+    // 全部重复不递增版本；冗余副本已即时清理，任务目录副本数不变。
+    expect(ws.service.getTask(taskId).analysisVersion).toBe(before.analysisVersion)
+    const afterCopies = await readdir(join(ws.rootDir, 'tasks', taskId, 'files'))
+    expect(afterCopies).toHaveLength(beforeCopies.length)
+
+    // 容量不重复累计：同一内容只计一次，2 来源口径仍为 11_000。
+    await ws.service.prepareTaskFiles(taskId)
+    expect(ws.service.checkTaskCapacity(taskId)).toMatchObject({
+      status: 'fits',
+      estimatedInput: 11_000
+    })
+  })
+
+  it('加入后删除资料库条目不影响任务材料（负向联动证明）', async () => {
+    const ws = await setup()
+    const storageKey = '2026/09/seed-internship.docx'
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey,
+      fileName: '实习证明.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'internship-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '互不影响-删条目' })
+    await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
+
+    // 模拟资料库删除的净效果：行删除 + 物理副本删除（两表零外键零联动清理）。
+    const db = openDatabase(join(ws.rootDir, 'easyfill.db'))
+    try {
+      expect(deleteLibraryEntry(db, 'user-mock-001', entryId)).not.toBeNull()
+    } finally {
+      closeDatabase(db)
+    }
+    await rm(join(ws.libraryDir, ...storageKey.split('/')), { force: true })
+
+    // 任务材料仍在：DTO 与任务目录内的独立副本都原样保留。
+    const task = ws.service.getTask(draft.taskId)
+    expect(task.sourceFiles?.map((file) => file.fileName)).toEqual(['实习证明.docx'])
+    const copies = await readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))
+    expect(copies).toHaveLength(1)
+    await expect(
+      readFile(join(ws.rootDir, 'tasks', draft.taskId, 'files', copies[0]), 'utf8')
+    ).resolves.toBe('internship-bytes')
+  })
+
+  it('加入后删除任务不清理资料库副本与条目（零反向联动）', async () => {
+    const ws = await setup()
+    const storageKey = '2026/09/seed-internship.docx'
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey,
+      fileName: '实习证明.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'internship-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '互不影响-删任务' })
+    await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
+
+    await ws.service.deleteTask(draft.taskId)
+
+    // 资料库副本文件与条目行原样保留（任务目录清理不越界到资料库根）。
+    await expect(readFile(join(ws.libraryDir, ...storageKey.split('/')), 'utf8')).resolves.toBe(
+      'internship-bytes'
+    )
+    const db = openDatabase(join(ws.rootDir, 'easyfill.db'))
+    try {
+      expect(getLibraryEntryById(db, 'user-mock-001', entryId)).not.toBeNull()
+    } finally {
+      closeDatabase(db)
+    }
+  })
+
+  it('文件集合不可编辑状态（awaiting_user_input）下加入被拒绝', async () => {
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-locked.docx',
+      fileName: '锁定期条目.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'locked-bytes'
+    })
+
+    let captured: unknown
+    try {
+      await ws.service.addSourceFilesFromLibrary(taskId, [entryId])
+    } catch (error) {
+      captured = error
+    }
+    expectError(captured)
+    expect(captured).toMatchObject({ code: 'TASK_FILES_LOCKED', retryable: false })
+  })
+
+  it('libraryRootDir 装配缺失时抛 INTERNAL_ERROR（装配错误不静默降级，且零复制）', async () => {
+    // 生产 main/index.ts 恒注入 libraryRootDir；缺省只可能来自装配缺陷，须显式暴露。
+    const ws = await setup({ omitLibraryRootDir: true })
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/seed-unassembled.pdf',
+      fileName: '未装配条目.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      content: 'unassembled-bytes'
+    })
+    const draft = ws.service.createTaskDraft({ name: '装配缺失任务' })
+
+    let captured: unknown
+    try {
+      await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
+    } catch (error) {
+      captured = error
+    }
+    expectError(captured)
+    expect(captured).toMatchObject({ code: 'INTERNAL_ERROR', retryable: false })
+    expect(ws.service.getTask(draft.taskId).sourceFiles).toBeUndefined()
+    await expect(readdir(join(ws.rootDir, 'tasks', draft.taskId, 'files'))).rejects.toThrow()
   })
 })

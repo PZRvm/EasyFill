@@ -41,6 +41,9 @@ export interface EasyFillAPI {
     get(taskId: string): Promise<FillTaskState>
     setTargetFile(taskId: string): Promise<TaskFile>
     addSourceFiles(taskId: string): Promise<TaskFile[]>
+    // 从资料库加入来源材料【3.2 追加】：Renderer 只传 entryId 列表，复制与去重由 Main
+    // 完成，返回该任务全部来源文件（fileName 为条目入库文件名，不含任何路径）。
+    addSourceFilesFromLibrary(taskId: string, entryIds: string[]): Promise<TaskFile[]>
     removeTaskFile(taskId: string, taskFileId: string): Promise<void>
     prepareFiles(taskId: string): Promise<FillTaskState>
     checkCapacity(taskId: string): Promise<ContextBudget>
