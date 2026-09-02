@@ -82,35 +82,18 @@ const baseEntries: LibraryEntry[] = [
   })
 ]
 
-// 7 条全量夹具：默认每页 20 条单页放下，切到每页 5 条后形成 2 页（首页 5 + 次页 2）。
-const sevenEntries: LibraryEntry[] = [
-  ...baseEntries,
-  createEntry({
-    entryId: 'library-entry-5',
-    name: '奖学金申请书',
-    fileName: '奖学金申请书.docx',
-    extension: '.docx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    sizeBytes: 65_536,
-    contentHash: 'sha256-demo-application'
-  }),
-  createEntry({
-    entryId: 'library-entry-6',
-    name: '获奖证书 1',
-    fileName: '获奖证书-1.png',
-    extension: '.png',
-    mimeType: 'image/png',
-    sizeBytes: 524_288,
-    contentHash: 'sha256-demo-certificate-1'
-  }),
-  createEntry({
-    entryId: 'library-entry-7',
-    name: '学习计划书',
-    fileName: '学习计划书.pdf',
-    sizeBytes: 51_200,
-    contentHash: 'sha256-demo-study-plan'
-  })
-]
+/** 批量夹具：固定每页 20 条后，多页场景需要 >20 条（42 条 = 3 页）。 */
+function buildBulkEntries(count: number, taggedCount: number): LibraryEntry[] {
+  return Array.from({ length: count }, (_, index) =>
+    createEntry({
+      entryId: `library-entry-bulk-${index + 1}`,
+      name: `批量演示资料 ${index + 1}`,
+      tags: index < taggedCount ? ['个人信息'] : [],
+      fileName: `批量演示资料-${index + 1}.pdf`,
+      contentHash: `sha256-demo-bulk-${index + 1}`
+    })
+  )
+}
 
 /**
  * 模拟 Main 的服务端列表：tag 精确匹配 + keyword 名称包含（忽略大小写），
@@ -211,83 +194,75 @@ describe('任务创建页资料库来源选择器', () => {
 
   it('名称搜索与标签筛选按服务端过滤请求，且筛选变化重置回第 1 页', async () => {
     const user = userEvent.setup()
-    // 12 条 / 每页 5 条：筛选前翻到第 2 页，筛选后应回到第 1 页。
-    const bulkEntries: LibraryEntry[] = Array.from({ length: 12 }, (_, index) =>
-      createEntry({
-        entryId: `library-entry-bulk-${index + 1}`,
-        name: `批量演示资料 ${index + 1}`,
-        tags: index < 6 ? ['个人信息'] : [],
-        fileName: `批量演示资料-${index + 1}.pdf`,
-        contentHash: `sha256-demo-bulk-${index + 1}`
-      })
-    )
-    mockLibraryServer(() => bulkEntries)
+    // 42 条（3 页）/ 标签命中 22 条（2 页）：固定每页 20 条构造多页场景；
+    // 对话框内不提供每页条数切换（负向断言）。
+    mockLibraryServer(() => buildBulkEntries(42, 22))
     renderPicker()
 
     await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
-    await user.selectOptions(screen.getByRole('combobox', { name: '每页显示条数' }), '5')
+    expect(screen.queryByRole('combobox', { name: '每页显示条数' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    expect(screen.getByText('第 2 / 3 页 · 共 12 条')).toBeInTheDocument()
+    expect(screen.getByText('第 2 / 3 页 · 共 42 条')).toBeInTheDocument()
 
     await user.selectOptions(screen.getByRole('combobox', { name: '按标签筛选' }), '个人信息')
-    expect(screen.getByText('第 1 / 2 页 · 共 6 条')).toBeInTheDocument()
+    expect(screen.getByText('第 1 / 2 页 · 共 22 条')).toBeInTheDocument()
     expect(apiMocks.library.list).toHaveBeenLastCalledWith({
       tag: '个人信息',
       page: 1,
-      pageSize: 5
+      pageSize: 20
     })
 
+    // 标签命中的 22 条中名称含"3"的只有第 3、13 条。
     await user.type(screen.getByRole('textbox', { name: '搜索资料名称' }), '3')
-    expect(screen.getByText('第 1 / 1 页 · 共 1 条')).toBeInTheDocument()
+    expect(screen.getByText('第 1 / 1 页 · 共 2 条')).toBeInTheDocument()
     // 关键词请求在标签筛选仍然生效时叠加携带 tag 字段。
     expect(apiMocks.library.list).toHaveBeenLastCalledWith({
       tag: '个人信息',
       keyword: '3',
       page: 1,
-      pageSize: 5
+      pageSize: 20
     })
   })
 
   it('翻页请求携带目标页码，卡片随新页数据刷新', async () => {
     const user = userEvent.setup()
-    mockLibraryServer(() => sevenEntries)
+    mockLibraryServer(() => buildBulkEntries(42, 0))
     renderPicker()
 
-    await screen.findByRole('checkbox', { name: '选择 学习计划书' })
-    await user.selectOptions(screen.getByRole('combobox', { name: '每页显示条数' }), '5')
-    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 1, pageSize: 5 })
+    await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
+    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 1, pageSize: 20 })
 
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    expect(screen.getByText('第 2 / 2 页 · 共 7 条')).toBeInTheDocument()
-    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 2, pageSize: 5 })
-    // 每页 5 条时第 2 页只剩第 6、7 条资料（获奖证书 1、学习计划书）。
-    expect(screen.getByRole('checkbox', { name: '选择 获奖证书 1' })).toBeInTheDocument()
-    expect(screen.queryByRole('checkbox', { name: '选择 本科成绩单' })).not.toBeInTheDocument()
+    expect(screen.getByText('第 2 / 3 页 · 共 42 条')).toBeInTheDocument()
+    expect(apiMocks.library.list).toHaveBeenLastCalledWith({ page: 2, pageSize: 20 })
+    // 每页 20 条时第 2 页展示第 21、22 条，第 1 页的条目不再出现。
+    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 21' })).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: '选择 批量演示资料 22' })).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: '选择 批量演示资料 1' })).not.toBeInTheDocument()
   })
 
   it('多选跨页保持已选集合，确认时整体上送 entryId 列表', async () => {
     const user = userEvent.setup()
     const onConfirm = vi.fn()
     const onClose = vi.fn()
-    mockLibraryServer(() => sevenEntries)
+    mockLibraryServer(() => buildBulkEntries(42, 0))
     renderPicker(onClose, onConfirm)
 
-    await screen.findByRole('checkbox', { name: '选择 本科成绩单' })
+    await screen.findByRole('checkbox', { name: '选择 批量演示资料 1' })
     const confirmButton = screen.getByRole('button', { name: '确认添加 0 份' })
     expect(confirmButton).toBeDisabled()
 
-    await user.click(screen.getByRole('checkbox', { name: '选择 本科成绩单' }))
+    await user.click(screen.getByRole('checkbox', { name: '选择 批量演示资料 1' }))
     expect(screen.getByText('已选 1 / 20 份')).toBeInTheDocument()
 
-    await user.selectOptions(screen.getByRole('combobox', { name: '每页显示条数' }), '5')
     await user.click(screen.getByRole('button', { name: '下一页' }))
-    await user.click(screen.getByRole('checkbox', { name: '选择 获奖证书 1' }))
+    await user.click(screen.getByRole('checkbox', { name: '选择 批量演示资料 21' }))
     expect(screen.getByText('已选 2 / 20 份')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '确认添加 2 份' })).toBeEnabled()
 
     await user.click(screen.getByRole('button', { name: '确认添加 2 份' }))
     expect(onConfirm).toHaveBeenCalledTimes(1)
-    expect(onConfirm).toHaveBeenCalledWith(['library-entry-1', 'library-entry-6'])
+    expect(onConfirm).toHaveBeenCalledWith(['library-entry-bulk-1', 'library-entry-bulk-21'])
     expect(onClose).not.toHaveBeenCalled()
   })
 

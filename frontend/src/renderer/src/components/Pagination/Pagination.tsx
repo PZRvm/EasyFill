@@ -37,8 +37,12 @@ export interface PaginationProps {
   pageSize: number // 每页条数
   total: number // 全量条数（非本页条数）
   pageSizeOptions?: readonly number[] // 默认 [5, 10, 20]
+  // 是否渲染每页条数下拉（默认渲染）；固定每页条数的消费方（如资料库页）传 false。
+  pageSizeSelector?: boolean
+  // 是否保留"纸面白窄条 + 描边"外框（默认保留）；无边框模式用于深色/同底容器内。
+  framed?: boolean
   onPageChange: (page: number) => void
-  onPageSizeChange: (pageSize: number) => void
+  onPageSizeChange?: (pageSize: number) => void
 }
 
 // 每页条数选项闭集：产品约定一页最多 20 条，选项固定为 5 / 10 / 20。
@@ -56,6 +60,18 @@ const Wrapper = styled.div`
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.raised};
+  }
+
+  /* 无每页条数下拉时仅剩翻页簇：整体靠右对齐。 */
+  .pagination__bar--controls-only {
+    justify-content: flex-end;
+  }
+
+  /* 无外框模式：去掉描边、底色与内边距，融入所在容器背景（间距由容器 gap 提供）。 */
+  .pagination__bar--borderless {
+    padding: 0;
+    border: none;
+    background: transparent;
   }
 
   /* 每页条数下拉沿用输入框 Token：40px 高、钢线描边、纸面白底，箭头自绘替代原生样式。
@@ -161,31 +177,43 @@ export function Pagination({
   pageSize,
   total,
   pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
+  pageSizeSelector = true,
+  framed = true,
   onPageChange,
   onPageSizeChange
 }: PaginationProps): React.JSX.Element {
   const { page: safePage, pageCount } = paginate(total, page, pageSize)
+  const showSelector = pageSizeSelector && Boolean(onPageSizeChange)
+  const barClassName = [
+    'pagination__bar',
+    showSelector ? '' : 'pagination__bar--controls-only',
+    framed ? '' : 'pagination__bar--borderless'
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   return (
     <Wrapper as="nav" aria-label="分页">
-      <div className="pagination__bar">
-        <span className="pagination__select-wrap">
-          <select
-            className="pagination__select"
-            aria-label="每页显示条数"
-            value={String(pageSize)}
-            onChange={(event) => onPageSizeChange(Number(event.target.value))}
-          >
-            {pageSizeOptions.map((size) => (
-              <option value={String(size)} key={size}>
-                每页 {size} 条
-              </option>
-            ))}
-          </select>
-          <span className="pagination__chevron" aria-hidden="true">
-            <ChevronDown size={16} strokeWidth={2} />
+      <div className={barClassName}>
+        {showSelector ? (
+          <span className="pagination__select-wrap">
+            <select
+              className="pagination__select"
+              aria-label="每页显示条数"
+              value={String(pageSize)}
+              onChange={(event) => onPageSizeChange?.(Number(event.target.value))}
+            >
+              {pageSizeOptions.map((size) => (
+                <option value={String(size)} key={size}>
+                  每页 {size} 条
+                </option>
+              ))}
+            </select>
+            <span className="pagination__chevron" aria-hidden="true">
+              <ChevronDown size={16} strokeWidth={2} />
+            </span>
           </span>
-        </span>
+        ) : null}
         <div className="pagination__controls">
           <button
             type="button"

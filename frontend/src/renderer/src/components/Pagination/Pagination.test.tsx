@@ -164,3 +164,45 @@ describe('paginate 切片纯函数', () => {
     expect(paginate(10, 3, 5)).toEqual({ page: 2, pageCount: 2, startIndex: 5, endIndex: 10 })
   })
 })
+
+// 对话框紧凑形态：隐藏每页条数下拉 + 无外框（修饰类由共享组件内置）。
+describe('Pagination 紧凑形态', () => {
+  it('pageSizeSelector=false 时不渲染每页条数下拉，翻页簇靠右修饰类生效', () => {
+    renderWithTheme(
+      <Pagination
+        page={1}
+        pageSize={20}
+        total={60}
+        pageSizeSelector={false}
+        onPageChange={vi.fn()}
+      />
+    )
+    expect(screen.queryByRole('combobox', { name: '每页显示条数' })).not.toBeInTheDocument()
+    expect(screen.getByText('第 1 / 3 页 · 共 60 条')).toBeInTheDocument()
+    const bar = document.querySelector('.pagination__bar')
+    expect(bar?.className).toContain('pagination__bar--controls-only')
+    expect(bar?.className).not.toContain('pagination__bar--borderless')
+  })
+
+  it('framed=false 时去掉外框修饰类，与下拉形态可独立组合', () => {
+    renderWithTheme(
+      <Pagination
+        page={2}
+        pageSize={5}
+        total={15}
+        framed={false}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+      />
+    )
+    expect(screen.getByRole('combobox', { name: '每页显示条数' })).toBeInTheDocument()
+    const bar = document.querySelector('.pagination__bar')
+    expect(bar?.className).toContain('pagination__bar--borderless')
+    expect(bar?.className).not.toContain('pagination__bar--controls-only')
+  })
+
+  it('未提供 onPageSizeChange 时即使 pageSizeSelector 默认开也不渲染下拉', () => {
+    renderWithTheme(<Pagination page={1} pageSize={20} total={40} onPageChange={vi.fn()} />)
+    expect(screen.queryByRole('combobox', { name: '每页显示条数' })).not.toBeInTheDocument()
+  })
+})

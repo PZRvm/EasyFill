@@ -13,7 +13,7 @@ import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
 import { LIBRARY_KEYWORD_MAX_LENGTH } from '@shared/contracts/library'
 import type { LibraryEntry, LibraryQuery } from '@shared/contracts/library'
-import { DEFAULT_PAGE_SIZE, type PageSize } from '@shared/contracts/pagination'
+import { DEFAULT_PAGE_SIZE } from '@shared/contracts/pagination'
 import { LIBRARY_SOURCE_MAX_ENTRIES } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { useSession } from '../../../app/providers/session-context'
@@ -74,13 +74,6 @@ const Wrapper = styled.div`
   .library-picker__body {
     display: grid;
     gap: ${({ theme }) => theme.spacing.md};
-  }
-
-  /* 分页栏作用域覆盖：对话框 body 与分页栏同为纸面白底，共享组件的薄雾描边
-     （subtle）在白底上不可见；此处改用钢线描边（与输入框同一 Token）。
-     选择器叠加两层类名保证特异性高于 Pagination 自身规则。 */
-  .library-picker__body .library-picker__pagination .pagination__bar {
-    border-color: ${({ theme }) => theme.colors.border.default};
   }
 
   /* 筛选行：搜索框 + 标签下拉 + 已选计数，样式口径与 LibraryToolbar 同构。 */
@@ -367,7 +360,8 @@ export function LibrarySourcePicker({
   const [selectedTag, setSelectedTag] = useState('')
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState<PageSize>(DEFAULT_PAGE_SIZE)
+  // 对话框内不提供每页条数切换：固定契约默认 20 条，分页栏为无框纯翻页形态。
+  const pageSize = DEFAULT_PAGE_SIZE
   // 已选条目集合按 entryId 记录（跨页、跨筛选保持），确认时整体上送。
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
   // 错误重拉信号：自增一次即按当前筛选重新请求当前页（保留用户已输入的条件）。
@@ -447,12 +441,6 @@ export function LibrarySourcePicker({
   // 搜索关键词逐字变化同理回第 1 页；快速输入由请求序号丢弃过期响应。
   function changeKeyword(nextKeyword: string): void {
     setKeyword(nextKeyword)
-    setPage(1)
-  }
-
-  // 每页条数变化后旧页码失去语义，重置第 1 页。
-  function changePageSize(nextPageSize: number): void {
-    setPageSize(nextPageSize as PageSize)
     setPage(1)
   }
 
@@ -662,18 +650,17 @@ export function LibrarySourcePicker({
               })}
             </ul>
 
-            {/* 分页栏复用列表共享组件：结果集为空时不渲染（上方已由空态接管）；
-                外层容器承载对话框内的描边覆盖（见 Wrapper 内样式说明）。 */}
+            {/* 对话框内分页为无框纯翻页形态：固定每页 20 条、按钮靠右
+                （pageSizeSelector/framed 由共享组件修饰类实现）。 */}
             {total > 0 ? (
-              <div className="library-picker__pagination">
-                <Pagination
-                  page={page}
-                  pageSize={pageSize}
-                  total={total}
-                  onPageChange={setPage}
-                  onPageSizeChange={changePageSize}
-                />
-              </div>
+              <Pagination
+                page={page}
+                pageSize={pageSize}
+                total={total}
+                pageSizeSelector={false}
+                framed={false}
+                onPageChange={setPage}
+              />
             ) : null}
 
             <p className="library-picker__footer-note">
