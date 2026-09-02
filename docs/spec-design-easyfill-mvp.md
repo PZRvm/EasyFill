@@ -1,10 +1,10 @@
 ---
 title: EasyFill Direct-Context Form Filling MVP Design Specification
-version: 3.1
+version: 3.8
 date_created: 2026-08-15
-last_updated: 2026-09-01
+last_updated: 2026-09-02
 owner: EasyFill Team
-tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
+tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdown]
 ---
 
 # Introduction
@@ -19,7 +19,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 
 - EasyFill 用户注册、登录、JWT 鉴权和任务隔离。
 - 单张目标 `.xlsx` 与多份 PDF、DOCX、XLSX、TXT、图片来源文件。
-- 本地任务文件管理、文件 Hash、完整读取和任务级来源标识。
+- 本地任务文件管理、文件 Hash、元数据级校验和任务级来源标识；来源文件的完整读取与适配由 Flask 在任务执行时逐文件调用 MarkItDown 完成【3.3 变更】。
 - 目标 Excel 完整读取、Form Schema 和写入白名单。
 - Provider 能力读取、上下文预算估算、容量复核和整批提交。
 - Flask/LangGraph 任务编排和任务级直接上下文分析。
@@ -27,6 +27,8 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - Human-in-the-loop、Excel 写入、校验、报告、导出和历史版本。
 - Provider Registry、Mock/百炼 Provider、校级 Provider 扩展接口和统一错误。
 - 本地资料库（仅元数据）：上传、命名、描述、标签、筛选和删除，不做内容读取或解析【3.1 追加】。
+- 生成任务：来源文件 + 必填任务提示词 → Markdown 产物，复用文件适配与容量契约【3.5 追加，3.7/3.8 修订】。
+- 任务提示词（生成任务必填、填表任务选填）、任务重新执行与文件重选、资料库删除韧性【3.6 追加，3.7/3.8 修订】。
 
 ### 1.2 范围外
 
@@ -85,17 +87,21 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - **FIL-005**：同一任务的重复文件必须提示，但是否移除由用户决定。
 - **FIL-006**：本地绝对路径不得发送到 Flask 或 Provider。
 - **FIL-007**【3.2 追加】：任务来源材料可由用户在任务创建页从本地资料库显式选择产生——Main 把条目受控副本复制进任务目录（独立引用、重新计算 Hash、与既有来源按 FIL-002/005 去重）；`TaskFile.fileName` 使用条目入库文件名快照；复制后任务材料与资料库条目互不影响。
+- **FIL-008**【3.3 变更】：来源文件内容适配必须由 Flask 在任务执行时对每份文件分别调用 MarkItDown 执行；Electron Main 与 Renderer 不得解析来源文件内容，只做选择、复制、Hash 和元数据级校验（类型、大小、数量）。
 
 ### 3.3 整份文件适配
 
+以下要求作用于后端适配服务：Flask 在任务执行时对每份来源文件分别调用 MarkItDown 生成模型可读表示【3.3 变更】。
+
 - **ADP-001**：适配结果必须覆盖文件全部可读业务内容。
-- **ADP-002**：PDF 必须覆盖全部可读页面；扫描页面使用视觉输入或完整 OCR。
+- **ADP-002**：PDF 必须覆盖全部可读页面；扫描页面依赖 MarkItDown 转换/OCR 能力，无法完整转换时按文件级失败处理。
 - **ADP-003**：DOCX 必须覆盖正文、表格和可读取的内嵌内容。
 - **ADP-004**：XLSX 来源文件必须覆盖全部可见 Sheet、Cell 值和理解表头所需的结构关系。
-- **ADP-005**：TXT 必须提供完整文本；图片必须提供原始视觉输入或完整 OCR。
+- **ADP-005**：TXT 必须提供完整文本；图片必须经 MarkItDown 完整转换（含其 OCR 能力），转换不完整时按文件级失败处理。
 - **ADP-006**：每份来源文件必须获得任务内稳定、不可跨任务复用的 `source_id`。
 - **ADP-007**：适配不得输出或持久化 DocumentUnit、Fact、语义 Chunk、Embedding 或检索索引。
 - **ADP-008**：系统不得根据相关性判断省略内容。
+- **ADP-009**【3.3 变更】：适配统一由服务端 MarkItDown 调用完成，每份来源文件独立转换；任一文件转换失败或产出为空时按 FIL-004 整批失败，不得跳过该文件继续分析。
 
 ### 3.4 目标表与 Form Schema
 
@@ -109,7 +115,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 ### 3.5 上下文预算与提交
 
 - **CTX-001**：Provider 必须声明模型上下文上限、最大输出量、输入格式和文件限制。
-- **CTX-002**：客户端和 Flask 必须使用同一 Provider 能力版本计算或复核 Context Budget。
+- **CTX-002**【3.3 变更】：客户端基于文件元数据保守粗估 Context Budget（仅界面提示，不解析内容）；Flask 基于 MarkItDown 适配后的实际内容精确计算并复核；两者使用同一 Provider 能力版本。
 - **CTX-003**：预算必须包含任务指令、目标表、Form Schema、全部来源文件、输出预留和安全余量。
 - **CTX-004**：只有 `estimatedInput + reservedOutput + safetyMargin <= providerLimit` 时才允许分析。
 - **CTX-005**：系统不得为通过预算而截断、摘要、抽样、只发部分页面/Sheet 或回退为检索。
@@ -179,6 +185,24 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - 资料库条目不得进入任何任务上下文或 HTTP 请求；Preload 层不提供任何"资料库 → 任务"的桥接方法。
 - 删除条目必须同步清理本地副本；失败时返回可重试错误并保持条目与副本一致（要么同删，要么同在）。
 
+### 3.12 生成任务【3.5 追加】
+
+- **GEN-001**：`FillTaskState` 必须携带 `taskType`（`form_fill` | `generate`），创建时确定且不可变更。
+- **GEN-002**：生成任务不关联 `target_workbook` 文件，不生成 Form Schema，不产生 FieldDecision / FieldCandidate / SourceReference。
+- **GEN-003**【3.6/3.8 修订】：任务提示词原文必须随 Analysis Version 版本化（`analysis_version.prompt`：生成任务必填、填表任务选填）；提示词或文件集合变化创建新版本。
+- **GEN-004**：生成产物为 `markdown` 类型 Artifact（`task_artifact.artifact_type` 枚举扩展），版本只增不改。
+- **GEN-005**：生成主链路同样受 FIL-008、ADP 系列与 CTX 系列约束（服务端逐文件适配、两级容量、"完整或不提交"）。
+- **GEN-006**：模型输出为 Markdown 文本，须通过非空与长度上限校验后才能登记为产物；非法输出不得进入任务结果。
+- **GEN-007**：生成任务的状态机为填表任务状态集合的子集，不得进入 `awaiting_user_input`、`filling`、`validating`。
+
+### 3.13 任务提示词、重新执行与删除韧性【3.6 追加，3.7/3.8 修订】
+
+- **REX-001**【3.7/3.8 修订】：任务提示词（本质是提供给 AI 的提示词；生成任务必填、填表任务选填，有长度上限）经 `analysis_version.prompt` 随版本固定并并入任务指令进入主分析上下文——填表表达填写口径与特殊约定，生成为生成指令或问题。
+- **REX-002**：已完成或已失败的任务必须支持"重新执行"：编辑文件集合（移除/新增）或修改说明/提问后创建新 Analysis Version 并完整重新分析，不得增量合并旧结果；旧版本及产物原样保留。
+- **REX-003**：删除资料库条目不得影响任何任务（副本语义）：任务查看、历史与重新执行不依赖条目存在；回链已删条目仅展示提示（`LIBRARY_ENTRY_NOT_FOUND` 语义的只读提示，不阻塞操作）。
+- **REX-004**：任务本地副本缺失时返回文件级错误（`FILE_UNREADABLE`），保留任务记录与既有结果，允许重新选择文件，不得崩溃或静默丢数据。
+- **REX-005**：重新执行沿用首次分析的容量与失败语义（任一文件失败或超限在模型调用前阻断）。
+
 ## 4. Interfaces & Data Contracts
 
 ### 4.1 Process Boundaries
@@ -186,8 +210,8 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 | 组件                | 输入                           | 输出                                  | 持久化职责                       |
 | ------------------- | ------------------------------ | ------------------------------------- | -------------------------------- |
 | Renderer            | 用户操作、Preload DTO          | 页面状态、审核输入                    | 不直接访问文件、数据库或 Flask   |
-| Main/Local Services | 用户选择文件、任务命令         | TaskFile、Form Schema、字段结果、产物 | 本地任务及文件版本               |
-| Flask API           | 鉴权、完整任务上下文、审核结果 | 远程状态、模型字段决策、统一错误      | 用户、任务绑定和最小检查点       |
+| Main/Local Services | 用户选择文件、任务命令         | TaskFile、Form Schema、字段结果、产物 | 本地任务及文件版本（不解析来源内容【3.3 变更】） |
+| Flask API           | 鉴权、原始任务文件（multipart）、Form Schema、审核结果 | 远程状态、模型字段决策、统一错误      | 用户、任务绑定、适配结果摘要和最小检查点【3.3 变更】 |
 | LLM Provider        | 完整任务上下文和输出 Schema    | 结构化字段结果                        | 仅允许受控临时文件，不作为知识库 |
 
 ### 4.2 Task File
@@ -221,6 +245,8 @@ interface StoredTaskFile extends TaskFile {
 `TaskFile` 是 Main、Preload、Renderer 和 HTTP 共用的公开 DTO，不包含路径引用。`StoredTaskFile.localRef`
 只能在 Main 和本地持久层使用，禁止进入 Preload 输出和 HTTP DTO；即使它是应用管理目录中的相对引用，
 Renderer 也不得读取或提交该字段。
+
+`adapterId`/`adapterVersion` 记录后端适配器（MarkItDown 及其封装）版本，由服务端适配结果回填；`estimatedInputUnits` 可先由客户端按元数据保守粗估，后端适配后以精确值覆盖【3.3 变更】。
 
 ### 4.3 Source Reference
 
@@ -315,9 +341,10 @@ interface WholeFileInput {
 interface DirectAnalysisInput {
   taskId: string;
   analysisVersion: number;
-  target: WholeFileInput;
+  target?: WholeFileInput;   // 生成任务无目标表【3.5 追加】
   sources: WholeFileInput[];
-  formSchema: FormSchema;
+  prompt?: string;           // 任务提示词（生成必填、填表选填），随 Analysis Version 版本化【3.6/3.8 修订】
+  formSchema?: FormSchema;   // 生成任务不生成 Form Schema【3.5 追加】
   contextBudget: ContextBudget;
   outputSchemaVersion: string;
 }
@@ -325,9 +352,13 @@ interface DirectAnalysisInput {
 
 `contentRef` 可以是当前请求中的 multipart 标识、服务端临时对象或 Provider 临时文件 ID；不得是客户端绝对路径，也不得跨任务复用。
 
+来源文件的 `full_text` 表示由服务端在任务执行时逐文件调用 MarkItDown 生成，客户端不产出该内容【3.3 变更】。
+
 ### 4.7 Field Decision
 
 ```ts
+type TaskType = "form_fill" | "generate";
+
 type FieldStatus = "Confirmed" | "Inferred" | "Missing" | "Conflict";
 
 interface FieldCandidate {
@@ -376,6 +407,7 @@ interface FillTaskState {
   taskId: string;
   userId: string;
   name: string;
+  taskType: TaskType;
   status: TaskStatus;
   analysisVersion: number;
   providerBinding: ProviderBinding;
@@ -437,7 +469,9 @@ interface FillReport {
 | POST   | `/api/tasks/{id}/cancel`         | 取消远程调用并触发临时文件清理         |
 | GET    | `/api/provider/status`           | 返回脱敏 Provider Descriptor           |
 
-`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。
+`GET /api/health` 的成功与失败响应示例见 [`docs/api/health.md`](./api/health.md)（阶段 3 已落地；各端点的请求/响应契约自阶段 4 起在 `docs/api/` 逐域补充）。
+
+`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。
 
 ### 4.11 Preload API Surface
 
@@ -622,9 +656,12 @@ LIBRARY_FILE_CLEANUP_FAILED
 LIBRARY_ID_MISSING
 FILE_SELECTION_CANCELLED
 DB_INIT_FAILED
+HEALTH_CHECK_FAILED
 ```
 
 阶段 2 新增错误码语义：`FILE_SELECTION_CANCELLED` 表示用户取消系统文件/保存对话框（不可重试，UI 静默）；`DB_INIT_FAILED` 表示启动时 SQLite 打开或迁移失败（startup 检查置 failed 且 `canContinue=false`）。
+
+阶段 3 新增错误码语义：`HEALTH_CHECK_FAILED` 表示服务端健康检查失败（当前为数据库连通探针不可达，`GET /api/health` 返回 HTTP 503、`retryable=true`，对外文案脱敏不含数据库驱动器路径）。
 
 `details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
 
@@ -702,12 +739,17 @@ interface LibraryUpdateInput {
 - **AC-023**：Given 资料库条目，When 编辑名称、描述或标签，Then 即时保存且 `updatedAt` 更新。
 - **AC-024**：Given 删除条目，When 删除完成，Then 本地副本被清理且任何任务文件不受影响。
 - **AC-025**：Given 全部资料库操作，When 审计 IPC 调用，Then 不存在文件内容读取、路径外泄或进入任务上下文的行为。
+- **AC-026**【3.5 追加】：Given 生成任务与至少一份来源文件及提问，When 生成完成，Then 产生 markdown 产物且文件集合与提问随 Analysis Version 固定。
+- **AC-027**【3.5 追加】：Given 生成任务的任一来源文件适配失败或容量超限，When 开始生成，Then 不调用模型并返回阻断错误。
+- **AC-028**【3.6 追加】：Given 已完成任务与修改后的说明或文件集合，When 重新执行，Then 创建新 Analysis Version 完整重新分析且旧版本与产物可查看。
+- **AC-029**【3.6 追加】：Given 任务曾引用的资料库条目被删除，When 打开任务详情与重新执行，Then 全部正常且仅回链处出现“来源条目已删除”提示。
+- **AC-030**【3.6 追加】：Given 任务本地副本缺失，When 查看或重新执行，Then 返回文件级错误且任务记录与既有结果保留，不崩溃。
 
 ## 6. Test Automation Strategy
 
-- **Unit**：文件 Hash、完整读取适配器、Form Schema、容量计算、状态机、校验器、Excel 写入、Provider Registry 和错误映射。
+- **Unit**：文件 Hash、服务端 MarkItDown 内容适配（五类 Golden Files 完整性）、Form Schema、容量计算、状态机、校验器、Excel 写入、Provider Registry 和错误映射。
 - **Contract**：Preload DTO、HTTP DTO、DirectAnalysisInput、FieldDecision、Provider 能力和结构化输出。
-- **Integration**：本地任务数据库、Flask 鉴权、整批上传、上下文复核、任务恢复、Provider 激活/回滚、取消和临时文件清理。
+- **Integration**：本地任务数据库、Flask 鉴权、整批上传、服务端逐文件适配、上下文复核、任务恢复、Provider 激活/回滚、取消和临时文件清理。
 - **E2E**：注册登录、目标表和多来源文件选择、容量通过/超限、分析、风险处理、审核、导出和历史版本。
 - **Golden Files**：使用固定 DOCX/XLSX/PDF/TXT/图片及目标 Excel，对完整读取、来源位置和写入结果做回归。
 - **Library**【3.1 追加】：资料库契约测试覆盖上传/重复提示/元数据编辑/筛选/删除清理；负向断言不读取内容、不进入任务上下文、无路径外泄。
@@ -732,6 +774,7 @@ Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、�
 - **INF-002**：Flask 服务、鉴权数据库和临时文件区。
 - **TEC-001**：Electron、React、electron-vite。
 - **TEC-002**：Python、Flask、LangGraph 和 Pydantic 等运行时校验组件。
+- **TEC-003**【3.3 变更】：MarkItDown（Python 库），Flask 后端来源文件完整内容适配（任务执行时逐文件调用）。
 - **DAT-001**：不包含真实敏感信息的多文档及目标 Excel Golden Files。
 
 ## 9. Examples & Edge Cases
@@ -742,7 +785,7 @@ Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、�
 
 ### 9.2 Context Exceeded
 
-五份扫描 PDF 加目标工作簿超过当前模型容量。系统在分析前显示预计占用和超限原因；不只发送前几页，不生成摘要，不调用 Provider。
+五份扫描 PDF 加目标工作簿超过当前模型容量。客户端粗估提示风险；任务提交后服务端逐文件适配并精确计算，在模型调用前返回超限原因；不只发送前几页，不生成摘要，不调用 Provider【3.3 变更】。
 
 ### 9.3 Provider Rejects After Precheck
 
