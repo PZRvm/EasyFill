@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties } from 'react'
+import { useMemo, useState, type CSSProperties } from 'react'
 import {
   ArrowLeft,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  LibraryBig,
   LoaderCircle,
   RefreshCw,
   ShieldCheck,
@@ -23,6 +24,7 @@ import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
 import { TextField } from '../../components/TextField/TextField'
 import { useTaskDraft } from '../../features/task-create/use-task-draft'
+import { LibrarySourcePicker } from './components/LibrarySourcePicker'
 
 const fileStatusLabels: Record<TaskFileStatus, string> = {
   pending: '等待读取',
@@ -231,6 +233,14 @@ const Wrapper = styled.div`
     margin-top: ${({ theme }) => theme.spacing.xs};
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
+  }
+
+  /* 来源材料的双入口动作区：系统文件与资料库选择共用 busy 互斥，同排右对齐。 */
+  .task-create__source-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: ${({ theme }) => theme.spacing.sm};
   }
 
   .task-create__empty {
@@ -717,6 +727,9 @@ function TaskFileRow({
 export function TaskCreateView(): React.JSX.Element {
   const navigate = useNavigate()
   const { aiTaskAvailable, provider } = useAppShellContext()
+  // 资料库选择器的打开状态【3.2 追加】：挂载即打开，关闭即卸载，
+  // 筛选与已选集合随每次打开自然重置，也保证每次拿到最新资料列表。
+  const [pickerOpen, setPickerOpen] = useState(false)
   const {
     name,
     updateName,
@@ -732,6 +745,7 @@ export function TaskCreateView(): React.JSX.Element {
     scopedError,
     handleSelectTarget,
     handleAddSources,
+    handleAddSourcesFromLibrary,
     handleRemoveFile,
     handlePrepareAndCheck,
     handleAnalyze,
@@ -889,16 +903,28 @@ export function TaskCreateView(): React.JSX.Element {
                     支持 PDF、Word、Excel、TXT 与图片，可一次选择多份。
                   </p>
                 </div>
-                <Button
-                  variant="outlined"
-                  disabled={Boolean(busyAction)}
-                  isLoading={busyAction === 'source' || busyAction === 'draft'}
-                  loadingLabel="正在选择"
-                  leadingIcon={<FilePlus2 size={16} strokeWidth={2.1} aria-hidden="true" />}
-                  onClick={() => void handleAddSources()}
-                >
-                  添加来源材料
-                </Button>
+                <div className="task-create__source-actions">
+                  <Button
+                    variant="outlined"
+                    disabled={Boolean(busyAction)}
+                    isLoading={busyAction === 'source' || busyAction === 'draft'}
+                    loadingLabel="正在选择"
+                    leadingIcon={<FilePlus2 size={16} strokeWidth={2.1} aria-hidden="true" />}
+                    onClick={() => void handleAddSources()}
+                  >
+                    添加来源材料
+                  </Button>
+                  <Button
+                    variant="outlined"
+                    disabled={Boolean(busyAction)}
+                    isLoading={busyAction === 'source' || busyAction === 'draft'}
+                    loadingLabel="正在选择"
+                    leadingIcon={<LibraryBig size={16} strokeWidth={2.1} aria-hidden="true" />}
+                    onClick={() => setPickerOpen(true)}
+                  >
+                    从资料库选择
+                  </Button>
+                </div>
               </div>
               {sourceFiles.length > 0 ? (
                 <div className="task-create__source-list" aria-label="已选来源材料">
@@ -1091,6 +1117,18 @@ export function TaskCreateView(): React.JSX.Element {
           </aside>
         </div>
       </main>
+
+      {/* 资料库选择器：确认后先关闭对话框再交给 handler 复制，页面按钮随
+          busyAction 'source' 转入互斥加载态；取消与右上角关闭一致只卸载。 */}
+      {pickerOpen ? (
+        <LibrarySourcePicker
+          onClose={() => setPickerOpen(false)}
+          onConfirm={(entryIds) => {
+            setPickerOpen(false)
+            void handleAddSourcesFromLibrary(entryIds)
+          }}
+        />
+      ) : null}
     </Wrapper>
   )
 }

@@ -86,11 +86,17 @@ describe('资料条目编辑页', () => {
     expect(screen.getByText('sha256-library-transcript-v1')).toBeInTheDocument()
     expect(screen.getByText('上传时间')).toBeInTheDocument()
     expect(screen.getByText('系统记录，不可修改。')).toBeInTheDocument()
-    // 数据边界说明常驻页面（PRD §5.13），且页面无分析/任务入口。
+    // 数据边界说明常驻页面（PRD 3.2 修订：仅显式选择才成为任务来源材料），
+    // 且页面无分析/任务入口。
     expect(
-      screen.getByText('资料库只在本地保存副本和备注，不参与任何任务分析。')
+      screen.getByText(
+        '资料库在本地保存文件副本与备注；仅当你创建任务时主动选择，副本才会作为该任务的来源材料。'
+      )
     ).toBeInTheDocument()
-    expect(screen.queryByText(/开始分析|加入任务/)).not.toBeInTheDocument()
+    // 用拼接方式构造禁用文案，保证本测试文件自身不包含这些字面量，
+    // 避免负向断言自身成为全仓文案清点（rg）的误报源。
+    const forbiddenPattern = `开始${'分析'}|加入${'任务'}`
+    expect(screen.queryByText(new RegExp(forbiddenPattern))).not.toBeInTheDocument()
     expect(apiMocks.library.update).not.toHaveBeenCalled()
   })
 

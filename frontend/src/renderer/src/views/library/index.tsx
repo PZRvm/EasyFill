@@ -52,7 +52,8 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
-  /* 页面底部固定边界说明：资料库只保存副本与备注，永远不进入任务分析流程。 */
+  /* 页面底部固定边界说明（PRD 3.2 修订）：副本仅在用户创建任务时主动选择
+     才会成为该任务的来源材料，除此之外不进入任何任务。 */
   .library-page__footnote {
     display: flex;
     align-items: center;
@@ -151,7 +152,9 @@ export function LibraryView(): React.JSX.Element {
 
       <footer className="library-page__footnote">
         <Info size={14} strokeWidth={2} aria-hidden="true" />
-        <p>资料库只在本地保存副本和备注，不参与任何任务分析。</p>
+        <p>
+          资料库在本地保存文件副本与备注；仅当你创建任务时主动选择，副本才会作为该任务的来源材料。
+        </p>
       </footer>
 
       <DeleteEntryDialog

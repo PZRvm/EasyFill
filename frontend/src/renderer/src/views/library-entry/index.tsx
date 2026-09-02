@@ -309,7 +309,7 @@ export function LibraryEntryView(): React.JSX.Element {
         <div>
           <p className="library-entry-view__boundary-title">资料库的数据边界</p>
           <p className="library-entry-view__boundary-copy">
-            资料库只在本地保存副本和备注，不参与任何任务分析。
+            资料库在本地保存文件副本与备注；仅当你创建任务时主动选择，副本才会作为该任务的来源材料。
           </p>
         </div>
       </aside>

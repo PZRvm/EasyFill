@@ -209,9 +209,12 @@ describe('阶段 1.5 资料库列表页', () => {
     expect(within(transcriptRow).getByText('大小')).toBeInTheDocument()
     expect(within(transcriptRow).getByText('上传')).toBeInTheDocument()
 
-    // 页面底部固定说明：资料库只保存本地副本与备注，不进入任务分析流程。
+    // 页面底部固定说明（PRD 3.2 修订）：副本默认只保存在本地，
+    // 仅当用户创建任务时主动选择才成为该任务的来源材料。
     expect(
-      screen.getByText('资料库只在本地保存副本和备注，不参与任何任务分析。')
+      screen.getByText(
+        '资料库在本地保存文件副本与备注；仅当你创建任务时主动选择，副本才会作为该任务的来源材料。'
+      )
     ).toBeInTheDocument()
     // 上传入口如实标注副本边界。
     expect(screen.getByText('上传保存副本 · 不读取文件内容')).toBeInTheDocument()
@@ -366,10 +369,12 @@ describe('阶段 1.5 资料库列表页', () => {
 
     await screen.findAllByRole('article')
 
-    // 用拼接方式构造禁用文案，保证本测试文件自身不包含该字面量。
+    // 用拼接方式构造禁用文案，保证本测试文件自身不包含这些字面量，
+    // 避免负向断言自身成为全仓文案清点（rg）的误报源。
     const forbiddenActionLabel = `加入${'任务'}`
+    const forbiddenAnalyzeLabel = `开始${'分析'}`
     expect(
-      screen.queryByText(new RegExp(`开始分析|${forbiddenActionLabel}`))
+      screen.queryByText(new RegExp(`${forbiddenAnalyzeLabel}|${forbiddenActionLabel}`))
     ).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /分析|任务/ })).not.toBeInTheDocument()
   })

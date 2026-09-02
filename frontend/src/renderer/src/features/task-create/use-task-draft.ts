@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import type { ContextBudget, FillTaskState, TaskFile } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
@@ -72,6 +72,8 @@ export interface UseTaskDraftResult {
   scopedError: ScopedTaskDraftError | undefined
   handleSelectTarget: () => Promise<void>
   handleAddSources: () => Promise<void>
+  /** 从资料库选择器确认加入【3.2 追加】：入参只有 entryId 列表，复制由 Main 完成。 */
+  handleAddSourcesFromLibrary: (entryIds: string[]) => Promise<void>
   handleRemoveFile: (file: TaskFile) => Promise<void>
   handlePrepareAndCheck: () => Promise<void>
   /** 触发完整分析（内部异步；按钮已由门禁禁用，这里返回 void 便于直接作 onClick）。 */
@@ -96,6 +98,9 @@ export function useTaskDraft(): UseTaskDraftResult {
   )
   const [notice, setNotice] = useState<string>()
   const [scopedError, setScopedError] = useState<ScopedTaskDraftError>()
+  // 最近一次失败的资料库选择入参：source 作用域的错误面板重试需要区分
+  // "重开系统文件对话框"与"重发资料库复制请求"，否则重试动作会指错入口。
+  const failedLibraryEntryIds = useRef<string[] | null>(null)
 
   // 恢复既有草稿：仅文件集合仍可编辑的任务留在本页，其余按状态转发。
   useEffect(() => {
@@ -224,8 +229,58 @@ export function useTaskDraft(): UseTaskDraftResult {
       if (isFileSelectionCancelled(error)) {
         setNotice('已取消添加来源材料，任务文件未改变。')
       } else {
+        // 系统对话框路径失败后，source 作用域的重试应重开文件选择而非资料库复制。
+        failedLibraryEntryIds.current = null
         setScopedError({ scope: 'source', error: handleApiError(error) })
       }
+    } finally {
+      setBusyAction(undefined)
+    }
+  }
+
+  // 从资料库选择器加入来源材料【3.2 追加】：语义与 handleAddSources 完全对齐——
+  // 惰性建草稿、busyAction 'source' 互斥、按内容 Hash 去重比较与同一套提示文案；
+  // 区别只在入参（entryId 列表，Renderer 零路径零 File 对象）与无"用户取消"分支
+  //（选择器内取消不会走到这里，只有确认后才发起复制请求）。
+  async function handleAddSourcesFromLibrary(entryIds: string[]): Promise<void> {
+    // 空列表不发起请求（选择器在未勾选时已禁用确认按钮，此处是第二道防线）。
+    if (entryIds.length === 0) return
+    const currentTask = await ensureDraft()
+    if (!currentTask) return
+    setBusyAction('source')
+    setScopedError(undefined)
+    try {
+      const nextSourceFiles = await easyfillApi.tasks.addSourceFilesFromLibrary(
+        currentTask.taskId,
+        entryIds
+      )
+      failedLibraryEntryIds.current = null
+      const previousHashes = new Set(sourceFiles.map((file) => file.contentHash))
+      const additions = nextSourceFiles.filter((file) => !previousHashes.has(file.contentHash))
+      setSourceFiles(nextSourceFiles)
+      setTask((current) =>
+        current
+          ? additions.length === 0
+            ? current
+            : {
+                ...current,
+                status: 'draft',
+                sourceFiles: nextSourceFiles,
+                contextBudget: undefined
+              }
+          : current
+      )
+      if (additions.length > 0) {
+        setBudget(undefined)
+        setPrivacyConfirmed(false)
+        setNotice(`已加入 ${additions.length} 份来源材料；全部材料将作为不可拆分集合检查容量。`)
+      } else {
+        setNotice('所选内容已存在，已按内容 Hash 复用，未重复加入或累计容量。')
+      }
+    } catch (error: unknown) {
+      // 记录失败入参：source 作用域的错误重试按原列表重发资料库复制请求。
+      failedLibraryEntryIds.current = entryIds
+      setScopedError({ scope: 'source', error: handleApiError(error) })
     } finally {
       setBusyAction(undefined)
     }
@@ -318,12 +373,16 @@ export function useTaskDraft(): UseTaskDraftResult {
     }
   }
 
-  // 错误面板的重试动作按错误来源回到对应操作（取消类错误不会进入错误面板）。
+  // 错误面板的重试动作按错误来源回到对应操作（取消类错误不会进入错误面板）；
+  // source 作用域按最近失败来源区分：资料库复制失败按原 entryId 列表重发，
+  // 系统文件选择失败则重开对话框。
   const retryAction =
     scopedError?.scope === 'target'
       ? () => void handleSelectTarget()
       : scopedError?.scope === 'source'
-        ? () => void handleAddSources()
+        ? failedLibraryEntryIds.current
+          ? () => void handleAddSourcesFromLibrary(failedLibraryEntryIds.current as string[])
+          : () => void handleAddSources()
         : scopedError?.scope === 'files'
           ? () => void handlePrepareAndCheck()
           : scopedError?.scope === 'capacity' && task
@@ -351,6 +410,7 @@ export function useTaskDraft(): UseTaskDraftResult {
     scopedError,
     handleSelectTarget,
     handleAddSources,
+    handleAddSourcesFromLibrary,
     handleRemoveFile,
     handlePrepareAndCheck,
     handleAnalyze: () => {
