@@ -208,7 +208,7 @@ frontend/
 | `register/` | 用户注册和反馈 |
 | `login/` | 登录、会话恢复和错误处理 |
 | `task-list/` | 创建、筛选、恢复和查看历史任务 |
-| `task-create/` | 选择目标表、多份来源文档并显示容量检查 |
+| `task-create/` | 选择目标表、多份来源文档并显示容量检查；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加】 |
 | `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复 |
 | `task-resolve/` | 处理 Missing、Conflict、Inferred 并查看来源 |
 | `task-review/` | 全字段审核、已有值覆盖和确认写入 |
@@ -222,7 +222,7 @@ frontend/
 | 目录 | 能力职责 |
 |---|---|
 | `session/` | 会话状态和表单校验，不保存密码 |
-| `task-create/` | 草稿、任务名称和提交条件 |
+| `task-create/` | 草稿、任务名称、提交条件与资料库来源选择编排【3.2 追加】 |
 | `task-files/` | 文件选择结果、删除确认、读取状态和重复提示 |
 | `context-capacity/` | Context Budget 展示、阻断原因和刷新 |
 | `task-progress/` | 轮询、取消、重试和状态路由 |
@@ -376,6 +376,8 @@ window.easyfill = {
     get,
     setTargetFile,
     addSourceFiles,
+    // 阶段 2.5【3.2 追加】：从本地资料库多选条目复制为来源材料（入参 entryId 列表）
+    addSourceFilesFromLibrary,
     removeTaskFile,
     prepareFiles,
     checkCapacity,

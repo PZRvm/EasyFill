@@ -29,6 +29,8 @@ import {
   fieldDecisionSchema,
   REVIEW_INPUT_MAX_LENGTH,
   reviewInputSchema,
+  addSourceFilesFromLibraryInputSchema,
+  LIBRARY_SOURCE_MAX_ENTRIES,
   taskFileSchema,
   taskFilterSchema,
   taskStatusSchema,
@@ -462,6 +464,44 @@ describe('阶段 2 契约切换（startup / system / provider / settings）', ()
         ...updateInput,
         flaskBaseUrl: 'ftp://127.0.0.1:5000'
       }).success
+    ).toBe(false)
+  })
+})
+
+// 资料库来源选择输入【3.2 追加】：entryIds 数量边界与严格模式。
+describe('资料库来源材料输入契约', () => {
+  it('entryIds 至少 1 个、最多 20 个，逐项非空', () => {
+    expect(
+      addSourceFilesFromLibraryInputSchema.safeParse({ taskId: 't1', entryIds: ['e1'] }).success
+    ).toBe(true)
+    expect(
+      addSourceFilesFromLibraryInputSchema.safeParse({ taskId: 't1', entryIds: [] }).success
+    ).toBe(false)
+    expect(
+      addSourceFilesFromLibraryInputSchema.safeParse({ taskId: 't1', entryIds: [''] }).success
+    ).toBe(false)
+    const tooMany = {
+      taskId: 't1',
+      entryIds: Array.from({ length: LIBRARY_SOURCE_MAX_ENTRIES + 1 }, (_, i) => `e${i}`)
+    }
+    expect(addSourceFilesFromLibraryInputSchema.safeParse(tooMany).success).toBe(false)
+    const exactMax = {
+      taskId: 't1',
+      entryIds: Array.from({ length: LIBRARY_SOURCE_MAX_ENTRIES }, (_, i) => `e${i}`)
+    }
+    expect(addSourceFilesFromLibraryInputSchema.safeParse(exactMax).success).toBe(true)
+  })
+
+  it('严格模式拒绝未知字段与空 taskId', () => {
+    expect(
+      addSourceFilesFromLibraryInputSchema.safeParse({
+        taskId: 't1',
+        entryIds: ['e1'],
+        storageKeys: ['2026/09/x.pdf']
+      }).success
+    ).toBe(false)
+    expect(
+      addSourceFilesFromLibraryInputSchema.safeParse({ taskId: '', entryIds: ['e1'] }).success
     ).toBe(false)
   })
 })

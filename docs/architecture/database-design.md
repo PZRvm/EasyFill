@@ -228,7 +228,7 @@ cancelled
 
 约束：
 
-- 资料库表与任务表（`fill_task`/`task_file` 等）无外键、无 Join 语义；`task_file.source_id` 与 `library_entry.id` 是互不引用的命名空间。
+- 资料库表与任务表（`fill_task`/`task_file` 等）无外键、无 Join 语义；`task_file.source_id` 与 `library_entry.id` 是互不引用的命名空间。任务来源可由用户在任务创建页显式选择资料库条目产生（Main 把受控副本复制进任务目录、重新计算 Hash），复制不建立任何引用关系，两侧生命周期互不影响【3.2 追加】。
 - 系统对 `library_entry` 只允许插入（上传）、更新元数据列、删除（连同物理副本）；不得写入任何从文件内容派生的列——`content_hash` 是唯一例外，仅作完整性记录与重复提示。
 - 删除条目时在同一事务中删除关联 `library_entry_tag` 行；物理副本删除成功后才提交事务，失败回滚并保持条目（`LIBRARY_FILE_CLEANUP_FAILED`）。
 - 不建立资料库全文索引、FTS 虚表或向量表。

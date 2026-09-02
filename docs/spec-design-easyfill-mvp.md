@@ -30,7 +30,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 
 ### 1.2 范围外
 
-- 资料库文件的内容读取、解析、索引、检索、预览，以及资料库与任务分析的任何联动（含从资料库选取材料加入任务）【3.1 追加】。
+- 资料库文件的内容读取、解析、索引、检索、预览【3.1 追加】；自动或被动的任务联动（"从资料库选取材料加入任务"已按 PRD 3.2 以显式复制语义开放，见 FIL-007【3.2 追加】）。
 - 个人知识库或跨任务字段记忆。
 - DocumentUnit、Fact、FTS、Vector、Embedding、RAG 和知识回写。
 - 上下文超限后的自动截断、摘要、抽样、证据包或多轮降级分析。
@@ -55,7 +55,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 | Whole-file Adaptation | 将整份文件转换为 Provider 可读取形式的技术过程，不抽取业务事实、不建立索引   |
 | Form Schema           | 目标字段、位置、类型和约束的结构化描述，同时作为写入白名单                   |
 | Source Reference      | 模型结果指向当前任务来源文件及页码、Sheet/Range、段落等位置的引用            |
-| Library Entry         | 本地资料库条目：文件副本加名称、描述、标签等元数据，不参与任何任务分析【3.1 追加】 |
+| Library Entry         | 本地资料库条目：文件副本加名称、描述、标签等元数据；仅当用户在任务创建页显式选择时，其副本被复制为该任务的来源材料，除此之外不参与任务分析【3.1 追加，3.2 修订】 |
 | Direct Context        | 同时包含目标表、Form Schema、全部来源文件和输出 Schema 的主分析上下文        |
 | Context Budget        | Provider 上限、预计输入、预留输出和安全余量的容量计算结果                    |
 | Human-in-the-loop     | 工作流等待用户处理风险字段并从任务状态继续                                   |
@@ -84,6 +84,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel]
 - **FIL-004**：任一文件损坏、加密、为空或不受支持时，整个分析版本必须在模型调用前失败。
 - **FIL-005**：同一任务的重复文件必须提示，但是否移除由用户决定。
 - **FIL-006**：本地绝对路径不得发送到 Flask 或 Provider。
+- **FIL-007**【3.2 追加】：任务来源材料可由用户在任务创建页从本地资料库显式选择产生——Main 把条目受控副本复制进任务目录（独立引用、重新计算 Hash、与既有来源按 FIL-002/005 去重）；`TaskFile.fileName` 使用条目入库文件名快照；复制后任务材料与资料库条目互不影响。
 
 ### 3.3 整份文件适配
 
@@ -457,10 +458,13 @@ interface EasyFillAPI {
   };
   tasks: {
     createDraft(input: CreateTaskInput): Promise<FillTaskState>;
-    list(): Promise<FillTaskState[]>;
+    // 阶段 2 起为服务端分页：入参 { filter?, page, pageSize }，出参 PagedResult<FillTaskState>
+    list(query?: TaskListQuery): Promise<PagedResult<FillTaskState>>;
     get(id: string): Promise<FillTaskState>;
     setTargetFile(id: string): Promise<TaskFile>;
     addSourceFiles(id: string): Promise<TaskFile[]>;
+    // 阶段 2.5【3.2 追加】：从本地资料库多选条目（1-20 个 entryId）复制为来源材料
+    addSourceFilesFromLibrary(id: string, entryIds: string[]): Promise<TaskFile[]>;
     removeTaskFile(id: string, taskFileId: string): Promise<void>;
     prepareFiles(id: string): Promise<FillTaskState>;
     checkCapacity(id: string): Promise<ContextBudget>;

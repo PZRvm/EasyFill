@@ -392,6 +392,15 @@ export const taskFileIdInputSchema = z
 export const taskArtifactIdInputSchema = z
   .object({ taskId: z.string().min(1), artifactId: z.string().min(1) })
   .strict()
+// 从资料库选择来源材料【3.2 追加】：单次最多 20 个条目，防止异常客户端一次提交超大
+// 数组（与 reviewInputSchema 决策数上限同一动机）；entryId 归属由 Main 校验。
+export const LIBRARY_SOURCE_MAX_ENTRIES = 20
+export const addSourceFilesFromLibraryInputSchema = z
+  .object({
+    taskId: z.string().min(1),
+    entryIds: z.array(z.string().min(1)).min(1).max(LIBRARY_SOURCE_MAX_ENTRIES)
+  })
+  .strict()
 export const submitReviewInputSchema = z
   .object({ taskId: z.string().min(1), review: reviewInputSchema })
   .strict()
@@ -424,4 +433,5 @@ export type ReviewInput = z.infer<typeof reviewInputSchema>
 export type TaskIdInput = z.infer<typeof taskIdInputSchema>
 export type TaskFileIdInput = z.infer<typeof taskFileIdInputSchema>
 export type TaskArtifactIdInput = z.infer<typeof taskArtifactIdInputSchema>
+export type AddSourceFilesFromLibraryInput = z.infer<typeof addSourceFilesFromLibraryInputSchema>
 export type SubmitReviewInput = z.infer<typeof submitReviewInputSchema>
