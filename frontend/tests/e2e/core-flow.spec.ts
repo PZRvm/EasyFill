@@ -316,7 +316,9 @@ test('用户可在资料库完成上传、筛选、编辑与删除闭环', async
     await expect(page.getByRole('heading', { name: '资料库', exact: true })).toBeVisible()
     // 新库从空开始：空态引导上传，页面保留“不参与任务分析”边界说明。
     await expect(page.getByRole('button', { name: '上传第一份资料' })).toBeVisible()
-    await expect(page.getByText('不参与任何任务分析')).toBeVisible()
+    await expect(
+      page.getByText('仅当你创建任务时主动选择，副本才会作为该任务的来源材料')
+    ).toBeVisible()
 
     // 真实上传：新增与重复提示并存（第二次选择相同内容触发 Hash 查重）。
     await page.getByRole('button', { name: '上传资料' }).click()
@@ -474,5 +476,87 @@ test('任务与资料库数据跨应用重启持久保留', async () => {
   } finally {
     await second.app.close()
     rmSync(first.dataDir, { recursive: true, force: true })
+  }
+})
+
+// 资料库来源材料闭环【3.2 追加】：上传 → 从资料库多选复制为来源 → 重复加入提示 →
+// 删除资料条目不影响已加入材料 → 容量检查与完整分析正常推进（复制语义端到端证明）。
+test('从资料库选择来源材料完成完整分析', async () => {
+  const { app, page } = await launchApp()
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  try {
+    // 对话框脚本：第 1 批资料库上传（多选 2 份），第 2 批任务目标工作簿；
+    // 来源材料全部来自资料库选择器（无系统对话框）。
+    await stubDialogs(
+      app,
+      [[fixture('本科成绩单.pdf'), fixture('个人简历.docx')], [fixture('奖学金申请.xlsx')]],
+      join(tmpdir(), 'e2e-library-source-export.xlsx')
+    )
+    await loginWithKeyboard(page)
+
+    // 上传两份资料，形成可选择的条目。
+    await page.getByRole('link', { name: '资料库' }).click()
+    await page.getByRole('button', { name: '上传资料' }).click()
+    await expect(page.getByText(/上传完成：新增 2 份资料/)).toBeVisible()
+
+    // 新建任务：系统对话框选目标表，来源材料改从资料库选择器多选复制。
+    await page.getByRole('link', { name: '填表任务' }).click()
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('资料库来源任务')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await expect(page.getByText('奖学金申请.xlsx')).toBeVisible()
+
+    await page.getByRole('button', { name: '从资料库选择' }).click()
+    const picker = page.getByRole('dialog', { name: '从资料库选择来源材料' })
+    await expect(picker).toBeVisible()
+    await picker.getByRole('checkbox', { name: '选择 本科成绩单' }).check()
+    await picker.getByRole('checkbox', { name: '选择 个人简历' }).check()
+    await picker.getByRole('button', { name: '确认添加 2 份' }).click()
+
+    // 加入后的材料展示条目入库文件名（快照），不暴露副本 UUID 名或路径。
+    const sourceList = page.getByLabel('已选来源材料')
+    await expect(sourceList.getByText('本科成绩单.pdf')).toBeVisible()
+    await expect(sourceList.getByText('个人简历.docx')).toBeVisible()
+
+    // 同一条目二次加入：按内容 Hash 复用提示，不重复累计容量。
+    await page.getByRole('button', { name: '从资料库选择' }).click()
+    const duplicatePicker = page.getByRole('dialog', { name: '从资料库选择来源材料' })
+    await duplicatePicker.getByRole('checkbox', { name: '选择 本科成绩单' }).check()
+    await duplicatePicker.getByRole('button', { name: '确认添加 1 份' }).click()
+    await expect(page.getByText(/所选内容已存在，已按内容 Hash 复用/)).toBeVisible()
+
+    // 删除资料条目后，已加入任务的材料不受影响（复制语义：互不引用）。
+    await page.getByRole('link', { name: '资料库' }).click()
+    page
+      .getByRole('article', { name: '本科成绩单资料' })
+      .getByRole('button', { name: '删除' })
+      .click()
+    const dialog = page.getByRole('dialog', { name: '删除资料' })
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: '确认删除' }).click()
+    await expect(page.getByRole('article', { name: '本科成绩单资料' })).toHaveCount(0)
+
+    // 回到任务：材料仍在（列表页卡片按状态路由回创建页恢复草稿）。
+    await page.getByRole('link', { name: '填表任务' }).click()
+    await page
+      .locator('article', { hasText: '资料库来源任务' })
+      .getByRole('button', { name: '继续配置' })
+      .click()
+    await expect(page.getByText(/已恢复本地任务草稿/)).toBeVisible()
+    const restoredList = page.getByLabel('已选来源材料')
+    await expect(restoredList.getByText('本科成绩单.pdf')).toBeVisible()
+    await expect(restoredList.getByText('个人简历.docx')).toBeVisible()
+
+    // 材料真实进入分析流：容量检查 → 隐私确认 → 完整分析 → 风险处理。
+    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
+    await expect(page.getByText('容量可用')).toBeVisible()
+    await page.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }).click()
+    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
   }
 })
