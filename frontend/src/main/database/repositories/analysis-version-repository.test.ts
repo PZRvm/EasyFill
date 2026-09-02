@@ -87,16 +87,16 @@ describe('insertAnalysisVersion / listAnalysisVersions', () => {
       ...makeVersionInput('task-1', 2, 'version-2', 'fileset-bbb'),
       status: 'succeeded',
       requestId: 'req-42',
-      startedAt: '2026-09-02T03:00:00.000Z',
-      finishedAt: '2026-09-02T03:05:00.000Z'
+      startedAt: '2026-09-02T11:00:00.000+08:00',
+      finishedAt: '2026-09-02T11:05:00.000+08:00'
     }
     insertAnalysisVersion(db, input)
 
     const [record] = listAnalysisVersions(db, 'task-1')
     expect(record.status).toBe('succeeded')
     expect(record.requestId).toBe('req-42')
-    expect(record.startedAt).toBe('2026-09-02T03:00:00.000Z')
-    expect(record.finishedAt).toBe('2026-09-02T03:05:00.000Z')
+    expect(record.startedAt).toBe('2026-09-02T11:00:00.000+08:00')
+    expect(record.finishedAt).toBe('2026-09-02T11:05:00.000+08:00')
   })
 
   it('文件集合变化产生新版本，旧版本行原样保留（时间序返回）', () => {

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EasyFillError } from '@shared/errors'
 import { isEasyFillError } from '@shared/errors'
 import { LIBRARY_FILE_WHITELIST, createLibraryFileStore } from './index'
@@ -50,7 +50,7 @@ describe('createLibraryFileStore 资料库文件存储', () => {
 
       const result = await store.copyIntoLibrary(sourcePath)
 
-      // storageKey 布局：<yyyy>/<mm>/<uuid>.<ext>（UTC 日期分桶 + UUID + 保留扩展名）。
+      // storageKey 布局：<yyyy>/<mm>/<uuid>.<ext>（北京日期分桶 + UUID + 保留扩展名）。
       expect(result.storageKey).toMatch(/^20\d{2}\/(0[1-9]|1[0-2])\/[0-9a-f-]{36}\.pdf$/)
       expect(result.fileName).toBe('本科成绩单.pdf')
       expect(result.extension).toBe('.pdf')
@@ -59,6 +59,26 @@ describe('createLibraryFileStore 资料库文件存储', () => {
       expect(result.contentHash).toBe(createHash('sha256').update(content).digest('hex'))
       // 副本真实存在且字节与源一致。
       expect(await readFile(store.resolve(result.storageKey))).toEqual(content)
+    })
+
+    it('分桶日期按北京时间取段：UTC 月末午后归入北京次月', async () => {
+      // UTC 2026-08-31 18:30 即北京 2026-09-01 02:30：桶日期必须是北京日期 2026/09，
+      // 而非 UTC 日期 2026/08（全库时间口径为北京时间，午夜/月末边界相差 8 小时）。
+      // fake timers 只替换 Date 与定时器，真实 fs 异步复制不受影响。
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-08-31T18:30:00.000Z'))
+      try {
+        const store = createLibraryFileStore(rootDir)
+        const sourcePath = await writeSource('时区边界.pdf', Buffer.from('tz-boundary-bytes'))
+        const result = await store.copyIntoLibrary(sourcePath)
+        expect(result.storageKey.startsWith('2026/09/')).toBe(true)
+        // 副本真实落盘在对应北京年月桶内。
+        expect(await readFile(store.resolve(result.storageKey))).toEqual(
+          Buffer.from('tz-boundary-bytes')
+        )
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('相同内容 Hash 稳定且重复复制使用不同 UUID 文件名', async () => {

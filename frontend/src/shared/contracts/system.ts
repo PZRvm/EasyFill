@@ -14,7 +14,7 @@ export const systemDiagnosticsSchema = z
     libraryEntryCount: z.number().int().nonnegative(),
     storageBytes: z.number().int().nonnegative(),
     schemaVersion: z.string().min(1),
-    checkedAt: z.string().datetime()
+    checkedAt: z.string().datetime({ offset: true })
   })
   .strict()
 

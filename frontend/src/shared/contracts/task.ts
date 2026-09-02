@@ -143,7 +143,7 @@ export const contextBudgetSchema = z
     safetyMargin: z.number().int().nonnegative(),
     estimatedTotal: z.number().int().nonnegative(),
     status: contextBudgetStatusSchema,
-    checkedAt: z.string().datetime(),
+    checkedAt: z.string().datetime({ offset: true }),
     blockingReasons: z.array(z.string().min(1))
   })
   .strict()
@@ -308,7 +308,7 @@ export const taskArtifactSchema = z
     artifactId: z.string().min(1),
     version: z.number().int().positive(),
     fileName: z.string().min(1),
-    createdAt: z.string().datetime()
+    createdAt: z.string().datetime({ offset: true })
   })
   .strict()
 
@@ -319,7 +319,7 @@ export const taskActivitySchema = z
     action: z.enum(['review_saved', 'review_reopened', 'result_generated', 'exported']),
     summary: z.string().min(1),
     fieldId: z.string().min(1).optional(),
-    createdAt: z.string().datetime()
+    createdAt: z.string().datetime({ offset: true })
   })
   .strict()
 
@@ -347,8 +347,8 @@ export const fillTaskStateSchema = z
     artifacts: z.array(taskArtifactSchema).optional(),
     activities: z.array(taskActivitySchema).optional(),
     error: easyFillErrorSchema.optional(),
-    createdAt: z.string().datetime(),
-    updatedAt: z.string().datetime()
+    createdAt: z.string().datetime({ offset: true }),
+    updatedAt: z.string().datetime({ offset: true })
   })
   .strict()
 

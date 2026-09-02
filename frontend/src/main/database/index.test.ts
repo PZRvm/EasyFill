@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { isEasyFillError } from '@shared/errors'
-import { closeDatabase, fromStoredTime, openDatabase, toStoredTime, withTransaction } from './index'
+import {
+  closeDatabase,
+  fromStoredTime,
+  nowCstIso,
+  openDatabase,
+  toStoredTime,
+  withTransaction
+} from './index'
 
 // 连接与事务助手测试：全部使用操作系统临时目录（mkdtempSync），绝不触碰真实用户数据目录。
 
@@ -185,11 +192,26 @@ describe('时间转换助手', () => {
     expect(toStoredTime(expected + 0.9)).toBe(expected) // 小数毫秒截断
   })
 
-  it('存储毫秒可还原为 UTC ISO 字符串且空值透传为 null', () => {
+  it('存储毫秒读出为中国标准时间（+08:00）ISO 字符串且空值透传为 null', () => {
+    // UTC 03:00 与北京 11:00 是同一 instant：读出应为北京墙钟 + 偏移后缀
     const iso = '2026-09-02T03:00:00.000Z'
-    expect(fromStoredTime(toStoredTime(iso))).toBe(iso)
+    expect(fromStoredTime(toStoredTime(iso))).toBe('2026-09-02T11:00:00.000+08:00')
     expect(fromStoredTime(null)).toBeNull()
     expect(fromStoredTime(undefined)).toBeNull()
+  })
+
+  it('nowCstIso 产出当前时刻的 +08:00 北京时间 ISO 字符串', () => {
+    // 服务层 DTO 时间字段的统一入口：与 fromStoredTime 共用同一格式化路径，
+    // 任何服务路径产出的时间 DTO 都不得再出现 UTC Z 后缀。
+    const before = Date.now()
+    const iso = nowCstIso()
+    const after = Date.now()
+    expect(iso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+08:00$/)
+    // 解析回毫秒落在取样窗口内：取的是"当前时刻"，不是固定值。
+    expect(Date.parse(iso)).toBeGreaterThanOrEqual(before)
+    expect(Date.parse(iso)).toBeLessThanOrEqual(after)
+    // 同一 instant 经 fromStoredTime 读出应逐字符一致，锁定"单一格式化实现"。
+    expect(iso).toBe(fromStoredTime(Date.parse(iso)))
   })
 
   it('无法解析的时间字符串抛 TypeError', () => {

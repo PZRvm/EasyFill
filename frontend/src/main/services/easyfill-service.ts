@@ -25,7 +25,7 @@ import {
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
-import { MIGRATIONS, closeDatabase, openDatabase } from '../database'
+import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
   getLibraryEntryById,
@@ -159,7 +159,10 @@ function isNodeErrorWithCode(error: unknown, code: string): boolean {
 }
 
 function nowIso(): string {
-  return new Date().toISOString()
+  // 北京时间口径（2026-09-03 裁决）：服务层产出的 DTO 时间字段（checkedAt、
+  // updatedAt、活动 createdAt 等）统一走 nowCstIso，与仓储读出 fromStoredTime
+  // 共用同一毫秒→+08:00 格式化路径，杜绝 Z / +08:00 双格式混排。
+  return nowCstIso()
 }
 
 function collectTaskFiles(state: FillTaskState): TaskFile[] {

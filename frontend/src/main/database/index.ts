@@ -9,9 +9,10 @@ import type { Migration } from './migrations/migrator'
 // 不得自行 new Database 或执行 DDL。
 //
 // ===== 时间列存储规范（全部表统一，后续仓储必须遵循）=====
-// 所有 *_at 时间列统一为 INTEGER，存储 UTC Unix 毫秒（epoch milliseconds）：
+// 所有 *_at 时间列统一为 INTEGER，存储 Unix 毫秒（epoch milliseconds，时区无关的时间 instant）：
 // - 写入：toStoredTime(Date | ISO 字符串 | 毫秒值) → number；
-// - 读出：fromStoredTime(毫秒) → UTC ISO 字符串（对齐契约 z.string().datetime()），
+// - 读出：fromStoredTime(毫秒) → 中国标准时间 ISO 字符串（+08:00 偏移，对齐契约
+//   z.string().datetime({ offset: true })；2026-09-03 裁决：全库时间口径为北京时间），
 //   空值（NULL/undefined）原样返回 null，由调用方映射为可选字段；
 // - 排序/比较直接使用整数列；界面展示时再按本地时区格式化。
 
@@ -113,7 +114,7 @@ export function closeDatabase(db: Database.Database): void {
 
 // ===== 时间转换助手（规范见文件顶部注释；仓储层读写时间列必须使用）=====
 
-/** 存储值类型别名：UTC Unix 毫秒。 */
+/** 存储值类型别名：Unix 毫秒（时区无关）。 */
 export type StoredTime = number
 
 /** 当前时刻的存储值。 */
@@ -130,8 +131,32 @@ export function toStoredTime(input: Date | string | number): StoredTime {
   return parsed
 }
 
-/** 存储毫秒 → UTC ISO 字符串；空值透传为 null（可选字段由调用方映射回 undefined）。 */
+/** 中国标准时间偏移（UTC+8）。 */
+const CN_TZ_OFFSET_MS = 8 * 60 * 60 * 1000
+
+/**
+ * 毫秒 → +08:00 ISO 字符串的共享格式化实现：北京时间口径的唯一格式化入口。
+ * 仓储读出（fromStoredTime）与服务层取当前时刻（nowCstIso）都必须经此函数，
+ * 禁止在其他位置另行 new Date().toISOString() 产出 UTC Z 后缀的时间 DTO，
+ * 保证全库时间 DTO 单一 +08:00 口径（2026-09-03 裁决）。
+ */
+function formatCstIso(stored: StoredTime): string {
+  // 先平移到北京墙钟再取 ISO（避免依赖运行环境本地时区），最后把 Z 后缀替换为 +08:00 偏移
+  return new Date(stored + CN_TZ_OFFSET_MS).toISOString().replace('Z', '+08:00')
+}
+
+/** 存储毫秒 → 中国标准时间 ISO 字符串（+08:00 偏移）；空值透传为 null。 */
 export function fromStoredTime(stored: StoredTime | null | undefined): string | null {
   if (stored === null || stored === undefined) return null
-  return new Date(stored).toISOString()
+  return formatCstIso(stored)
+}
+
+/**
+ * 当前时刻的中国标准时间 ISO 字符串（+08:00 偏移）。
+ * 服务层不经仓储直接产出 DTO 时间字段（任务 updatedAt、活动 createdAt、
+ * checkedAt 等）时必须走本入口，与 fromStoredTime 共用同一格式化路径，
+ * 避免服务路径与仓储路径出现 Z / +08:00 双格式混排。
+ */
+export function nowCstIso(): string {
+  return formatCstIso(nowStoredTime())
 }

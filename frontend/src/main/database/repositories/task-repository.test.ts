@@ -45,7 +45,7 @@ afterEach(() => {
 })
 
 const TASK_ID = 'task-agg'
-const NOW = '2026-09-02T03:00:00.000Z'
+const NOW = '2026-09-02T11:00:00.000+08:00'
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
@@ -671,7 +671,7 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
       decisions: updatedDecisions,
       // 报告是派生域：决策变化后必须用同一派生函数重建。
       report: deriveFillReport(TASK_ID, updatedDecisions, state.validationIssues),
-      updatedAt: '2026-09-02T04:00:00.000Z'
+      updatedAt: '2026-09-02T12:00:00.000+08:00'
     }
 
     // 版本行已存在（无需 fileSetHash）、产物均已登记（无需 facts）。
@@ -783,7 +783,7 @@ describe('版本不可变与文件集合变化', () => {
       artifacts: [toArtifactDto(historicalArtifact)],
       activities: fixtureActivities(TASK_ID),
       createdAt: NOW,
-      updatedAt: '2026-09-02T05:00:00.000Z'
+      updatedAt: '2026-09-02T13:00:00.000+08:00'
     }
     saveAggregate(db, bumped, filesOf(targetFile, [keptSource]), { fileSetHash: 'fileset-v4' })
     // 结果域随版本切换消失：旧产物只作历史，不再派生 report/输出引用。
@@ -799,7 +799,7 @@ describe('版本不可变与文件集合变化', () => {
     const recompleted: FillTaskState = {
       ...bumped,
       status: 'completed',
-      contextBudget: fitsBudget(8000, '2026-09-02T06:00:00.000Z'),
+      contextBudget: fitsBudget(8000, '2026-09-02T14:00:00.000+08:00'),
       progress: 100,
       steps: structuredClone(COMPLETED_STEPS),
       formSchema: v4Schema,
@@ -809,7 +809,7 @@ describe('版本不可变与文件集合变化', () => {
       reportRef: deriveReportRef(TASK_ID, allArtifacts, CURRENT_VERSION),
       outputFileName: deriveOutputFileName(allArtifacts, CURRENT_VERSION),
       artifacts: allArtifacts.map((artifact) => toArtifactDto(artifact)),
-      updatedAt: '2026-09-02T06:30:00.000Z'
+      updatedAt: '2026-09-02T14:30:00.000+08:00'
     }
     saveAggregate(db, recompleted, filesOf(targetFile, [keptSource]), {
       artifactFacts: factsFor([newArtifact])

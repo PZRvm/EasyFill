@@ -77,6 +77,13 @@ interface LibraryEntryRow {
 const ENTRY_COLUMNS = `id, owner_local_id, name, description, file_name, extension, mime_type,
   size_bytes, content_hash, storage_key, created_at, updated_at`
 
+/**
+ * 时间列异常为 NULL 时的兜底值：走 fromStoredTime(0) 保持与正常路径同一 +08:00
+ * 格式（1970-01-01T08:00:00.000+08:00），不再输出 UTC Z 后缀的双格式。行时间列
+ * 按 DDL 约束恒非空，兜底仅防御异常行，字段非空契约不变。
+ */
+const EPOCH_TIME_CST = fromStoredTime(0)!
+
 /** join 查询（tag 筛选）用的带表前缀列清单：library_tag 存在同名列，必须消歧。 */
 const ENTRY_COLUMNS_E = `e.id, e.owner_local_id, e.name, e.description, e.file_name, e.extension,
   e.mime_type, e.size_bytes, e.content_hash, e.storage_key, e.created_at, e.updated_at`
@@ -93,8 +100,8 @@ function toStoredEntry(row: LibraryEntryRow, tags: string[]): StoredLibraryEntry
     sizeBytes: row.size_bytes,
     contentHash: row.content_hash,
     storageKey: row.storage_key,
-    createdAt: fromStoredTime(row.created_at) ?? new Date(0).toISOString(),
-    updatedAt: fromStoredTime(row.updated_at) ?? new Date(0).toISOString()
+    createdAt: fromStoredTime(row.created_at) ?? EPOCH_TIME_CST,
+    updatedAt: fromStoredTime(row.updated_at) ?? EPOCH_TIME_CST
   }
   if (row.description !== null) entry.description = row.description
   return entry

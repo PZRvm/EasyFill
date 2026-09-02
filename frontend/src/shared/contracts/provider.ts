@@ -52,7 +52,7 @@ export const providerDescriptorSchema = z
     capabilities: providerCapabilitiesSchema,
     health: z.enum(['unknown', 'healthy', 'degraded', 'unavailable']),
     authStatus: z.enum(['unknown', 'valid', 'expired', 'invalid']),
-    checkedAt: z.string().datetime().optional()
+    checkedAt: z.string().datetime({ offset: true }).optional()
   })
   .strict()
 

@@ -74,7 +74,7 @@ function makeArtifact(
     artifactId,
     version,
     fileName: `${artifactType}-v${version}.xlsx`,
-    createdAt: '2026-09-02T04:00:00.000Z',
+    createdAt: '2026-09-02T12:00:00.000+08:00',
     pathRef: `tasks/task-1/artifacts/${artifactId}`,
     artifactType,
     analysisVersionId: 'version-1',
@@ -90,20 +90,20 @@ describe('user_action ↔ TaskActivity', () => {
         activityId: 'activity-1',
         action: 'result_generated',
         summary: '生成填充结果 v1',
-        createdAt: '2026-09-02T04:00:00.000Z'
+        createdAt: '2026-09-02T12:00:00.000+08:00'
       },
       {
         activityId: 'activity-2',
         action: 'review_saved',
         summary: '确认字段 姓名',
         fieldId: 'field-1',
-        createdAt: '2026-09-02T04:05:00.000Z'
+        createdAt: '2026-09-02T12:05:00.000+08:00'
       },
       {
         activityId: 'activity-3',
         action: 'exported',
         summary: '导出产物 output.xlsx',
-        createdAt: '2026-09-02T04:10:00.000Z'
+        createdAt: '2026-09-02T12:10:00.000+08:00'
       }
     ]
     activities.forEach((activity) => appendTaskActivity(db, 'task-1', activity))
@@ -117,7 +117,7 @@ describe('user_action ↔ TaskActivity', () => {
 
   it('同毫秒写入按插入顺序稳定读回', () => {
     insertTaskRow('task-1')
-    const createdAt = '2026-09-02T04:00:00.000Z'
+    const createdAt = '2026-09-02T12:00:00.000+08:00'
     appendTaskActivity(db, 'task-1', {
       activityId: 'activity-first',
       action: 'review_saved',
@@ -155,7 +155,7 @@ describe('user_action ↔ TaskActivity', () => {
       activityId: 'activity-1',
       action: 'exported',
       summary: '导出产物',
-      createdAt: '2026-09-02T04:00:00.000Z'
+      createdAt: '2026-09-02T12:00:00.000+08:00'
     })
     db.prepare("UPDATE user_action SET detail_json = 'not-json' WHERE id = ?").run('activity-1')
 
@@ -164,7 +164,7 @@ describe('user_action ↔ TaskActivity', () => {
         activityId: 'activity-1',
         action: 'exported',
         summary: '',
-        createdAt: '2026-09-02T04:00:00.000Z'
+        createdAt: '2026-09-02T12:00:00.000+08:00'
       }
     ])
   })

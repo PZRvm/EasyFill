@@ -29,7 +29,7 @@ export const startupCheckResultSchema = z
   .object({
     services: z.array(startupServiceSchema).length(4),
     canContinue: z.boolean(),
-    checkedAt: z.string().datetime()
+    checkedAt: z.string().datetime({ offset: true })
   })
   .strict()
 

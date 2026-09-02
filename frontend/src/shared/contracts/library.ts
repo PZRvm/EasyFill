@@ -36,8 +36,8 @@ export const libraryEntrySchema = z
     mimeType: z.string().min(1),
     sizeBytes: z.number().int().positive(),
     contentHash: z.string().min(1),
-    createdAt: z.string().datetime(),
-    updatedAt: z.string().datetime()
+    createdAt: z.string().datetime({ offset: true }),
+    updatedAt: z.string().datetime({ offset: true })
   })
   .strict()
 

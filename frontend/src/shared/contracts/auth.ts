@@ -12,8 +12,8 @@ export const sessionUserSchema = z
 export const sessionSchema = z
   .object({
     user: sessionUserSchema,
-    authenticatedAt: z.string().datetime(),
-    expiresAt: z.string().datetime()
+    authenticatedAt: z.string().datetime({ offset: true }),
+    expiresAt: z.string().datetime({ offset: true })
   })
   .strict()
 
