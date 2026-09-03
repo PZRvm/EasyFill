@@ -2,7 +2,7 @@
 
 > 更新日期：2026-09-03
 >
-> 当前阶段：阶段 4 已完成（2026-09-03）；下一步进入阶段 5 Flask 鉴权、文件适配与生成任务【3.10 重排】
+> 当前阶段：阶段 5 已完成（2026-09-04）；下一步进入阶段 6 填表任务后端接入【3.10 重排】
 >
 > 软件名称：易填通
 
@@ -32,7 +32,7 @@ EasyFill 当前只做智能填表：
 | 阶段 2.5 | 任务来源材料接入本地资料库（PRD 3.2）        | **已完成**（2026-09-02）；显式复制语义、选择器与 IPC、E2E 11 项，审查 6 项修复闭环 |
 | 阶段 3   | 后端骨架与整体数据库设计【3.4 变更】         | **已完成**（2026-09-02）；Flask 骨架 + 7 表迁移底座 + /api/health + ER 图 + 接口文档，101 后端测试全绿，审查 4 中 8 低全部处置 |
 | 阶段 4   | 数据库 v2 迁移与新增页面 Mock（双库 task_type/prompt/prompt_hash/markdown + 任务类型/提示词/重执行/韧性）【3.6/3.9 重排】 | **已完成**（2026-09-03）；客户端 002 + 服务端 Alembic 002 双库迁移（含迁移器外键窗口）、任务类型二选一与 PromptField、Markdown 结果页、重新执行编辑态（复用创建页 resume）、韧性三态 SourceFileRow 公共组件与三个新 IPC 通道，前端 457 / 后端 107 单测与 E2E 14 项（core-flow 11 + generation-flow 3）全绿 |
-| 阶段 5   | Flask 鉴权、文件适配、Provider 与生成任务（填表分析后移）【3.6/3.10 重排】 | 未开始                                                  |
+| 阶段 5   | Flask 鉴权、文件适配、Provider 与生成任务（填表分析后移）【3.6/3.10 重排】 | **已完成**（2026-09-04）；鉴权+任务六端点+MarkItDown 适配+容量精算+Provider（Mock/百炼/School 占位）+LangGraph 生成工作流+前端真实链路（E2E 起真实 Flask），后端 446 / 前端 523 / E2E 14 全绿，Apifox 11 端点 + 3 场景 37 断言实跑全绿 |
 | 阶段 6   | 填表任务后端接入：Form Schema 与直接分析（生成链路已并入阶段 5）【3.6/3.10 重排】 | 未开始                                                          |
 | 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | 未开始                                                          |
 | 阶段 8   | 校验、报告、历史与清理（原阶段 6）【3.6 重排】 | 未开始                                                          |
@@ -110,7 +110,9 @@ EasyFill 当前只做智能填表：
 
 2026-09-03（3.10 重排）按用户裁决对调阶段 5/6 的交付顺序（生成式任务难度低于填表，先行交付）：**阶段 5 = Flask 鉴权、文件适配与生成任务**——公共底座（鉴权、逐文件 MarkItDown 适配、两级容量、Provider Registry/Mock/百炼）加生成工作流与 Markdown 产物真实闭环，前端 Mock 在此阶段切真实 API；**阶段 6 = 填表任务后端接入**——Form Schema、直接上下文分析与字段决策（四状态 + 来源引用），复用阶段 5 全部管线。两份步骤文档随内容更名：`05-direct-context-analysis.md` → `05-generation-task-backend.md`、`06-generation-task-backend.md` → `06-direct-context-analysis.md`；阶段 7—9 与数据库零结构变更口径不受影响，历史记录中的旧阶段语义按此映射解读【3.10 重排】。
 
-下一步进入[阶段 5：Flask 鉴权、文件适配与生成任务](./steps/05-generation-task-backend.md)。
+阶段 5 已于 2026-09-04 验收完成（[计划](../notes/plans/20260903155919-阶段5鉴权文件适配与生成任务开发计划.md)、[需求](./steps/05-generation-task-backend.md)）：**鉴权与公共底座**——auth 三端点（PyJWT + Werkzeug 哈希 + auth_session 撤销 + 频控 + 统一文案不泄露存在性）、require_auth 装饰器、越权守卫与状态机方向校验（阶段 3 审查遗留清偿）；**适配与容量**——markitdown 逐文件适配（五类 Golden Files，png 无 OCR 走显式 FILE_UNREADABLE 诚实口径）+ 服务端精算（422 模型调用前阻断）；**Provider**——Registry 检查链/激活审计/失败回滚、Mock（复刻前端生成语义）、百炼（httpx OpenAI 兼容，MockTransport 零外呼）、School 占位、`/api/provider/status` 与 CLI 真实化（既有 12 项契约断言零回归）；**任务 API 与工作流**——六端点（幂等指纹对、TaskFileStore 内存+磁盘兜底零落库、multipart 能力校验）+ LangGraph 五节点生成工作流（四种失败注入正确节点阻断、协作取消、checkpoint 无原文无正文）；**前端真实链路**——backend-client/credential-store（safeStorage）/apis 三层、`backendConnection: mock|real` 设置、注册登录与生成全链路真实化（IPC 面与 DTO 契约零变更）、generation-flow E2E 改为 Flask 子进程夹具起真实后端（迁移+激活+健康就绪门）。质量：后端 446 / 前端 523 单测、E2E 14、build 全绿；零数据库结构变更（迁移重放与表集合锁定回归）；Apifox 11 端点同步 + 3 场景测试（鉴权链路/任务链路/错误守卫）实跑 37 断言 0 失败。检查点修复三项：激活 Provider 行 AttributeError（补激活路径回归测试）、旧测试服务端桩形漂移、目录型 ignore 断言。各波次手动验收文档见 notes/accept/（波次 1—7 共 9 份）；真实百炼冒烟列"需人工执行"（清单见波次 7 验收文档）。
+
+下一步进入[阶段 6：填表任务后端接入（直接分析与字段决策）](./steps/06-direct-context-analysis.md)。
 
 ## 6. 常用验证命令
 

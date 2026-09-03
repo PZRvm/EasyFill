@@ -1,6 +1,6 @@
 # EasyFill HTTP API 接口文档
 
-> 后端 Flask API 的通用约定与完整接口索引；各接口的详细契约在本目录按域分文件维护（当前：[health.md](health.md)）。
+> 后端 Flask API 的通用约定与完整接口索引；各接口的详细契约在本目录按域分文件维护（当前：[health.md](health.md)、[auth.md](auth.md)、[tasks.md](tasks.md)）。Apifox 项目 EasyFill（8789115）承载可运行的场景测试（backend-structure §12）。
 >
 > 契约来源：[spec §4.10 / §4.13](../spec-design-easyfill-mvp.md)、[backend-structure.md §11](../architecture/backend-structure.md)。实现基线：阶段 3。
 
@@ -87,18 +87,18 @@ Authorization: Bearer <token>
 | Method | Path | 说明 | 落地阶段 | 状态 |
 | ------ | ---- | ---- | -------- | ---- |
 | GET | `/api/health` | 健康检查（数据库连通探针） | 阶段 3 | 已实现，可用（[health.md](health.md)） |
-| GET | `/api/provider/status` | 返回脱敏 Provider Descriptor | 阶段 5 真实化（阶段 3 占位） | 占位可用：固定返回 `providerId=unconfigured`，不读任何真实配置 |
-| POST | `/api/auth/register` | 注册 | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/auth/login` | 登录并签发 Token | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/auth/logout` | 当前会话失效 | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/tasks` | 创建远程任务并固定 Provider Binding（含 `task_type`/`prompt_hash`） | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/tasks/{id}/files` | 整批上传任务来源文件（multipart） | 阶段 5【3.10 冻结】 | 未实现 |
-| POST | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/tasks/{id}/generate` | 生成任务触发（Markdown 产物） | 阶段 5【3.10 冻结】 | 未实现 |
-| GET | `/api/tasks/{id}` | 获取远程状态和结果 | 阶段 5【3.10 重排】 | 未实现 |
-| POST | `/api/tasks/{id}/cancel` | 取消远程调用并触发临时文件清理 | 阶段 5【3.10 重排】 | 未实现 |
+| GET | `/api/provider/status` | 返回脱敏 Provider Descriptor | 阶段 5 真实化 | 已实现：无激活配置返回占位骨架；激活后返回脱敏子集（[README §1](./README.md)、Apifox） |
+| POST | `/api/auth/register` | 注册 | 阶段 5【3.10 重排】 | 已实现（[auth.md](auth.md)） |
+| POST | `/api/auth/login` | 登录并签发 Token | 阶段 5【3.10 重排】 | 已实现（[auth.md](auth.md)） |
+| POST | `/api/auth/logout` | 当前会话失效 | 阶段 5【3.10 重排】 | 已实现（[auth.md](auth.md)） |
+| POST | `/api/tasks` | 创建远程任务并固定 Provider Binding（含 `task_type`/`prompt_hash`） | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
+| POST | `/api/tasks/{id}/files` | 整批上传任务来源文件（multipart） | 阶段 5【3.10 冻结】 | 已实现（[tasks.md](tasks.md)） |
+| POST | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
+| POST | `/api/tasks/{id}/generate` | 生成任务触发（Markdown 产物） | 阶段 5【3.10 冻结】 | 已实现（[tasks.md](tasks.md)） |
+| GET | `/api/tasks/{id}` | 获取远程状态和结果 | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
+| POST | `/api/tasks/{id}/cancel` | 取消远程调用并触发临时文件清理 | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
 | POST | `/api/tasks/{id}/analyze` | 提交目标表、Form Schema 和全部来源文件 | 阶段 6（填表链路）【3.10 重排】 | 未实现 |
 | POST | `/api/tasks/{id}/resume` | 提交用户处理结果并恢复工作流 | 阶段 6（填表链路）【3.10 重排】 | 未实现 |
 | POST | `/api/tasks/{id}/validate` | 编排校验并返回报告数据 | 阶段 6 之后（填表链路）【3.10 重排】 | 未实现 |
 
-> 端点清单以 spec §4.10 为唯一事实来源，新增或调整端点须先同步 spec 再更新本表。当前完整实现的端点仅 `GET /api/health`；`GET /api/provider/status` 为占位骨架（真实 Descriptor 与探针在阶段 5 冻结落地）；auth 与 tasks 的生成链路端点在阶段 5 落地，填表 `analyze`/`resume`/`validate` 在阶段 6 落地【3.10 重排口径】。
+> 端点清单以 spec §4.10 为唯一事实来源，新增或调整端点须先同步 spec 再更新本表。阶段 5 已实现：health、provider/status（真实化）、auth 三端点与 tasks 生成链路六端点（分域契约见 auth.md / tasks.md；Apifox 场景测试见 backend-structure §12）；填表 `analyze`/`resume`/`validate` 在阶段 6 落地【3.10 重排口径】。

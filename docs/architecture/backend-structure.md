@@ -41,8 +41,11 @@ LLM Provider（百炼，后续可替换学校服务）
 - MarkItDown：来源文件完整内容适配（任务执行时逐文件调用，覆盖 PDF/DOCX/XLSX/TXT/图片）【3.3 变更】
 - LangGraph：任务状态、有限重试和 Human-in-the-loop
 - SQLAlchemy 2.x + Alembic：用户、远程任务、检查点和 Provider 配置建模与迁移（SQLite 变更走 batch 模式，迁移连接显式关闭外键后再由业务连接校验完整性）
-- JWT：EasyFill 会话鉴权
-- Provider SDK 或受控 HTTP Client：百炼及后续学校服务
+- JWT：EasyFill 会话鉴权（PyJWT，HS256；claims 含 sub/token_id/iat/exp）【阶段 5 落地】
+- Provider SDK 或受控 HTTP Client：百炼及后续学校服务（阶段 5 裁决：httpx + OpenAI 兼容端点，不引入 dashscope SDK）
+- markitdown：来源文件逐文件内容适配（PDF/DOCX/XLSX/TXT/图片 extras）【阶段 5 落地】
+- langgraph：任务状态、有限重试和 Human-in-the-loop（阶段 5 仅用 StateGraph 顺序边）【阶段 5 落地】
+- waitress：生产启动入口 `waitress-serve --port=8000 src.app:app`（开发入口 `flask --app src.app run`；均为应用工厂同一入口）【阶段 5 落地】
 - ruff：lint 与格式化；pytest：单元、契约和集成测试
 
 依赖版本以 `requirements.txt` 的 pip freeze 固化为准，安装时选取适配本机 Python 3.13 的最新稳定版（2026-09 基线：Flask 3.1.3、SQLAlchemy 2.0.52、Alembic 1.19.1、Pydantic 2.13.5、ruff 0.16.5、pytest 9.1.1，均官方支持 Python 3.13）。
@@ -142,6 +145,8 @@ backend/
 - `src/api/` 按模块纵向切分：每个模块目录固定包含 `router.py`、`service.py`、`schema.py`；当 `service.py` 或 `schema.py` 内容膨胀时，升级为 `service/`、`schema/` 目录并按功能拆分多个文件（目录内 `__init__.py` 聚合导出，`router.py` 只依赖聚合入口）。
 - 跨模块共享的 Schema（统一响应信封等）放顶层 `src/schemas/`，不得放入单一模块；模块间不互相 import 对方内部文件。
 ```
+
+阶段 5 落地实况（2026-09-04）：`api/auth/`（三件套 + require_auth 装饰器）与 `api/tasks/`（router + service/{task_service,capacity_service} + schema/{task_io,budget,generation}）已从占位变为真实实现；`agent/adaptation/`（markitdown_adapter、completeness）、`agent/providers/`（base、registry、mock、bailian、school、file_lifecycle、auth/api_key）与 `agent/workflows/`（state、graph、五节点）全部落地。目录树中 `api/tasks/schema/` 下属填表阶段的 `form_schema.py` 等文件仍为阶段 6 待落形状；容量预算 Schema 实际文件名为 `schema/budget.py`（承载 `CapacityBudget`，即目录树示意中 context_budget 职责）。任务来源文件字节存进程内 TaskFileStore + `backend/data/tmp/<task_id>/` 磁盘兜底，不落库（服务端表零 path 列）。
 
 ## 4. 分层约束
 
