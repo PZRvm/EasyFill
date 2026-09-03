@@ -168,6 +168,8 @@ frontend/
 
 来源文件的完整内容适配（原 `document-adapters/` 职责）已迁移至 Flask 后端，客户端不再包含任何来源文件内容解析模块【3.3 变更】。
 
+阶段 5 契约冻结（【3.10 重排口径】）：`backend-client/` 与 `main/apis/` 自阶段 5 落地——前者是唯一 HTTP 传输核心（统一信封 `{data, error, request_id}` 解析、JWT Header、multipart、超时、有限重试、错误码映射），后者放领域封装（`auth-api` / `task-api` / `provider-api`）供服务层调用；Renderer 永不直接持有 Flask URL。设置契约新增 `backendConnection: 'mock' | 'real'`（默认 `mock`），real 模式消费既有 `flaskBaseUrl`；会话 Token 按 `credential-store/` 既有职责经 Electron `safeStorage` 保存，不落 settings 表、不入日志。
+
 ### 5.2 Database
 
 `src/main/database/` 管理客户端 SQLite 连接、事务和迁移。Repository 只返回可序列化任务 DTO，不向 Renderer 暴露数据库对象。

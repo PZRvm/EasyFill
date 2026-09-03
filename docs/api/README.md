@@ -75,11 +75,11 @@ http://127.0.0.1:<port>/api
 Authorization: Bearer <token>
 ```
 
-该鉴权头**自阶段 4（注册/登录/JWT）起生效**。阶段 3 可用的两个端点（`GET /api/health`、`GET /api/provider/status` 占位）均无需鉴权头。
+该鉴权头**自阶段 5（注册/登录/JWT，【3.10 重排】口径）起生效**。阶段 3 可用的两个端点（`GET /api/health`、`GET /api/provider/status` 占位）均无需鉴权头。
 
 ### 1.5 内容类型
 
-- 请求体（如有）与响应体均为 `application/json`；阶段 4 的文件整批上传端点为 `multipart/form-data`，届时在该端点文档中单独冻结；
+- 请求体（如有）与响应体均为 `application/json`；阶段 5 的文件整批上传端点（`POST /api/tasks/{id}/files`）为 `multipart/form-data`，届时在该端点文档中单独冻结；
 - `GET /api/health` 无参数、无副作用，可重复调用，用于启动自检与探活。
 
 ## 2. API 索引（spec §4.10 全量端点，逐条标注落地阶段）
@@ -87,16 +87,18 @@ Authorization: Bearer <token>
 | Method | Path | 说明 | 落地阶段 | 状态 |
 | ------ | ---- | ---- | -------- | ---- |
 | GET | `/api/health` | 健康检查（数据库连通探针） | 阶段 3 | 已实现，可用（[health.md](health.md)） |
-| GET | `/api/provider/status` | 返回脱敏 Provider Descriptor | 阶段 4（阶段 3 提供占位骨架） | 占位可用：固定返回 `providerId=unconfigured`，不读任何真实配置 |
-| POST | `/api/auth/register` | 注册 | 阶段 4 | 未实现 |
-| POST | `/api/auth/login` | 登录并签发 Token | 阶段 4 | 未实现 |
-| POST | `/api/auth/logout` | 当前会话失效 | 阶段 4 | 未实现 |
-| POST | `/api/tasks` | 创建远程任务并固定 Provider Binding | 阶段 4 | 未实现 |
-| POST | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget | 阶段 4 | 未实现 |
-| POST | `/api/tasks/{id}/analyze` | 提交目标表、Form Schema 和全部来源文件 | 阶段 4 | 未实现 |
-| GET | `/api/tasks/{id}` | 获取远程状态和字段结果 | 阶段 4 | 未实现 |
-| POST | `/api/tasks/{id}/resume` | 提交用户处理结果并恢复工作流 | 阶段 4 | 未实现 |
-| POST | `/api/tasks/{id}/validate` | 编排校验并返回报告数据 | 阶段 4 | 未实现 |
-| POST | `/api/tasks/{id}/cancel` | 取消远程调用并触发临时文件清理 | 阶段 4 | 未实现 |
+| GET | `/api/provider/status` | 返回脱敏 Provider Descriptor | 阶段 5 真实化（阶段 3 占位） | 占位可用：固定返回 `providerId=unconfigured`，不读任何真实配置 |
+| POST | `/api/auth/register` | 注册 | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/auth/login` | 登录并签发 Token | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/auth/logout` | 当前会话失效 | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/tasks` | 创建远程任务并固定 Provider Binding（含 `task_type`/`prompt_hash`） | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/files` | 整批上传任务来源文件（multipart） | 阶段 5【3.10 冻结】 | 未实现 |
+| POST | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/generate` | 生成任务触发（Markdown 产物） | 阶段 5【3.10 冻结】 | 未实现 |
+| GET | `/api/tasks/{id}` | 获取远程状态和结果 | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/cancel` | 取消远程调用并触发临时文件清理 | 阶段 5【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/analyze` | 提交目标表、Form Schema 和全部来源文件 | 阶段 6（填表链路）【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/resume` | 提交用户处理结果并恢复工作流 | 阶段 6（填表链路）【3.10 重排】 | 未实现 |
+| POST | `/api/tasks/{id}/validate` | 编排校验并返回报告数据 | 阶段 6 之后（填表链路）【3.10 重排】 | 未实现 |
 
-> 端点清单以 spec §4.10 为唯一事实来源，新增或调整端点须先同步 spec 再更新本表。本阶段（阶段 3）仅 `GET /api/health` 为完整实现；`GET /api/provider/status` 为占位骨架（信封 data 固定 `providerId/displayName/health/authStatus` 四字段，完整脱敏 Descriptor 与真实探针在阶段 4 冻结）。
+> 端点清单以 spec §4.10 为唯一事实来源，新增或调整端点须先同步 spec 再更新本表。当前完整实现的端点仅 `GET /api/health`；`GET /api/provider/status` 为占位骨架（真实 Descriptor 与探针在阶段 5 冻结落地）；auth 与 tasks 的生成链路端点在阶段 5 落地，填表 `analyze`/`resume`/`validate` 在阶段 6 落地【3.10 重排口径】。

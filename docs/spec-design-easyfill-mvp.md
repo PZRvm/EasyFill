@@ -461,17 +461,21 @@ interface FillReport {
 | POST   | `/api/auth/logout`               | 当前会话失效                           |
 | GET    | `/api/health`                    | 健康检查                               |
 | POST   | `/api/tasks`                     | 创建远程任务并固定 Provider Binding    |
+| POST   | `/api/tasks/{id}/files`          | 整批上传任务来源文件（multipart）【3.10 冻结】 |
 | POST   | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget          |
 | POST   | `/api/tasks/{id}/analyze`        | 提交目标表、Form Schema 和全部来源文件 |
+| POST   | `/api/tasks/{id}/generate`       | 生成任务触发（Markdown 产物）【3.10 冻结】 |
 | GET    | `/api/tasks/{id}`                | 获取远程状态和字段结果                 |
 | POST   | `/api/tasks/{id}/resume`         | 提交用户处理结果并恢复工作流           |
 | POST   | `/api/tasks/{id}/validate`       | 编排校验并返回报告数据                 |
 | POST   | `/api/tasks/{id}/cancel`         | 取消远程调用并触发临时文件清理         |
 | GET    | `/api/provider/status`           | 返回脱敏 Provider Descriptor           |
 
-`GET /api/health` 的成功与失败响应示例见 [`docs/api/health.md`](./api/health.md)（阶段 3 已落地；各端点的请求/响应契约自阶段 4 起在 `docs/api/` 逐域补充）。
+`GET /api/health` 的成功与失败响应示例见 [`docs/api/health.md`](./api/health.md)（阶段 3 已落地；各端点的请求/响应契约自阶段 5 起在 `docs/api/` 逐域补充）。
 
-`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。
+端点落地顺序【3.10 重排口径】：阶段 5 落地 auth 三端点、`POST /api/tasks`、`files`、`capacity-check`、`generate`、`GET /api/tasks/{id}`、`cancel` 与 `provider/status` 真实化；`analyze`、`resume`、`validate` 属填表链路，阶段 6 落地。
+
+`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。`generate` 与 `analyze` 共享同一整批原子语义与逐文件适配前置，但不接收 Form Schema、不产出字段决策【3.10 冻结】。
 
 ### 4.11 Preload API Surface
 
@@ -662,6 +666,8 @@ HEALTH_CHECK_FAILED
 阶段 2 新增错误码语义：`FILE_SELECTION_CANCELLED` 表示用户取消系统文件/保存对话框（不可重试，UI 静默）；`DB_INIT_FAILED` 表示启动时 SQLite 打开或迁移失败（startup 检查置 failed 且 `canContinue=false`）。
 
 阶段 3 新增错误码语义：`HEALTH_CHECK_FAILED` 表示服务端健康检查失败（当前为数据库连通探针不可达，`GET /api/health` 返回 HTTP 503、`retryable=true`，对外文案脱敏不含数据库驱动器路径）。
+
+阶段 5 启用错误码语义（全部取自上方既有清单，不新增；【3.10 重排口径】）：`AUTH_REQUIRED`（缺失/损坏 Bearer Token，401）、`TOKEN_EXPIRED`（过期或已撤销，401）、`FORBIDDEN`（任务不属于当前用户，403）、`TASK_NOT_FOUND`（任务不存在，404）、`TASK_INVALID_STATE`（状态机方向非法，409）、`FILE_UNSUPPORTED`/`FILE_UNREADABLE`（整批上传的文件级失败，400）、`CONTEXT_CHECK_FAILED`/`CONTEXT_CAPACITY_EXCEEDED`（模型调用前容量阻断，400/422）、`PROVIDER_TIMEOUT`/`PROVIDER_INVALID_OUTPUT`/`PROVIDER_TASK_BINDING_UNAVAILABLE`（Provider 调用层失败，502/504 语义、retryable 按场景）。
 
 `details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
 

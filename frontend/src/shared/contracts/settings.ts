@@ -12,6 +12,9 @@ const flaskBaseUrlSchema = z
 // - flaskBaseUrl / autoCheckUpdates：客户端可编辑项，经 settings.update 持久；
 // - localDataPath：由 Main 从真实数据根（库文件所在目录）派生的只读展示项，
 //   绝不接受 Renderer 写入；Provider Secret 永远不进入 Renderer。
+// 【阶段 5 契约冻结，3.10 口径】后续将新增 backendConnection: 'mock' | 'real'（默认 'mock'）：
+// real 模式下 flaskBaseUrl 生效并由 main/services/backend-client/ 发起请求；
+// 会话 Token 不属于设置域，经 credential-store（Electron safeStorage）保存。
 export const appSettingsSchema = z
   .object({
     flaskBaseUrl: flaskBaseUrlSchema,
