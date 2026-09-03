@@ -39,3 +39,6 @@
 - 历史可查看输入、分析、来源、修改、Provider 和报告。
 - 新任务不会自动出现旧任务答案。
 - Provider 临时文件进入 deleted、expired 或可重试 failed 状态。
+- 历史与版本对比覆盖生成任务 Markdown 产物（`task_artifact` 已含 `markdown` 类型，v2 交付后仅消费，零结构变更）【3.9 对齐】。
+- 数据库零结构变更回归：客户端 001/002 与服务端 Alembic 0001/0002 的全量重放、往返与表集合锁定测试保持通过，本阶段不新增任何迁移【3.9 对齐】。
+- 后端接口测试按 [backend-structure §12](../architecture/backend-structure.md)：接口定义与测试经 apifox-cli 同步 Apifox 项目 EasyFill（project ID 8789115）形成场景测试，各波次手动验收文档落盘 `notes/accept/`【2026-09-03 测试约定】。

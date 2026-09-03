@@ -2,7 +2,7 @@
 
 > 更新日期：2026-09-03
 >
-> 当前阶段：阶段 4 已完成（2026-09-03）；下一步进入阶段 5 Flask 鉴权、文件适配与直接分析【3.6 重排】
+> 当前阶段：阶段 4 已完成（2026-09-03）；下一步进入阶段 5 Flask 鉴权、文件适配与生成任务【3.10 重排】
 >
 > 软件名称：易填通
 
@@ -32,8 +32,8 @@ EasyFill 当前只做智能填表：
 | 阶段 2.5 | 任务来源材料接入本地资料库（PRD 3.2）        | **已完成**（2026-09-02）；显式复制语义、选择器与 IPC、E2E 11 项，审查 6 项修复闭环 |
 | 阶段 3   | 后端骨架与整体数据库设计【3.4 变更】         | **已完成**（2026-09-02）；Flask 骨架 + 7 表迁移底座 + /api/health + ER 图 + 接口文档，101 后端测试全绿，审查 4 中 8 低全部处置 |
 | 阶段 4   | 数据库 v2 迁移与新增页面 Mock（双库 task_type/prompt/prompt_hash/markdown + 任务类型/提示词/重执行/韧性）【3.6/3.9 重排】 | **已完成**（2026-09-03）；客户端 002 + 服务端 Alembic 002 双库迁移（含迁移器外键窗口）、任务类型二选一与 PromptField、Markdown 结果页、重新执行编辑态（复用创建页 resume）、韧性三态 SourceFileRow 公共组件与三个新 IPC 通道，前端 457 / 后端 107 单测与 E2E 14 项（core-flow 11 + generation-flow 3）全绿 |
-| 阶段 5   | Flask 鉴权、文件适配、Provider 与直接分析（原阶段 4）【3.6 重排】 | 未开始                                                  |
-| 阶段 6   | 生成任务后端接入（原阶段 4.5）【3.6 重排】 | 未开始                                                          |
+| 阶段 5   | Flask 鉴权、文件适配、Provider 与生成任务（填表分析后移）【3.6/3.10 重排】 | 未开始                                                  |
+| 阶段 6   | 填表任务后端接入：Form Schema 与直接分析（生成链路已并入阶段 5）【3.6/3.10 重排】 | 未开始                                                          |
 | 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | 未开始                                                          |
 | 阶段 8   | 校验、报告、历史与清理（原阶段 6）【3.6 重排】 | 未开始                                                          |
 | 阶段 9   | 双平台联调与比赛发布（原阶段 7）【3.6 重排】 | 未开始；已有旧 Mock E2E 和打包基础                              |
@@ -98,7 +98,7 @@ EasyFill 当前只做智能填表：
 
 阶段 3 已于 2026-09-02 验收完成（[计划](../notes/plans/20260902154623-阶段3后端骨架与数据库设计开发计划.md)）：Flask 应用工厂（统一 `{data,error,request_id}` 信封 + 请求 ID + 脱敏日志）、7 张服务端表 SQLAlchemy 模型 + Alembic 可回滚迁移（batch 模式、迁移连接关外键）、最小仓储与事务边界（with_transaction 唯一提交点、审计只追加）、`GET /api/health`（DB 探针 + 503 断连路径 + `HEALTH_CHECK_FAILED` 补登 spec §4.13）、`flask provider` CLI 与 `/api/provider/status` 占位、Secret fail-fast 与两库边界负向断言；交付整体 ER 图（客户端 15 表 + 服务端 7 表 mermaid 双图，表集合与迁移产出测试锁定；原 `docs/database/er-diagram.md`，2026-09-03 已合并入 database-design.md）与 `docs/api/`（README 通用约定 + 全 API 索引 + health 契约）。审查（[清单](../notes/review-todo/20260902175755-阶段3后端骨架与数据库设计.md)）0 高 / 4 中 / 8 低：M1—M4 与 L1—L7 修复或处置（python-dotenv 显式装载 .env、health engine 创建异常归一 503、迁移 FK 约定入库文档、归属校验归属层声明），L8 转阶段 4。工程裁决：venv + requirements.txt（Flask 3.1.3 / SQLAlchemy 2.0.52 / Alembic 1.19.1 / pydantic 2.13.5 / pytest 9.1.1 / ruff 0.16.5）、模块直挂 `src/`、AI 目录收拢 `src/agent/`、`src/api/` 按模块纵向切分。前端零改动，五条命令复跑全绿（351 单测 + 11 E2E + build）。
 
-2026-09-02（PRD 3.6）追加任务说明、重新执行与资料库删除韧性，并按用户裁决重排未执行阶段：新[阶段 4 = 新增页面与交互 Mock](./steps/04-task-type-pages-mock.md)（3.5/3.6 全部前端面，Mock 闭环）；原阶段 4→[5](./steps/05-direct-context-analysis.md)（鉴权与直接分析，承接后端审查遗留：越权守卫、状态机方向校验、生产启动入口）、原 4.5→[6](./steps/06-generation-task-backend.md)（生成任务后端接入，前端已 Mock）、原 5→7、6→8、7→9；四条前端低危项随新阶段 4 一并处理。历史记录（notes/、已完成计划）中的旧阶段编号按此映射解读【3.6 重排】。
+2026-09-02（PRD 3.6）追加任务说明、重新执行与资料库删除韧性，并按用户裁决重排未执行阶段：新[阶段 4 = 新增页面与交互 Mock](./steps/04-task-type-pages-mock.md)（3.5/3.6 全部前端面，Mock 闭环）；原阶段 4→[5](./steps/05-generation-task-backend.md)（鉴权与分析底座，承接后端审查遗留：越权守卫、状态机方向校验、生产启动入口）、原 4.5→[6](./steps/06-direct-context-analysis.md)（后端任务接入，前端已 Mock）、原 5→7、6→8、7→9；四条前端低危项随新阶段 4 一并处理。历史记录（notes/、已完成计划）中的旧阶段编号按此映射解读【3.6 重排】。
 
 2026-09-03（PRD 3.7/3.8）任务说明正名为**任务提示词**（本质是提供给 AI 的提示词、与上传文件同为模型核心输入）并修正必填范围（生成任务必填、填表任务选填）；界面草图（§5.4 提示词区块与任务类型）、前端骨架、数据库说明（含 ER 图合并为单一文档、`analysis_version.prompt` 入字段表）、功能清单、规格（GEN-003/REX-001）、开发阶段与步骤路线均已同步【3.7/3.8 修订】。
 
@@ -106,7 +106,11 @@ EasyFill 当前只做智能填表：
 
 阶段 4 已于 2026-09-03 验收完成（[计划](../notes/plans/20260903012507-阶段4数据库v2迁移与任务类型页面Mock开发计划.md)、[需求](./steps/04-task-type-pages-mock.md)）：双库 v2 迁移一次落齐——客户端 `002-task-type-prompt`（`fill_task.task_type` CHECK 默认 `form_fill` 回填、`analysis_version.prompt` 可空列、`task_artifact` CHECK 扩 `markdown`；迁移器新增外键窗口 + `foreign_key_check` 断言，v1 数据一字不丢）与服务端 `0002_remote_task_generation`（`remote_task.task_type` 默认 `form_fill` + `prompt_hash` 可空指纹列，models.py 对齐，upgrade/downgrade 往返测试）。页面层：创建页任务类型二选一 + PromptField（生成必填/填表选填、4000 字上限）；进度/结果页按 `taskType` 条件渲染，生成结果页含 MarkdownPreview（等宽原文预览）、复制与 `.md` 导出、版本历史；重新执行编辑态复用创建页 resume 形态（保存即新版本完整重跑，旧版本与产物保留可查）。韧性三态：`libraryOrigin` 经 `library_source_linked` 事件快照 + 组装时按 entryId 对照 `library_entry` 存在性计算（两域零跨引用），已删条目提示条与副本缺失文件级 FILE_MISSING 错误态无崩溃路径，SourceFileRow 提升为公共组件。新增 `tasks:update-prompt` / `tasks:start-rerun` / `tasks:read-artifact-content` 三个 IPC 通道（preload 白名单 37 方法）；服务层新增 TASK_PROMPT_REQUIRED、TASK_TYPE_MISMATCH、TASK_NOT_RERUNNABLE、TASK_ARTIFACT_NOT_READABLE、TASK_ARTIFACT_READ_FAILED 错误码。收尾波次（步骤 12）已交付 generation-flow E2E 3 项（生成闭环与重执行新版本、填表携带提示词回归、韧性三态）并全量通过：typecheck / lint / 单测 457 / E2E 14（含构建）/ 后端 ruff·format·pytest 107 全绿，重启持久化 E2E 证明在生成闭环用例内。
 
-下一步进入[阶段 5：Flask 鉴权、文件适配与直接分析](./steps/05-direct-context-analysis.md)。
+2026-09-03（3.9 对齐）阶段 5—9 的测试与验收内容按已交付的双库 v2 结构统一更新：各阶段明示零数据库结构变更与迁移回归项（客户端 001/002、服务端 Alembic 0001/0002 的全量重放、往返与表集合锁定测试）、生成/填表语义隔离负向断言（`task_type` CHECK、`prompt_hash` 指纹对幂等、五表不落行）、阶段 4 前端成果（任务类型二选一、PromptField、MarkdownPreview、重新执行编辑态、generation-flow E2E）真实化接线回归，并接入新测试约定（backend-structure §12：apifox-cli 同步 Apifox 项目 EasyFill/8789115 场景测试 + `notes/accept/` 手动验收文档，阶段 9 以场景测试全量通过作为接口层发布门禁）。
+
+2026-09-03（3.10 重排）按用户裁决对调阶段 5/6 的交付顺序（生成式任务难度低于填表，先行交付）：**阶段 5 = Flask 鉴权、文件适配与生成任务**——公共底座（鉴权、逐文件 MarkItDown 适配、两级容量、Provider Registry/Mock/百炼）加生成工作流与 Markdown 产物真实闭环，前端 Mock 在此阶段切真实 API；**阶段 6 = 填表任务后端接入**——Form Schema、直接上下文分析与字段决策（四状态 + 来源引用），复用阶段 5 全部管线。两份步骤文档随内容更名：`05-direct-context-analysis.md` → `05-generation-task-backend.md`、`06-generation-task-backend.md` → `06-direct-context-analysis.md`；阶段 7—9 与数据库零结构变更口径不受影响，历史记录中的旧阶段语义按此映射解读【3.10 重排】。
+
+下一步进入[阶段 5：Flask 鉴权、文件适配与生成任务](./steps/05-generation-task-backend.md)。
 
 ## 6. 常用验证命令
 
