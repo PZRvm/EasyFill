@@ -1,7 +1,7 @@
 # 开发依赖（运行时依赖见 requirements.txt，不在此重复）
 # 2026-09-02 基线：pytest 9.1.1 / ruff 0.16.5
+# 2026-09-03 调整：packaging 已随 langchain-core/onnxruntime 成为运行时传递依赖，移入 requirements.txt 冻结
 iniconfig==2.3.0
-packaging==26.3
 pluggy==1.6.0
 pytest==9.1.1
 ruff==0.16.5

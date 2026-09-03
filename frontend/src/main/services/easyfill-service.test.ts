@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loginInputSchema, type LoginInput } from '@shared/contracts/auth'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
@@ -9,6 +9,7 @@ import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/con
 import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
 import { isEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
+import { mockProvider } from '../mocks/mock-fixtures'
 import {
   deleteLibraryEntry,
   getLibraryEntryById,
@@ -95,6 +96,8 @@ async function setup(
     dialogs?: EasyFillDialogs
     /** 省略 libraryRootDir 装配（仅装配缺失分支用例使用，模拟生产注入遗漏）。 */
     omitLibraryRootDir?: boolean
+    /** real 模式 HTTP 传输桩【阶段 5 步骤 9】：验证 mock|real 连接模式分派。 */
+    fetch?: typeof globalThis.fetch
   } = {}
 ): Promise<Workspace> {
   const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-service-'))
@@ -116,7 +119,8 @@ async function setup(
       tasksRootDir: rootDir,
       libraryRootDir: options.omitLibraryRootDir ? undefined : libraryDir,
       scenario: scenario ?? options.scenario,
-      dialogs: dialogs ?? options.dialogs ?? defaultDialogs
+      dialogs: dialogs ?? options.dialogs ?? defaultDialogs,
+      fetch: options.fetch
     })
 
   const service = construct()
@@ -673,7 +677,7 @@ describe('EasyFillService 鉴权边界', () => {
 describe('EasyFillService 启动检查真实化', () => {
   it('默认场景：新 ID 枚举四项真实探针全部 ready，canContinue 为真', async () => {
     const ws = await setup()
-    const result = ws.service.checkStartup()
+    const result = await ws.service.checkStartup()
 
     // 严格契约通过：ID 枚举为 app-data / task-storage / client-capability / remote-provider。
     expect(() => startupCheckResultSchema.parse(result)).not.toThrow()
@@ -693,7 +697,7 @@ describe('EasyFillService 启动检查真实化', () => {
 
   it('local_startup_failure 场景：三项本地服务 failed，canContinue 为假', async () => {
     const ws = await setup({ scenario: 'local_startup_failure' })
-    const result = ws.service.checkStartup()
+    const result = await ws.service.checkStartup()
 
     const statusOf = (id: string): StartupServiceStatus | undefined =>
       result.services.find((service) => service.id === id)?.status
@@ -707,7 +711,7 @@ describe('EasyFillService 启动检查真实化', () => {
 
   it('ai_timeout 场景：仅 remote-provider 降级，canContinue 不受影响', async () => {
     const ws = await setup({ scenario: 'ai_timeout' })
-    const result = ws.service.checkStartup()
+    const result = await ws.service.checkStartup()
 
     expect(result.services.find((service) => service.id === 'remote-provider')?.status).toBe(
       'degraded'
@@ -761,9 +765,14 @@ describe('EasyFillService 诊断与设置真实化', () => {
     expect(settings.localDataPath).toBe(ws.rootDir)
     expect(() => appSettingsSchema.parse(settings)).not.toThrow()
 
-    ws.service.updateSettings({ flaskBaseUrl: 'http://127.0.0.1:9000', autoCheckUpdates: false })
+    ws.service.updateSettings({
+      flaskBaseUrl: 'http://127.0.0.1:9000',
+      backendConnection: 'real',
+      autoCheckUpdates: false
+    })
     expect(ws.service.getSettings()).toEqual({
       flaskBaseUrl: 'http://127.0.0.1:9000',
+      backendConnection: 'real',
       autoCheckUpdates: false,
       localDataPath: ws.rootDir
     })
@@ -771,6 +780,7 @@ describe('EasyFillService 诊断与设置真实化', () => {
     // 纵深防御：直接调用携带 localDataPath 的输入在服务层同样被拒。
     const smuggled = {
       flaskBaseUrl: 'http://127.0.0.1:9000',
+      backendConnection: 'real',
       autoCheckUpdates: false,
       localDataPath: '/private/other-path'
     } as unknown as Parameters<typeof ws.service.updateSettings>[0]
@@ -781,10 +791,118 @@ describe('EasyFillService 诊断与设置真实化', () => {
 
   it('getProviderStatus 输出不含已退役的 maxContextTokens 且通过契约', async () => {
     const ws = await setup()
-    const provider = ws.service.getProviderStatus()
+    const provider = await ws.service.getProviderStatus()
 
     expect('maxContextTokens' in provider.capabilities).toBe(false)
     expect(() => providerDescriptorSchema.parse(provider)).not.toThrow()
+  })
+})
+
+// 连接模式分派【阶段 5 步骤 9】：mock 不发任何 HTTP 请求（文案明示）；real 真实探测
+// /api/health 并经 provider-api 拉取 Descriptor，失败如实上报（不吞、不回落 Mock 夹具）。
+describe('EasyFillService 连接模式分派（backendConnection）', () => {
+  /** 组装成功信封 Response 桩（与后端真实输出同构）。 */
+  function okResponse(data: unknown): Response {
+    return new Response(JSON.stringify({ data, error: null, request_id: 'req_dispatch_1' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  }
+
+  function asFetch(stub: ReturnType<typeof vi.fn>): typeof globalThis.fetch {
+    return stub as unknown as typeof globalThis.fetch
+  }
+
+  it('mock 模式（默认）：getProviderStatus / checkStartup 均不发任何 HTTP 请求', async () => {
+    const fetchStub = vi.fn()
+    const ws = await setup({ fetch: asFetch(fetchStub) })
+
+    // 默认连接模式来自 mockSettings 夹具。
+    expect(ws.service.getSettings().backendConnection).toBe('mock')
+
+    const provider = await ws.service.getProviderStatus()
+    const startup = await ws.service.checkStartup()
+
+    expect(provider.providerId).toBe(mockProvider.providerId)
+    const remote = startup.services.find((service) => service.id === 'remote-provider')
+    expect(remote?.status).toBe('ready')
+    // 文案明示 Mock 模式，不冒充真实后端。
+    expect(remote?.message).toContain('Mock 模式')
+    expect(fetchStub).not.toHaveBeenCalled()
+  })
+
+  it('mock 模式场景注入：ai_timeout 仍按 degraded 口径展示（E2E 失败注入语义不变）', async () => {
+    const fetchStub = vi.fn()
+    const ws = await setup({ scenario: 'ai_timeout', fetch: asFetch(fetchStub) })
+
+    const startup = await ws.service.checkStartup()
+
+    const remote = startup.services.find((service) => service.id === 'remote-provider')
+    expect(remote?.status).toBe('degraded')
+    expect(remote?.message).toContain('Mock 模式')
+    expect(fetchStub).not.toHaveBeenCalled()
+  })
+
+  it('real 模式：checkStartup 真实探测 /api/health，健康时 ready 且文案含服务地址', async () => {
+    const fetchStub = vi.fn().mockResolvedValue(okResponse({ status: 'ok' }))
+    const ws = await setup({ fetch: asFetch(fetchStub) })
+    ws.service.updateSettings({
+      flaskBaseUrl: 'http://127.0.0.1:5999',
+      backendConnection: 'real',
+      autoCheckUpdates: true
+    })
+
+    const startup = await ws.service.checkStartup()
+
+    expect(fetchStub).toHaveBeenCalledTimes(1)
+    expect(fetchStub).toHaveBeenCalledWith('http://127.0.0.1:5999/api/health', expect.anything())
+    const remote = startup.services.find((service) => service.id === 'remote-provider')
+    expect(remote?.status).toBe('ready')
+    expect(remote?.message).toContain('http://127.0.0.1:5999')
+    expect(startup.canContinue).toBe(true)
+  })
+
+  it('real 模式连接失败：remote-provider 置 failed 且消息携带错误码，canContinue 不受影响', async () => {
+    const fetchStub = vi.fn().mockRejectedValue(new TypeError('fetch failed'))
+    const ws = await setup({ fetch: asFetch(fetchStub) })
+    ws.service.updateSettings({
+      flaskBaseUrl: 'http://127.0.0.1:5999',
+      backendConnection: 'real',
+      autoCheckUpdates: true
+    })
+
+    const startup = await ws.service.checkStartup()
+
+    const remote = startup.services.find((service) => service.id === 'remote-provider')
+    expect(remote?.status).toBe('failed')
+    expect(remote?.message).toContain('BACKEND_UNREACHABLE')
+    expect(startup.canContinue).toBe(true)
+    expect(() => startupCheckResultSchema.parse(startup)).not.toThrow()
+  })
+
+  it('real 模式：getProviderStatus 拉取远端 Descriptor；失败原样抛结构化错误（不回落 Mock 夹具）', async () => {
+    const remoteDescriptor = { ...structuredClone(mockProvider), providerId: 'remote-provider-1' }
+    const fetchStub = vi.fn().mockResolvedValue(okResponse(remoteDescriptor))
+    const ws = await setup({ fetch: asFetch(fetchStub) })
+    ws.service.updateSettings({
+      flaskBaseUrl: 'http://127.0.0.1:5999',
+      backendConnection: 'real',
+      autoCheckUpdates: true
+    })
+
+    const provider = await ws.service.getProviderStatus()
+    expect(provider.providerId).toBe('remote-provider-1')
+    expect(() => providerDescriptorSchema.parse(provider)).not.toThrow()
+    expect(fetchStub).toHaveBeenCalledWith(
+      'http://127.0.0.1:5999/api/provider/status',
+      expect.anything()
+    )
+
+    // 失败路径：后端不可达 → 结构化错误原样抛出（数据诚实，不吞）。
+    fetchStub.mockRejectedValue(new TypeError('fetch failed'))
+    const error = await tryCallAsync(() => ws.service.getProviderStatus())
+    expectError(error)
+    expect((error as EasyFillError).code).toBe('BACKEND_UNREACHABLE')
   })
 })
 

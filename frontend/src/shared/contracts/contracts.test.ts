@@ -459,6 +459,7 @@ describe('阶段 2 契约切换（startup / system / provider / settings）', ()
   it('设置输出必含 localDataPath，更新输入拒绝 localDataPath 与非 HTTP 协议', () => {
     const output = {
       flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'mock',
       localDataPath: '/Users/demo/Library/Application Support/易填通',
       autoCheckUpdates: true
     }
@@ -466,7 +467,11 @@ describe('阶段 2 契约切换（startup / system / provider / settings）', ()
     expect(appSettingsSchema.safeParse({ ...output, localDataPath: '' }).success).toBe(false)
     expect(appSettingsSchema.safeParse({ ...output, localDataPath: undefined }).success).toBe(false)
 
-    const updateInput = { flaskBaseUrl: 'http://127.0.0.1:5000', autoCheckUpdates: true }
+    const updateInput = {
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'mock',
+      autoCheckUpdates: true
+    }
     expect(appSettingsUpdateInputSchema.safeParse(updateInput).success).toBe(true)
     expect(
       appSettingsUpdateInputSchema.safeParse({
@@ -478,6 +483,40 @@ describe('阶段 2 契约切换（startup / system / provider / settings）', ()
       appSettingsUpdateInputSchema.safeParse({
         ...updateInput,
         flaskBaseUrl: 'ftp://127.0.0.1:5000'
+      }).success
+    ).toBe(false)
+  })
+
+  // 阶段 5 步骤 9：连接模式枚举（mock | real）为输出与更新输入的必填字段。
+  it('backendConnection 只接受 mock | real，缺失或未知值均被严格模式拒绝', () => {
+    const output = {
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'real',
+      localDataPath: '/Users/demo/Library/Application Support/易填通',
+      autoCheckUpdates: true
+    }
+    expect(appSettingsSchema.safeParse(output).success).toBe(true)
+    expect(appSettingsSchema.safeParse({ ...output, backendConnection: 'prod' }).success).toBe(
+      false
+    )
+    expect(appSettingsSchema.safeParse({ ...output, backendConnection: undefined }).success).toBe(
+      false
+    )
+
+    const updateInput = {
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'real',
+      autoCheckUpdates: false
+    }
+    expect(appSettingsUpdateInputSchema.safeParse(updateInput).success).toBe(true)
+    expect(
+      appSettingsUpdateInputSchema.safeParse({ ...updateInput, backendConnection: 'Mock' }).success
+    ).toBe(false)
+    // 连接模式缺省（字段不存在）同样拒绝：模式必须显式提交。
+    expect(
+      appSettingsUpdateInputSchema.safeParse({
+        flaskBaseUrl: 'http://127.0.0.1:5000',
+        autoCheckUpdates: false
       }).success
     ).toBe(false)
   })

@@ -36,9 +36,10 @@ describe('类型化 Preload API', () => {
     const review = {
       decisions: [{ fieldId: 'field-1', action: 'keep_empty' as const }]
     }
-    // 步骤 9 契约拆分：更新输入只携带两项可编辑设置（localDataPath 由 Main 派生只读）。
+    // 更新输入只携带可编辑设置（阶段 5 步骤 9 增连接模式；localDataPath 由 Main 派生只读）。
     const settingsUpdateInput = {
       flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'mock' as const,
       autoCheckUpdates: true
     }
 

@@ -7,7 +7,7 @@ import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { AppSettings, AppSettingsUpdateInput } from '@shared/contracts/settings'
 import { appSettingsUpdateInputSchema } from '@shared/contracts/settings'
-import type { StartupCheckResult } from '@shared/contracts/startup'
+import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts/startup'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
   ContextBudget,
@@ -27,7 +27,8 @@ import {
   updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
-import { createEasyFillError, type EasyFillError } from '@shared/errors'
+import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
+import { createProviderApi } from '../apis/provider-api'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
@@ -89,6 +90,7 @@ import {
 import type { MockScenario } from './analysis-mock-engine'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
+import { BackendClient } from './backend-client/client'
 import {
   SOURCE_FILE_WHITELIST,
   TARGET_WORKBOOK_WHITELIST,
@@ -145,6 +147,11 @@ export interface EasyFillServiceOptions {
   libraryRootDir?: string
   scenario?: MockScenario
   dialogs?: EasyFillDialogs
+  /**
+   * 后端 HTTP 传输实现注入位【阶段 5 步骤 9】：real 模式经 BackendClient 发起请求，
+   * 生产缺省 Node 内置 fetch；单测注入桩以验证 mock|real 模式分派（mock 不发请求）。
+   */
+  fetch?: typeof globalThis.fetch
 }
 
 /** 一次性文件读取失败注入的 task_event 标记（替代 mock 时代的内存去重集合）。 */
@@ -346,12 +353,15 @@ export class EasyFillService {
   private readonly tasksRootDir: string
   /** 资料库副本根（可选）：提供时纳入 storageBytes 统计口径。 */
   private readonly libraryRootDir: string | undefined
+  /** real 模式 HTTP 传输实现（生产缺省 Node 内置 fetch；单测注入桩）。 */
+  private readonly injectedFetch?: typeof globalThis.fetch
   // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
   private session: Session | null = null
-  // 设置内存态只保留两项可编辑值；localDataPath 由 Main 从数据根实时派生（只读）。
-  // mockSettings 夹具仅提供默认值，其 localDataPath 字段不再被消费。
+  // 设置内存态只保留三项可编辑值（含阶段 5 的连接模式）；localDataPath 由 Main 从
+  // 数据根实时派生（只读）。mockSettings 夹具仅提供默认值，其 localDataPath 不被消费。
   private settings: AppSettingsUpdateInput = {
     flaskBaseUrl: mockSettings.flaskBaseUrl,
+    backendConnection: mockSettings.backendConnection,
     autoCheckUpdates: mockSettings.autoCheckUpdates
   }
   private closed = false
@@ -361,6 +371,7 @@ export class EasyFillService {
   constructor(options: EasyFillServiceOptions) {
     this.scenario = options.scenario ?? 'success'
     this.injectedDialogs = options.dialogs
+    this.injectedFetch = options.fetch
     this.dbPath = options.dbPath
     this.dataRootDir = dirname(options.dbPath)
     this.tasksRootDir = options.tasksRootDir
@@ -387,22 +398,24 @@ export class EasyFillService {
   // ===== 启动检查（步骤 9 真实化）/ 会话（鉴权 Mock 至阶段 4）=====
 
   /**
-   * 启动检查（真实探针）：
+   * 启动检查（真实探针 + 连接模式分派【阶段 5 步骤 9】）：
    * - app-data：数据根目录写删临时文件探针；
    * - task-storage：数据库连接与迁移结果——服务构造成功即代表 openDatabase（含迁移）
    *   已通过，故正常路径恒 ready；真实初始化失败发生在构造期（Main 据此退出应用），
    *   failed 路径由 local_startup_failure 场景注入保留；
    * - client-capability：本地能力自检（分析引擎能力清单可解析即 ready）；
-   * - remote-provider：维持场景口径（ai_timeout / provider_rejected → degraded）。
+   * - remote-provider：mock 模式明示"未连接真实后端"（场景注入保留 degraded 口径）；
+   *   real 模式真实探测 GET /api/health，失败置 failed 且消息如实携带错误码。
    * canContinue 规则：app-data / task-storage 任一 failed 即 false（remote 降级不阻断）。
+   * 方法改为 async（real 模式探测是异步 I/O）：IPC Handler 本就 await action，零契约变化。
    */
-  checkStartup(): StartupCheckResult {
+  async checkStartup(): Promise<StartupCheckResult> {
     this.assertOpen()
     const injected = this.scenario === 'local_startup_failure'
-    const remoteDegraded = ['ai_timeout', 'provider_rejected'].includes(this.scenario)
     const appDataWritable = !injected && this.probeDataRootWritable()
     const taskStorageReady = !injected && this.db.open
     const capabilityReady = !injected && this.localCapabilitiesReady()
+    const remote = await this.checkRemoteProviderService()
     const services: StartupCheckResult['services'] = [
       {
         id: 'app-data',
@@ -429,14 +442,43 @@ export class EasyFillService {
       {
         id: 'remote-provider',
         label: 'Flask / AI 服务',
-        status: remoteDegraded ? 'degraded' : 'ready',
-        message: remoteDegraded ? 'Mock Provider 暂不可用' : 'Mock Provider 连接正常'
+        status: remote.status,
+        message: remote.message
       }
     ]
     const canContinue = services
       .filter((service) => ['app-data', 'task-storage'].includes(service.id))
       .every((service) => service.status !== 'failed')
     return { services, canContinue, checkedAt: nowIso() }
+  }
+
+  /**
+   * remote-provider 检查项按 backendConnection 分派【阶段 5 步骤 9】：
+   * - mock：不发任何 HTTP 请求，文案必须明示 Mock 模式（不冒充真实后端）；
+   *   ai_timeout / provider_rejected 场景注入保留 degraded 口径（E2E 失败注入依赖）。
+   * - real：真实探测 GET /api/health（信封 data.status==='ok' 即健康）；失败置 failed，
+   *   消息如实携带错误码（传输层码或服务端业务码），不吞错、不谎报可用。
+   */
+  private async checkRemoteProviderService(): Promise<{
+    status: StartupServiceStatus
+    message: string
+  }> {
+    if (this.settings.backendConnection === 'real') {
+      try {
+        await createProviderApi({ client: this.backendClient() }).probeHealth()
+        return { status: 'ready', message: `已连接真实后端（${this.settings.flaskBaseUrl}）` }
+      } catch (error) {
+        const normalized = normalizeEasyFillError(error)
+        return {
+          status: 'failed',
+          message: `真实后端连接失败（${normalized.code}）：${normalized.message}`
+        }
+      }
+    }
+    const degraded = ['ai_timeout', 'provider_rejected'].includes(this.scenario)
+    return degraded
+      ? { status: 'degraded', message: 'Mock 模式：未连接真实后端（Mock Provider 暂不可用）' }
+      : { status: 'ready', message: 'Mock 模式：未连接真实后端（使用内置 Mock Provider）' }
   }
 
   /** 数据根目录可写探针：写入并删除一个带时间戳的临时文件，任何一步失败都视为不可写。 */
@@ -1662,12 +1704,34 @@ export class EasyFillService {
     this.settings = appSettingsUpdateInputSchema.parse(input)
   }
 
-  getProviderStatus(): ProviderDescriptor {
+  /**
+   * Provider 状态按连接模式分派【阶段 5 步骤 9】：
+   * - real：经 provider-api 拉取真实脱敏 Descriptor（strict 契约校验），任何失败原样
+   *   抛出结构化错误——不吞错、不回落 Mock 夹具（数据诚实原则）；
+   * - mock：维持既有夹具 + 场景注入口径（阶段 5 期间填表链路仍走 Mock）。
+   * 方法改为 async（real 模式 HTTP 拉取是异步 I/O）：IPC Handler 本就 await action。
+   */
+  async getProviderStatus(): Promise<ProviderDescriptor> {
     this.assertOpen()
+    if (this.settings.backendConnection === 'real') {
+      return createProviderApi({ client: this.backendClient() }).getStatus()
+    }
     const provider = clone(mockProvider)
     if (['ai_timeout', 'provider_rejected'].includes(this.scenario)) provider.health = 'degraded'
     if (this.scenario === 'token_expired') provider.authStatus = 'expired'
     return provider
+  }
+
+  /**
+   * 构造后端 HTTP 客户端【阶段 5 步骤 9】：每次 real 模式调用按当前 settings 现建——
+   * 设置页修改 flaskBaseUrl 或切换连接模式后立即生效，无需重启应用。
+   * 本步 real 消费方仅 provider 域（状态/健康探测）；任务与鉴权链路接入属步骤 10。
+   */
+  private backendClient(): BackendClient {
+    return new BackendClient({
+      baseUrl: this.settings.flaskBaseUrl,
+      fetch: this.injectedFetch
+    })
   }
 
   // ===== 内部：状态装载与保存 =====

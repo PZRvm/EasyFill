@@ -275,8 +275,9 @@ describe('Main IPC 严格边界', () => {
     })
   })
 
-  // 步骤 9 契约拆分：settings.update 输入只允许两项可编辑设置，路径字段在边界被拒。
-  it('settings.update 只接受两项可编辑设置，localDataPath 在边界被拒且 get 输出真实数据根', async () => {
+  // 契约拆分（阶段 2 步骤 9，阶段 5 步骤 9 增连接模式）：settings.update 输入只允许
+  // 三项可编辑设置，路径字段在边界被拒。
+  it('settings.update 只接受三项可编辑设置，localDataPath 在边界被拒且 get 输出真实数据根', async () => {
     login()
     registerIpcHandlers(services)
     const updateSpy = vi.spyOn(core, 'updateSettings')
@@ -286,6 +287,7 @@ describe('Main IPC 严格边界', () => {
       {},
       {
         flaskBaseUrl: 'http://127.0.0.1:5000',
+        backendConnection: 'mock',
         autoCheckUpdates: true,
         localDataPath: '/private/other-path'
       }
@@ -300,11 +302,13 @@ describe('Main IPC 严格边界', () => {
       {},
       {
         flaskBaseUrl: 'http://127.0.0.1:6000',
+        backendConnection: 'mock',
         autoCheckUpdates: false
       }
     )
     expect(updateSpy).toHaveBeenCalledWith({
       flaskBaseUrl: 'http://127.0.0.1:6000',
+      backendConnection: 'mock',
       autoCheckUpdates: false
     })
     expect(accepted).toMatchObject({ ok: true })

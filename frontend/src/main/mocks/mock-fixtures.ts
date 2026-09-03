@@ -38,6 +38,8 @@ export const mockSession: Session = {
 
 export const mockSettings: AppSettings = {
   flaskBaseUrl: 'http://127.0.0.1:5000',
+  // 阶段 5 步骤 9：连接模式默认 mock（真实连接经设置页显式切换 'real'）。
+  backendConnection: 'mock',
   localDataPath: '/mock/EasyFill',
   autoCheckUpdates: true
 }
