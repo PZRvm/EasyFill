@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nowStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import { insertAnalysisVersion } from './analysis-version-repository'
 import { insertTaskFile } from './task-file-repository'
@@ -18,7 +19,8 @@ let db: Database.Database
 beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  runMigrations(db, [initialSchemaMigration])
+  // 版本仓储自 002 起读写 prompt 列，测试库必须迁移到现行最新 Schema。
+  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
 })
 
 afterEach(() => {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,8 +12,11 @@ const apiMocks = vi.hoisted(() => ({
   tasks: {
     get: vi.fn(),
     export: vi.fn(),
-    reopenReview: vi.fn()
-  }
+    reopenReview: vi.fn(),
+    readArtifactContent: vi.fn(),
+    startRerun: vi.fn()
+  },
+  system: { copyText: vi.fn() }
 }))
 
 // 页面测试只替换类型化 Renderer Service，不接触文件系统或任意 IPC Channel。
@@ -60,6 +63,7 @@ const completedTask: FillTaskState = {
   taskId: 'task-completed',
   userId: 'user-1',
   name: '奖学金申请',
+  taskType: 'form_fill',
   status: 'completed',
   providerBinding: {
     providerId: 'mock',
@@ -76,12 +80,14 @@ const completedTask: FillTaskState = {
   artifacts: [
     {
       artifactId: 'task-completed-artifact-1',
+      artifactType: 'output_excel',
       version: 1,
       fileName: '奖学金申请_已填写.xlsx',
       createdAt: '2026-09-01T01:00:00.000Z'
     },
     {
       artifactId: 'task-completed-artifact-2',
+      artifactType: 'output_excel',
       version: 2,
       fileName: '奖学金申请_已填写_v2.xlsx',
       createdAt: '2026-09-01T02:00:00.000Z'
@@ -257,5 +263,585 @@ describe('任务结果与产物导出', () => {
     })
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByText('结果预览')).toBeInTheDocument()
+  })
+})
+
+// ===== 阶段 4 步骤 8：生成任务结果页（Markdown 形态）=====
+describe('生成任务结果页（Markdown 形态）', () => {
+  const generationTask: FillTaskState = {
+    taskId: 'task-generate',
+    userId: 'user-1',
+    name: '个人小结生成',
+    taskType: 'generate',
+    status: 'completed',
+    // 生成任务必填提示词（服务层契约），快照读回时随活动版本携带。
+    prompt: '请汇总两份材料生成个人小结',
+    providerBinding: {
+      providerId: 'mock',
+      modelId: 'direct-mock-v1',
+      adapterVersion: '1.0.0',
+      capabilityVersion: 'direct-context-v1'
+    },
+    sourceFiles: [
+      {
+        id: 'file-profile',
+        taskId: 'task-generate',
+        role: 'source',
+        sourceId: 'source-1',
+        fileName: '个人简历.docx',
+        extension: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 2048,
+        contentHash: 'hash-profile',
+        status: 'ready'
+      },
+      {
+        id: 'file-transcript',
+        taskId: 'task-generate',
+        role: 'source',
+        sourceId: 'source-2',
+        fileName: '成绩单.pdf',
+        extension: '.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 4096,
+        contentHash: 'hash-transcript',
+        status: 'ready'
+      }
+    ],
+    progress: 100,
+    // 生成四步全部完成（引擎 initialGenerationSteps 口径）。
+    steps: [
+      { id: 'adapt-inputs', label: '适配来源材料', status: 'completed' },
+      { id: 'check-capacity', label: '复核上下文容量', status: 'completed' },
+      { id: 'generate-output', label: '执行内容生成', status: 'completed' },
+      { id: 'register-artifacts', label: '登记生成产物', status: 'completed' }
+    ],
+    decisions: [],
+    validationIssues: [],
+    // 生成任务不产出填表 report（无 report/originalFileName/outputFileName）。
+    artifacts: [
+      {
+        artifactId: 'task-generate-markdown-1',
+        artifactType: 'markdown',
+        version: 1,
+        fileName: '生成结果-v1.md',
+        createdAt: '2026-09-02T01:00:00.000Z'
+      },
+      {
+        artifactId: 'task-generate-markdown-2',
+        artifactType: 'markdown',
+        version: 2,
+        fileName: '生成结果-v2.md',
+        createdAt: '2026-09-02T02:00:00.000Z'
+      }
+    ],
+    activities: [
+      {
+        activityId: 'task-generate-activity-1',
+        action: 'result_generated',
+        summary: '已生成结果文件 v1',
+        createdAt: '2026-09-02T01:00:00.000Z'
+      },
+      {
+        activityId: 'task-generate-activity-2',
+        action: 'result_generated',
+        summary: '已生成结果文件 v2',
+        createdAt: '2026-09-02T02:00:00.000Z'
+      }
+    ],
+    createdAt: '2026-09-02T00:00:00.000Z',
+    updatedAt: '2026-09-02T02:00:00.000Z'
+  }
+
+  async function renderGenerationResultView(): Promise<void> {
+    render(
+      <StyleProvider>
+        <MemoryRouter initialEntries={['/tasks/task-generate/result']}>
+          <Routes>
+            <Route path="/tasks/:taskId/result" element={<TaskResultView />} />
+            <Route path="/tasks/:taskId/review" element={<p>审核页</p>} />
+            <Route path="/tasks" element={<p>任务列表</p>} />
+          </Routes>
+        </MemoryRouter>
+      </StyleProvider>
+    )
+    // 任务读取与产物正文读取是两条链式异步 effect：jsdom 调度下 effect 外的
+    // setState 偶发不提交（React 调度竞态）。在 act 内排空微/宏任务强制 flush
+    // 待处理的渲染，保证后续断言确定性。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
+
+  // 正文按 artifactId 区分版本，验证切换预览读取的是对应版本正文。
+  function mockArtifactContent(): void {
+    apiMocks.tasks.readArtifactContent.mockImplementation((_taskId: string, artifactId: string) =>
+      Promise.resolve(
+        artifactId === 'task-generate-markdown-1'
+          ? { text: '# 易填通生成结果\n\nv1 生成正文：第一版提示词产物。', truncated: false }
+          : { text: '# 易填通生成结果\n\nv2 生成正文：第二版提示词产物。', truncated: false }
+      )
+    )
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(generationTask)
+    mockArtifactContent()
+  })
+
+  afterEach(() => cleanup())
+
+  it('渲染 MarkdownPreview 与版本历史，不出现任何填表专属区块', async () => {
+    await renderGenerationResultView()
+
+    // 生成形态主文案与 Markdown 预览。
+    expect(await screen.findByText('生成结果')).toBeInTheDocument()
+    expect(screen.getByText('Markdown 预览')).toBeInTheDocument()
+    expect(screen.getByText(/v2 生成正文：第二版提示词产物/)).toBeInTheDocument()
+    expect(screen.getByText(/2 份来源材料/)).toBeInTheDocument()
+    expect(screen.getByText(/当前结果版本 v2/)).toBeInTheDocument()
+
+    // 版本历史含全部版本产物（旧版本保留可查）。
+    expect(screen.getByText('版本历史')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看版本 v2 生成结果-v2.md' })).toBeInTheDocument()
+
+    // 负向断言：填表专属区块（字段决策/结果指标/校验问题/Excel 导出语义）不得出现。
+    expect(screen.queryByText('结果预览')).not.toBeInTheDocument()
+    expect(screen.queryByText('字段明细')).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: '结果指标' })).not.toBeInTheDocument()
+    expect(screen.queryByText('来源覆盖率')).not.toBeInTheDocument()
+    expect(screen.queryByText('校验问题')).not.toBeInTheDocument()
+    expect(screen.queryByText(/原始模板/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '返回审核并生成新版本' })).not.toBeInTheDocument()
+    // 正文读取只按选中产物调用一次（默认最新版本）。
+    expect(apiMocks.tasks.readArtifactContent).toHaveBeenCalledWith(
+      'task-generate',
+      'task-generate-markdown-2'
+    )
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+  })
+
+  it('truncated=true 时预览区显示截断提示', async () => {
+    apiMocks.tasks.readArtifactContent.mockResolvedValue({
+      text: '截断后的 v2 正文',
+      truncated: true
+    })
+    await renderGenerationResultView()
+
+    expect(await screen.findByText('截断后的 v2 正文')).toBeInTheDocument()
+    expect(screen.getByText(/正文超过读取上限（1MB）/)).toBeInTheDocument()
+    expect(screen.getByText(/导出 \.md 可获得完整文件/)).toBeInTheDocument()
+  })
+
+  it('复制正文经 system.copyText 白名单通道并给出成功反馈；失败时给出错误提示', async () => {
+    const user = userEvent.setup()
+    // 复制走 Main 侧 Electron clipboard（生产构建下 navigator.clipboard 被拒），
+    // 测试断言白名单通道收到完整正文。
+    apiMocks.system.copyText.mockResolvedValue(undefined)
+    await renderGenerationResultView()
+
+    // 正文加载完成前复制按钮禁用：先等正文渲染且按钮可用再触发复制。
+    expect(await screen.findByText(/v2 生成正文：第二版提示词产物/)).toBeInTheDocument()
+    const copyButton = await screen.findByRole('button', { name: '复制正文' })
+    await waitFor(() => expect(copyButton).toBeEnabled())
+    await user.click(copyButton)
+    expect(apiMocks.system.copyText).toHaveBeenCalledWith(
+      expect.stringContaining('v2 生成正文：第二版提示词产物')
+    )
+    expect(await screen.findByText('正文已复制到剪贴板。')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument()
+
+    // 复制失败：错误提示说明原因并引导重试。
+    apiMocks.system.copyText.mockRejectedValueOnce(new Error('clipboard denied'))
+    await user.click(screen.getByRole('button', { name: '已复制' }))
+    expect(await screen.findByText(/复制失败：剪贴板不可用或被拒绝/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制失败，请重试' })).toBeInTheDocument()
+  })
+
+  it('点击旧版本条目切换预览：按其 artifactId 重新读取正文', async () => {
+    await renderGenerationResultView()
+    expect(await screen.findByText(/v2 生成正文/)).toBeInTheDocument()
+
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' }))
+
+    expect(await screen.findByText(/v1 生成正文：第一版提示词产物/)).toBeInTheDocument()
+    expect(apiMocks.tasks.readArtifactContent).toHaveBeenLastCalledWith(
+      'task-generate',
+      'task-generate-markdown-1'
+    )
+    // 导出面板选中随版本历史联动（同一选中 ID）。
+    expect(screen.getByLabelText('导出版本 v1 生成结果-v1.md')).toBeChecked()
+  })
+
+  it('导出 .md 走既有 exportTask 链路并按当前选中版本传参', async () => {
+    apiMocks.tasks.export.mockResolvedValue('export://task-generate-markdown-2')
+    await renderGenerationResultView()
+
+    await userEvent.setup().click(await screen.findByRole('button', { name: '导出 Markdown v2' }))
+    await waitFor(() => {
+      expect(apiMocks.tasks.export).toHaveBeenCalledWith(
+        'task-generate',
+        'task-generate-markdown-2'
+      )
+    })
+    expect(await screen.findByText(/导出完成/)).toBeInTheDocument()
+  })
+
+  it('正文读取失败在预览区给出错误面板，重试后恢复展示', async () => {
+    apiMocks.tasks.readArtifactContent
+      .mockRejectedValueOnce({
+        code: 'TASK_ARTIFACT_READ_FAILED',
+        message: '产物正文文件读取失败，可能已被移动或删除',
+        retryable: true
+      })
+      .mockResolvedValue({ text: '重试后的 v2 正文', truncated: false })
+    await renderGenerationResultView()
+
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('产物正文文件读取失败，可能已被移动或删除')).toBeInTheDocument()
+
+    await userEvent.setup().click(within(alert).getByRole('button', { name: '重试' }))
+    expect(await screen.findByText('重试后的 v2 正文')).toBeInTheDocument()
+  })
+})
+
+// ===== 阶段 4 步骤 9：重新执行入口与终态视图（PRD §5.15）=====
+// 入口门控：仅 completed/failed 两种终态可见；执行中任务走恢复引导分支。
+// 编辑态实现：入口调用 startRerun 后按共享状态路由（draft → /tasks/new?taskId=）
+// 交给创建页既有编辑能力；失败终态与放弃编辑后的 draft 态旧产物仍只读可查。
+describe('重新执行入口与终态视图', () => {
+  // 与生成形态 describe 同源的 v1/v2 markdown 产物：跨版本全量读出（旧版本保留可查）。
+  const markdownArtifacts = [
+    {
+      artifactId: 'task-rerun-markdown-1',
+      artifactType: 'markdown' as const,
+      version: 1,
+      fileName: '生成结果-v1.md',
+      createdAt: '2026-09-02T01:00:00.000Z'
+    },
+    {
+      artifactId: 'task-rerun-markdown-2',
+      artifactType: 'markdown' as const,
+      version: 2,
+      fileName: '生成结果-v2.md',
+      createdAt: '2026-09-02T02:00:00.000Z'
+    }
+  ]
+
+  // 生成任务基础快照：failed / draft 编辑态 / 执行中三个 fixture 共用同一文件集合。
+  function createGenerationSnapshot(overrides: Partial<FillTaskState>): FillTaskState {
+    return {
+      taskId: 'task-rerun',
+      userId: 'user-1',
+      name: '个人小结生成',
+      taskType: 'generate',
+      status: 'completed',
+      prompt: '请汇总两份材料生成个人小结',
+      providerBinding: {
+        providerId: 'mock',
+        modelId: 'direct-mock-v1',
+        adapterVersion: '1.0.0',
+        capabilityVersion: 'direct-context-v1'
+      },
+      sourceFiles: [
+        {
+          id: 'file-resume',
+          taskId: 'task-rerun',
+          role: 'source',
+          sourceId: 'source-1',
+          fileName: '个人简历.docx',
+          extension: '.docx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          sizeBytes: 2048,
+          contentHash: 'hash-resume',
+          status: 'ready'
+        }
+      ],
+      analysisVersion: 2,
+      progress: 100,
+      steps: [],
+      decisions: [],
+      validationIssues: [],
+      artifacts: markdownArtifacts,
+      activities: [],
+      createdAt: '2026-09-02T00:00:00.000Z',
+      updatedAt: '2026-09-02T02:00:00.000Z',
+      ...overrides
+    }
+  }
+
+  async function renderRerunResultView(): Promise<void> {
+    render(
+      <StyleProvider>
+        <MemoryRouter initialEntries={['/tasks/task-rerun/result']}>
+          <Routes>
+            <Route path="/tasks/:taskId/result" element={<TaskResultView />} />
+            {/* startRerun 后按共享状态路由进入创建页编辑态（draft → /tasks/new?taskId=）。 */}
+            <Route path="/tasks/new" element={<p>创建页编辑态</p>} />
+            <Route path="/tasks/:taskId/progress" element={<p>进度页</p>} />
+            <Route path="/tasks" element={<p>任务列表</p>} />
+          </Routes>
+        </MemoryRouter>
+      </StyleProvider>
+    )
+    // 与生成形态 describe 同因：jsdom 下排空微任务，保证链式 effect 的渲染落定。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.readArtifactContent.mockResolvedValue({
+      text: '# 旧版本正文',
+      truncated: false
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('已完成任务提供重新执行入口：点击调用 startRerun 并进入创建页编辑态', async () => {
+    apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'completed' }))
+    apiMocks.tasks.startRerun.mockResolvedValue(
+      // startRerun 语义：completed/failed → draft（编辑态），旧产物保留在快照中。
+      createGenerationSnapshot({ status: 'draft', progress: 0 })
+    )
+    await renderRerunResultView()
+
+    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
+    expect(apiMocks.tasks.startRerun).toHaveBeenCalledWith('task-rerun')
+    // 导航目标为创建页 resume 形态（getTaskRoute 对 draft 的固定映射）。
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+  })
+
+  it('已失败任务同样提供入口，并如实展示失败原因与旧版本产物', async () => {
+    apiMocks.tasks.get.mockResolvedValue(
+      createGenerationSnapshot({
+        status: 'failed',
+        progress: 60,
+        error: {
+          code: 'ANALYSIS_TIMEOUT',
+          message: 'Mock 分析超时，请重试',
+          retryable: true
+        }
+      })
+    )
+    await renderRerunResultView()
+
+    expect(await screen.findByRole('button', { name: '重新执行' })).toBeInTheDocument()
+    // 失败终态如实展示任务级失败原因（§13：说明原因与下一步）。
+    expect(screen.getByText('Mock 分析超时，请重试')).toBeInTheDocument()
+    // 旧产物仍只读可查：版本历史含 v1/v2，正文可读（旧版本原样保留）。
+    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看版本 v2 生成结果-v2.md' })).toBeInTheDocument()
+    expect(await screen.findByText('# 旧版本正文')).toBeInTheDocument()
+    expect(apiMocks.tasks.readArtifactContent).toHaveBeenCalledWith(
+      'task-rerun',
+      'task-rerun-markdown-2'
+    )
+  })
+
+  it('执行中任务不出现重新执行入口：维持恢复引导分支', async () => {
+    apiMocks.tasks.get.mockResolvedValue(
+      createGenerationSnapshot({ status: 'analyzing', progress: 40, artifacts: [] })
+    )
+    await renderRerunResultView()
+
+    expect(await screen.findByText('任务尚未完成，请恢复到当前处理步骤。')).toBeInTheDocument()
+    // 门控负向断言：执行中（analyzing）任务没有重新执行入口。
+    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+  })
+
+  it('startRerun 失败时错误面板重试分发回重新执行本身，成功后进入编辑态', async () => {
+    apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'failed' }))
+    apiMocks.tasks.startRerun
+      .mockRejectedValueOnce({
+        code: 'TASK_NOT_RERUNNABLE',
+        message: '只有已完成或失败的任务可以重新执行',
+        retryable: true
+      })
+      .mockResolvedValueOnce(createGenerationSnapshot({ status: 'draft', progress: 0 }))
+    await renderRerunResultView()
+
+    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('只有已完成或失败的任务可以重新执行')).toBeInTheDocument()
+
+    // 重试必须回到 startRerun 操作本身，不得误触导出或返回审核。
+    await userEvent.setup().click(within(alert).getByRole('button', { name: '重试' }))
+    expect(apiMocks.tasks.startRerun).toHaveBeenCalledTimes(2)
+    expect(apiMocks.tasks.export).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+  })
+
+  it('放弃编辑回到结果页（draft + 历史产物）：旧版本仍可查，可继续编辑', async () => {
+    // startRerun 后任务处于 draft 编辑态且产物保留：创建页"放弃编辑"导航回本页。
+    apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'draft', progress: 0 }))
+    await renderRerunResultView()
+
+    expect(await screen.findByText('重新执行编辑中')).toBeInTheDocument()
+    // 旧版本产物只读可查：版本历史与正文均来自保留的历史产物。
+    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
+    expect(await screen.findByText('# 旧版本正文')).toBeInTheDocument()
+
+    // "继续编辑"按共享状态路由回到创建页编辑态，不触发任何状态变更请求。
+    await userEvent.setup().click(screen.getByRole('button', { name: '继续编辑' }))
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+  })
+})
+
+// ===== 阶段 4 步骤 10：结果页来源文件区与删除韧性（PRD §5.15 / §13）=====
+// 结果页只读消费统一来源行（SourceFileRow）：资料库回链徽标、已删条目提示条、
+// 副本缺失错误行三态按 tasks.get 快照注入断言；无来源文件时整块不渲染。
+describe('结果页来源文件区与删除韧性', () => {
+  // 三态来源文件：正常回链 / 条目已删 / 副本缺失（与创建页测试同口径的虚构演示数据）。
+  const resilientSourceFiles = [
+    {
+      id: 'file-resume-linked',
+      taskId: 'task-resilient',
+      role: 'source' as const,
+      sourceId: 'source-linked',
+      libraryOrigin: { entryId: 'library-entry-live', entryName: '本科成绩单', deleted: false },
+      fileName: '本科成绩单.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 348_160,
+      contentHash: 'sha256-demo-linked',
+      status: 'ready' as const
+    },
+    {
+      id: 'file-resume-deleted',
+      taskId: 'task-resilient',
+      role: 'source' as const,
+      sourceId: 'source-deleted',
+      libraryOrigin: { entryId: 'library-entry-gone', entryName: '获奖证书', deleted: true },
+      fileName: '获奖证书.jpg',
+      extension: '.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 1_204_736,
+      contentHash: 'sha256-demo-deleted',
+      status: 'ready' as const
+    },
+    {
+      id: 'file-resume-missing',
+      taskId: 'task-resilient',
+      role: 'source' as const,
+      sourceId: 'source-missing',
+      libraryOrigin: { entryId: 'library-entry-missing', entryName: '实习证明', deleted: false },
+      fileName: '实习证明.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 24_576,
+      contentHash: 'sha256-demo-missing',
+      status: 'failed' as const,
+      error: {
+        code: 'FILE_MISSING',
+        message: '任务文件副本缺失，请移除后重新选择文件',
+        retryable: false
+      }
+    }
+  ]
+
+  const resilientGenerationTask: FillTaskState = {
+    taskId: 'task-resilient',
+    userId: 'user-1',
+    name: '个人小结生成',
+    taskType: 'generate',
+    status: 'completed',
+    prompt: '请汇总材料生成个人小结',
+    providerBinding: {
+      providerId: 'mock',
+      modelId: 'direct-mock-v1',
+      adapterVersion: '1.0.0',
+      capabilityVersion: 'direct-context-v1'
+    },
+    sourceFiles: resilientSourceFiles,
+    progress: 100,
+    steps: [],
+    decisions: [],
+    validationIssues: [],
+    artifacts: [
+      {
+        artifactId: 'task-resilient-markdown-1',
+        artifactType: 'markdown',
+        version: 1,
+        fileName: '生成结果-v1.md',
+        createdAt: '2026-09-02T01:00:00.000Z'
+      }
+    ],
+    createdAt: '2026-09-02T00:00:00.000Z',
+    updatedAt: '2026-09-02T01:00:00.000Z'
+  }
+
+  async function renderResilientResultView(): Promise<void> {
+    render(
+      <StyleProvider>
+        <MemoryRouter initialEntries={['/tasks/task-resilient/result']}>
+          <Routes>
+            <Route path="/tasks/:taskId/result" element={<TaskResultView />} />
+            <Route path="/tasks" element={<p>任务列表</p>} />
+            {/* 声明式断言目标：来源行回链徽标应把用户带到资料条目详情页。 */}
+            <Route path="/library/:entryId" element={<p>资料条目详情页</p>} />
+          </Routes>
+        </MemoryRouter>
+      </StyleProvider>
+    )
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(resilientGenerationTask)
+    apiMocks.tasks.readArtifactContent.mockResolvedValue({
+      text: '# 生成正文',
+      truncated: false
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('来源文件区只读展示三态：回链徽标可跳转、已删提示无跳转、缺失行有错误态', async () => {
+    await renderResilientResultView()
+
+    // 文件区块标题与三行来源文件齐备。
+    expect(await screen.findByRole('heading', { name: '来源材料' })).toBeInTheDocument()
+    expect(screen.getByText('本科成绩单.pdf')).toBeInTheDocument()
+    expect(screen.getByText('获奖证书.jpg')).toBeInTheDocument()
+    expect(screen.getByText('实习证明.docx')).toBeInTheDocument()
+    // 只读消费：不渲染任何移除按钮。
+    expect(screen.queryByRole('button', { name: /移除来源材料/ })).not.toBeInTheDocument()
+
+    // 已删提示条逐字对齐 §13，且该行没有回链徽标。
+    expect(
+      screen.getByText('该文件的原资料库条目已删除，任务中的副本不受影响。')
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /来自资料库 获奖证书/ })).not.toBeInTheDocument()
+
+    // 副本缺失错误行：错误信息 + 引导文案就地呈现，页面其余区域正常。
+    expect(screen.getByRole('alert')).toHaveTextContent('任务文件副本缺失，请移除后重新选择文件')
+    expect(screen.getByText('请移除后重新选择文件。')).toBeInTheDocument()
+
+    // 回链徽标点击经应用内导航进入条目详情页。
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: '来自资料库 本科成绩单，查看条目详情' }))
+    expect(await screen.findByText('资料条目详情页')).toBeInTheDocument()
+  })
+
+  it('无来源文件的历史快照不渲染来源文件区', async () => {
+    apiMocks.tasks.get.mockResolvedValue({ ...resilientGenerationTask, sourceFiles: undefined })
+    await renderResilientResultView()
+
+    expect(await screen.findByText('生成结果')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '来源材料' })).not.toBeInTheDocument()
   })
 })

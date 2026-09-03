@@ -85,7 +85,7 @@ describe('Main IPC 严格边界', () => {
 
   it('输入 Schema 拒绝任意路径和额外字段，且校验失败不执行 Service', async () => {
     login()
-    const draft = core.createTaskDraft({ name: '边界测试任务' })
+    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '边界测试任务' })
     const setTargetSpy = vi.spyOn(core, 'setTargetFile')
     registerIpcHandlers(services)
 
@@ -99,9 +99,34 @@ describe('Main IPC 严格边界', () => {
     })
   })
 
+  it('阶段 4 三个新 Channel 完成边界校验并接线到服务层', async () => {
+    login()
+    registerIpcHandlers(services)
+
+    // 提示词超长在 IPC 边界被拒（Zod 上限 4000），不进入服务层
+    const promptHandler = electronMocks.handlers.get(IPC_CHANNELS.tasks.updatePrompt)
+    const rejected = await promptHandler?.({}, { taskId: 'task-x', prompt: '长'.repeat(4001) })
+    expect(rejected).toMatchObject({ ok: false })
+
+    // startRerun 入参走 taskId 校验：非法入参拒绝
+    const rerunHandler = electronMocks.handlers.get(IPC_CHANNELS.tasks.startRerun)
+    const rerunRejected = await rerunHandler?.({}, {})
+    expect(rerunRejected).toMatchObject({ ok: false })
+
+    // readArtifactContent 入参非法（缺 artifactId）拒绝；合法路径错误信封来自服务层
+    const contentHandler = electronMocks.handlers.get(IPC_CHANNELS.tasks.readArtifactContent)
+    const contentRejected = await contentHandler?.({}, { taskId: 'task-x' })
+    expect(contentRejected).toMatchObject({ ok: false })
+    const notFound = await contentHandler?.({}, { taskId: 'task-x', artifactId: 'nope' })
+    expect(notFound).toMatchObject({
+      ok: false,
+      error: { code: 'TASK_NOT_FOUND', retryable: false }
+    })
+  })
+
   it('未完成任务导出在 Service 层被拒，错误统一信封', async () => {
     login()
-    const draft = core.createTaskDraft({ name: '导出边界任务' })
+    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '导出边界任务' })
     registerIpcHandlers(services)
     const handler = electronMocks.handlers.get(IPC_CHANNELS.tasks.export)
     const result = await handler?.(
@@ -166,7 +191,7 @@ describe('Main IPC 严格边界', () => {
   it('任务 list 接受筛选分页入参返回分页信封，非法分页在边界被拒', async () => {
     login()
     for (let index = 0; index < 3; index += 1) {
-      core.createTaskDraft({ name: `分页边界任务 ${index + 1}` })
+      core.createTaskDraft({ taskType: 'form_fill', name: `分页边界任务 ${index + 1}` })
     }
     registerIpcHandlers(services)
 
@@ -206,7 +231,7 @@ describe('Main IPC 严格边界', () => {
   // 阶段 2.5 步骤 3：资料库来源 Channel 与 Handler 对应、双向 Zod 在边界生效。
   it('从资料库加入来源材料：空 entryIds 在边界被拒，合法入参转发 Service', async () => {
     login()
-    const draft = core.createTaskDraft({ name: '资料库边界任务' })
+    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '资料库边界任务' })
     const addFromLibrarySpy = vi.spyOn(core, 'addSourceFilesFromLibrary')
     registerIpcHandlers(services)
 

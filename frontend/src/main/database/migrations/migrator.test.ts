@@ -41,6 +41,23 @@ function makeFailingMigration(): Migration {
   }
 }
 
+/** 版本 1 夹具：父表 + 级联子表（模拟 fill_task 与其子表的外键形态）。 */
+const parentChildMigration: Migration = {
+  version: 1,
+  name: 'parent-child',
+  up: (db) => {
+    db.exec('CREATE TABLE parent (id TEXT PRIMARY KEY)')
+    db.exec(`
+      CREATE TABLE child (
+        id        TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL REFERENCES parent(id) ON DELETE CASCADE
+      )
+    `)
+    db.exec("INSERT INTO parent VALUES ('p-1')")
+    db.exec("INSERT INTO child VALUES ('c-1', 'p-1')")
+  }
+}
+
 describe('runMigrations 迁移执行', () => {
   it('空库迁移到 v1：业务表齐全且 schema_version 登记', () => {
     const db = new Database(':memory:')
@@ -142,6 +159,62 @@ describe('runMigrations 迁移执行', () => {
     // 主库文件字节与失败迁移前完全一致（WAL 回滚未触碰主文件）。
     const bytesAfter = readFileSync(dbPath)
     expect(bytesAfter.equals(bytesBefore)).toBe(true)
+  })
+
+  it('外键窗口内重建父表不级联清空子表，结束后恢复外键强制', () => {
+    const db = new Database(':memory:')
+    try {
+      // 与生产一致：连接先开启外键，再执行迁移。
+      db.pragma('foreign_keys = ON')
+      runMigrations(db, [parentChildMigration])
+
+      let foreignKeysDuringUp = -1
+      const rebuildParent: Migration = {
+        version: 2,
+        name: 'rebuild-parent',
+        up: (connection) => {
+          // 记录迁移执行期间的外键状态：读取在事务内有效（设置才是空操作）。
+          foreignKeysDuringUp = connection.pragma('foreign_keys', { simple: true }) as number
+          // 002 同款"建新表 → 回填 → DROP → 改名"重建：外键开启时 DROP 父表会
+          // 级联清空 child，本迁移能成功执行且子表数据保留即证明窗口生效。
+          connection.exec('CREATE TABLE parent_v2 (id TEXT PRIMARY KEY, extra TEXT)')
+          connection.exec('INSERT INTO parent_v2 (id) SELECT id FROM parent')
+          connection.exec('DROP TABLE parent')
+          connection.exec('ALTER TABLE parent_v2 RENAME TO parent')
+        }
+      }
+      runMigrations(db, [parentChildMigration, rebuildParent])
+
+      expect(foreignKeysDuringUp).toBe(0)
+      const childCount = db.prepare('SELECT COUNT(*) AS count FROM child').get() as {
+        count: number
+      }
+      expect(childCount.count).toBe(1)
+
+      // 结束后恢复调用前的开启状态，且级联删除重新生效（外键关系重新绑定新表）。
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
+      db.prepare("DELETE FROM parent WHERE id = 'p-1'").run()
+      const cascaded = db.prepare('SELECT COUNT(*) AS count FROM child').get() as {
+        count: number
+      }
+      expect(cascaded.count).toBe(0)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('迁移失败后外键设置同样恢复为进入窗口前的原值', () => {
+    const db = new Database(':memory:')
+    try {
+      db.pragma('foreign_keys = ON')
+      runMigrations(db, [initialSchemaMigration])
+      expect(() => runMigrations(db, [initialSchemaMigration, makeFailingMigration()])).toThrow(
+        '模拟迁移中途失败'
+      )
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
+    } finally {
+      db.close()
+    }
   })
 })
 

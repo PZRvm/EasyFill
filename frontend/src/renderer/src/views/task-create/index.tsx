@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CircleAlert,
   CircleHelp,
+  ClipboardEdit,
   Clock3,
   FilePlus2,
   FileSpreadsheet,
@@ -13,32 +14,27 @@ import {
   LoaderCircle,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   type LucideIcon
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type { ContextBudgetStatus, TaskFile, TaskFileStatus } from '@shared/contracts/task'
+import type {
+  ContextBudgetStatus,
+  TaskFile,
+  TaskFileStatus,
+  TaskType
+} from '@shared/contracts/task'
 import { useAppShellContext } from '../../app/app-shell-context'
 import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
+import { fileStatusIcons, fileStatusLabels } from '../../components/SourceFileRow/file-status'
 import { TextField } from '../../components/TextField/TextField'
 import { useTaskDraft } from '../../features/task-create/use-task-draft'
 import { LibrarySourcePicker } from './components/LibrarySourcePicker'
-
-const fileStatusLabels: Record<TaskFileStatus, string> = {
-  pending: '等待读取',
-  reading: '读取中',
-  ready: '准备完成',
-  failed: '读取失败'
-}
-
-const fileStatusIcons: Record<TaskFileStatus, LucideIcon> = {
-  pending: Clock3,
-  reading: LoaderCircle,
-  ready: CheckCircle2,
-  failed: CircleAlert
-}
+import { PromptField } from './components/PromptField'
+import { SourceFileRow } from '../../components/SourceFileRow/SourceFileRow'
 
 const budgetStatusLabels: Record<ContextBudgetStatus, string> = {
   checking: '正在检查容量',
@@ -54,6 +50,28 @@ const budgetStatusIcons: Record<ContextBudgetStatus, LucideIcon> = {
   unknown: CircleHelp
 }
 
+// 任务类型二选一【阶段 4】：创建后不可更改；生成任务无目标表，不新增路由，
+// 由 taskType 驱动本页条件渲染（frontend-structure §6.1）。
+const taskTypeOptions: ReadonlyArray<{
+  value: TaskType
+  label: string
+  caption: string
+  icon: LucideIcon
+}> = [
+  {
+    value: 'form_fill',
+    label: '填表任务',
+    caption: '一张目标表 + 多份来源材料',
+    icon: ClipboardEdit
+  },
+  {
+    value: 'generate',
+    label: '生成任务',
+    caption: '多份来源文件 + 必填提示词',
+    icon: Sparkles
+  }
+]
+
 const Wrapper = styled.div`
   max-width: 1080px;
   min-width: 0;
@@ -61,13 +79,23 @@ const Wrapper = styled.div`
   gap: ${({ theme }) => theme.spacing.lg};
   margin: 0 auto;
 
+  /* 页头双栏：左侧返回入口与标题纵向堆叠，右侧草稿保存状态常驻对齐标题行。 */
   .task-create__topline {
-    display: flex;
-    align-items: flex-start;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
     gap: ${({ theme }) => theme.spacing.lg};
   }
 
+  .task-create__header-main {
+    min-width: 0;
+    display: grid;
+    gap: ${({ theme }) => theme.spacing.sm};
+    align-content: start;
+  }
+
   .task-create__back {
+    justify-self: start;
     min-height: 36px;
     flex: 0 0 auto;
     display: inline-flex;
@@ -104,7 +132,6 @@ const Wrapper = styled.div`
 
   .task-create__title,
   .task-create__description,
-  .task-create__mock-note,
   .task-create__section-title,
   .task-create__section-note,
   .task-create__file-name,
@@ -134,13 +161,14 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
-  .task-create__mock-note {
+  /* 工作台桌脚：Mock 边界说明退到桌面最底部，caption 级弱化常驻。 */
+  .task-create__desk-foot {
     display: flex;
     align-items: center;
     gap: ${({ theme }) => theme.spacing.sm};
-    padding: ${({ theme }) => theme.spacing.sm} ${({ theme }) => theme.spacing.md};
+    padding: ${({ theme }) => theme.spacing.sm} ${({ theme }) => theme.spacing.xl};
     color: ${({ theme }) => theme.colors.text.secondary};
-    border-radius: ${({ theme }) => theme.radii.sm};
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
     background: ${({ theme }) => theme.colors.surface.default};
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
@@ -154,17 +182,105 @@ const Wrapper = styled.div`
     background: ${({ theme }) => theme.colors.surface.raised};
   }
 
-  .task-create__identity {
+  /* 任务类型二选一【阶段 4】：原生 radio 组（fieldset 包裹保证语义与键盘可达），
+     外观做成分段控件；草稿建立后 fieldset 整体禁用（类型落库后不可更改）。
+     legend 行与选项区间距用 lg——label 行需要独立的下呼吸，12px 仍显贴近。 */
+  .task-create__type-fieldset {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: end;
     gap: ${({ theme }) => theme.spacing.lg};
-    padding: ${({ theme }) => theme.spacing.lg} ${({ theme }) => theme.spacing.xl};
-    border-bottom: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    min-width: 0;
+    padding: 0;
+    border: 0;
   }
 
-  .task-create__identity-copy {
+  .task-create__type-legend {
+    margin-bottom: ${({ theme }) => theme.spacing.sm};
+    padding: 0;
+    color: ${({ theme }) => theme.colors.text.primary};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-create__type-hint {
+    margin-left: ${({ theme }) => theme.spacing.sm};
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    font-weight: ${({ theme }) => theme.typography.weightRegular};
+  }
+
+  /* 通栏两列分段控件：窄窗（900×670）下每项仍有整行宽度，说明文字不再
+     被压成竖条；与步骤列内其余通栏控件（输入框、文件卡）共享同一节奏。 */
+  .task-create__type-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: ${({ theme }) => theme.spacing.xs};
+    padding: ${({ theme }) => theme.spacing.xs};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.sm};
+    background: ${({ theme }) => theme.colors.surface.default};
+  }
+
+  .task-create__type-option {
+    display: inline-flex;
+    align-items: center;
+    gap: ${({ theme }) => theme.spacing.sm};
+    padding: ${({ theme }) => theme.spacing.xs} ${({ theme }) => theme.spacing.md};
+    color: ${({ theme }) => theme.colors.text.secondary};
+    border-radius: ${({ theme }) => theme.radii.sm};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    cursor: pointer;
+    transition:
+      color ${({ theme }) => theme.motion.fast},
+      background ${({ theme }) => theme.motion.fast};
+  }
+
+  /* 选中项以语义修饰类表达（AGENTS 规则：不用 styled props 隐藏业务条件）。
+     选中语言与全局导航一致：浅蓝底 + 学院深蓝字，双通道（色 + radio 圆点）。 */
+  .task-create__type-option--active {
+    color: ${({ theme }) => theme.colors.action.primary};
+    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-create__type-option:focus-within {
+    outline: none;
+    box-shadow: ${({ theme }) => theme.shadows.focus};
+  }
+
+  .task-create__type-fieldset:disabled .task-create__type-option {
+    color: ${({ theme }) => theme.colors.text.disabled};
+    cursor: default;
+  }
+
+  /* 锁定态仍保留浅蓝底以便回看已选类型，文字降为次要灰表示不可更改。 */
+  .task-create__type-fieldset:disabled .task-create__type-option--active {
+    color: ${({ theme }) => theme.colors.text.secondary};
+    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
+  }
+
+  .task-create__type-radio {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex: 0 0 auto;
+    accent-color: ${({ theme }) => theme.colors.action.primary};
+  }
+
+  .task-create__type-icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+  }
+
+  .task-create__type-copy {
+    display: grid;
     min-width: 0;
+  }
+
+  .task-create__type-caption {
+    margin-top: 2px;
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    font-weight: ${({ theme }) => theme.typography.weightRegular};
   }
 
   .task-create__draft-state {
@@ -191,23 +307,69 @@ const Wrapper = styled.div`
     grid-template-columns: minmax(0, 1fr) minmax(248px, 0.62fr);
   }
 
-  .task-create__files {
+  /* 五步收集列容器：gap 归零，步骤间距与分隔线全部由步骤自身承担。
+     序号用 CSS 计数器按实际渲染序派生：生成任务不渲染目标工作簿一步时，
+     后续步骤自动重排为 1、2、3、4，不会出现硬编码序号的断档。 */
+  .task-create__steps {
     min-width: 0;
     display: grid;
     align-content: start;
-    gap: ${({ theme }) => theme.spacing.lg};
     padding: ${({ theme }) => theme.spacing.xl};
+    counter-reset: task-create-step;
   }
 
-  .task-create__file-group {
+  .task-create__step {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: ${({ theme }) => theme.spacing.sm};
+    counter-increment: task-create-step;
+  }
+
+  /* 五步收集列：步骤间以一张薄雾线分隔，线上下方各留 16px 呼吸位
+     （容器 gap 归零，间距全部由步骤自身 padding 承担，节奏单一可预期）；
+     最后一步不加底距，避免在列尾堆出多余空白。 */
+  .task-create__step:not(:last-child) {
+    padding-bottom: ${({ theme }) => theme.spacing.lg};
+  }
+
+  .task-create__step + .task-create__step {
+    padding-top: ${({ theme }) => theme.spacing.lg};
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
+  }
+
+  /* 步骤序号：20px 方位块（办公用品几何），数字由计数器注入（承载真实填答
+     次序而非装饰；span 为空壳并 aria-hidden，屏幕阅读器按 DOM 序感知顺序）。 */
+  .task-create__step-no {
+    width: 20px;
+    height: 20px;
+    display: grid;
+    place-items: center;
+    margin-top: 1px;
+    color: ${({ theme }) => theme.colors.text.secondary};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.sm};
+    background: ${({ theme }) => theme.colors.surface.default};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+    font-variant-numeric: tabular-nums;
+  }
+
+  .task-create__step-no::before {
+    content: counter(task-create-step);
+  }
+
+  .task-create__step-body {
     min-width: 0;
     display: grid;
     gap: ${({ theme }) => theme.spacing.md};
+    align-content: start;
   }
 
-  .task-create__file-group + .task-create__file-group {
-    padding-top: ${({ theme }) => theme.spacing.lg};
-    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
+  /* 名称一步收窄：80 字上限的短文本不需要整列宽度，收窄后输入框视觉
+     重心与内容密度匹配（高效紧凑的工具感），其余步骤保持通栏。 */
+  .task-create__step-body--name {
+    max-width: 480px;
   }
 
   .task-create__section-head {
@@ -215,7 +377,7 @@ const Wrapper = styled.div`
     flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
-    gap: ${({ theme }) => theme.spacing.md};
+    gap: ${({ theme }) => theme.spacing.lg};
   }
 
   .task-create__section-copy {
@@ -224,7 +386,7 @@ const Wrapper = styled.div`
 
   .task-create__section-title {
     color: ${({ theme }) => theme.colors.text.primary};
-    font-size: ${({ theme }) => theme.typography.sizeLg};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
     line-height: ${({ theme }) => theme.typography.lineHeightCompact};
   }
@@ -437,16 +599,22 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
-  .task-create__file-controls {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: ${({ theme }) => theme.spacing.md};
+  /* 准备与检查动作块（容量栏顶）：通栏次级按钮 + 居中门禁文字。 */
+  .task-create__prepare {
+    display: grid;
+    gap: ${({ theme }) => theme.spacing.xs};
+    padding-bottom: ${({ theme }) => theme.spacing.lg};
+    border-bottom: 1px solid ${({ theme }) => theme.colors.border.subtle};
+  }
+
+  .task-create__prepare .button__control {
+    width: 100%;
   }
 
   .task-create__file-gate {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
+    text-align: center;
   }
 
   .task-create__capacity {
@@ -480,25 +648,63 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
+  /* 预算条按构成分三段（输入 / 输出预留 / 安全余量），同一学院蓝以
+     透明度阶梯区分；契约保证三段之和恒等于预计总量，拼条不撒谎。 */
   .task-create__budget-track {
     width: 100%;
     height: 10px;
+    display: flex;
+    gap: 2px;
     overflow: hidden;
     border-radius: ${({ theme }) => theme.radii.sm};
     background: ${({ theme }) => theme.colors.border.subtle};
   }
 
-  .task-create__budget-fill {
-    width: 100%;
+  .task-create__budget-segment {
+    flex: 0 0 auto;
     height: 100%;
-    border-radius: inherit;
+    width: calc(var(--segment-ratio, 0) * 100%);
     background: ${({ theme }) => theme.colors.action.primary};
-    transform-origin: left center;
-    transform: scaleX(var(--budget-ratio, 0));
   }
 
-  .task-create__budget-fill--exceeded {
+  .task-create__budget-segment--output {
+    opacity: 0.55;
+  }
+
+  .task-create__budget-segment--margin {
+    opacity: 0.25;
+  }
+
+  /* 超限时输入与输出两段转警示红：这两段是真实用量，安全余量保持浅色。 */
+  .task-create__budget-track--exceeded .task-create__budget-segment--input,
+  .task-create__budget-track--exceeded .task-create__budget-segment--output {
     background: ${({ theme }) => theme.colors.action.danger};
+    opacity: 1;
+  }
+
+  /* 清单标签前的构成圆点：与进度条三段同色同序，条 ↔ 表互为图例。 */
+  .task-create__budget-label {
+    display: flex;
+    align-items: center;
+    gap: ${({ theme }) => theme.spacing.sm};
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+  }
+
+  .task-create__budget-dot {
+    width: 8px;
+    height: 8px;
+    flex: 0 0 auto;
+    border-radius: 9999px;
+    background: ${({ theme }) => theme.colors.action.primary};
+  }
+
+  .task-create__budget-dot--output {
+    opacity: 0.55;
+  }
+
+  .task-create__budget-dot--margin {
+    opacity: 0.25;
   }
 
   .task-create__budget-list {
@@ -514,11 +720,6 @@ const Wrapper = styled.div`
     gap: ${({ theme }) => theme.spacing.sm};
     padding-bottom: ${({ theme }) => theme.spacing.sm};
     border-bottom: 1px solid ${({ theme }) => theme.colors.border.subtle};
-  }
-
-  .task-create__budget-label {
-    color: ${({ theme }) => theme.colors.text.secondary};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
   .task-create__budget-value {
@@ -576,10 +777,12 @@ const Wrapper = styled.div`
   }
 
   /* 主操作簇吸附在滚动视口底部：900×670 矮窗下“开始完整分析”始终可定位；
-     列底锚定由 aside 的 space-between 承担，避免 auto margin 清零 sticky 吸附量。 */
+     sticky 以 bottom:0 吸附（app-shell__main 小窗变体 padding-bottom 为 0，
+     负偏移会让提示行悬出视口被裁切）；列底锚定由 aside 的 space-between
+     与负外边距出血承担，滚到底时仍与桌脚边缘贴合。 */
   .task-create__capacity-footer {
     position: sticky;
-    bottom: calc(-1 * ${({ theme }) => theme.spacing.xl});
+    bottom: 0;
     display: grid;
     gap: ${({ theme }) => theme.spacing.md};
     margin-right: calc(-1 * ${({ theme }) => theme.spacing.xl});
@@ -635,6 +838,12 @@ function formatFileSize(sizeBytes: number): string {
 
 function formatUnits(value: number | undefined): string {
   return value === undefined ? '待估算' : `${value.toLocaleString('zh-CN')} 单位`
+}
+
+/* 预算分段比例：单段构成占 Provider 上限的比例，封顶 1；
+   三段之和恰为预计总量（契约强校验），溢出部分由轨道 overflow 裁切。 */
+function budgetSegmentRatio(value: number, providerLimit: number): number {
+  return Math.min(1, value / Math.max(1, providerLimit))
 }
 
 function FileStatus({ status }: { status: TaskFileStatus }): React.JSX.Element {
@@ -734,6 +943,12 @@ export function TaskCreateView(): React.JSX.Element {
     name,
     updateName,
     nameError,
+    isRerunEditing,
+    taskType,
+    updateTaskType,
+    prompt,
+    updatePrompt,
+    promptError,
     task,
     targetFile,
     sourceFiles,
@@ -748,63 +963,111 @@ export function TaskCreateView(): React.JSX.Element {
     handleAddSourcesFromLibrary,
     handleRemoveFile,
     handlePrepareAndCheck,
-    handleAnalyze,
+    handleStart,
     retryAction
   } = useTaskDraft()
+
+  // 生成任务条件渲染开关【阶段 4】：无目标表区块、提示词必填、主按钮走生成链路。
+  const isGenerate = taskType === 'generate'
+  // 类型只在草稿建立前可切换：createDraft 落库后不可更改（契约约束）。
+  const typeLocked = Boolean(task)
 
   const allFiles = useMemo(
     () => [targetFile, ...sourceFiles].filter((file): file is TaskFile => Boolean(file)),
     [sourceFiles, targetFile]
   )
-  const allFilesReady =
-    Boolean(targetFile) &&
-    sourceFiles.length > 0 &&
-    allFiles.every((file) => file.status === 'ready')
+  // 就绪口径按类型分叉：填表需要目标表 + 全部来源就绪；生成只要来源 ≥1 且全部就绪。
+  const allFilesReady = isGenerate
+    ? sourceFiles.length > 0 && sourceFiles.every((file) => file.status === 'ready')
+    : Boolean(targetFile) &&
+      sourceFiles.length > 0 &&
+      allFiles.every((file) => file.status === 'ready')
   const capacityStatus: ContextBudgetStatus =
     busyAction === 'capacity' ? 'checking' : (budget?.status ?? 'unknown')
-  const canAnalyze =
+  // 主按钮门控：填表任务保持既有口径（提示词选填不参与）；生成任务额外要求
+  // 提示词非空（trim）——来源 ≥1 已含在 allFilesReady 中。
+  const canSubmit =
     aiTaskAvailable &&
     task?.status === 'checking_context' &&
     allFilesReady &&
     capacityStatus === 'fits' &&
     privacyConfirmed &&
+    (!isGenerate || Boolean(prompt.trim())) &&
     !busyAction
   const providerId = budget?.providerId ?? task?.providerBinding.providerId ?? provider?.providerId
   const modelId = budget?.modelId ?? task?.providerBinding.modelId ?? provider?.modelId
 
-  const gateMessage = !targetFile
-    ? '先选择一张非空 .xlsx 目标表'
-    : sourceFiles.length === 0
+  // 门禁提示：首道门按类型分叉（生成 = 必填提示词，填表 = 目标表），其余门禁
+  // （来源数量 → 就绪 → 容量 → 隐私 → Provider）两种类型共享同一条链，
+  // 仅"全部文件准备完成"一句按类型切换动词，避免双链文案漂移。
+  const firstGateMessage = isGenerate
+    ? !prompt.trim()
+      ? '先填写任务提示词，告诉 AI 要生成什么'
+      : null
+    : !targetFile
+      ? '先选择一张非空 .xlsx 目标表'
+      : null
+  const gateMessage =
+    firstGateMessage ??
+    (sourceFiles.length === 0
       ? '至少加入一份来源材料'
       : !allFilesReady
-        ? '全部文件准备完成后才能分析'
+        ? isGenerate
+          ? '全部文件准备完成后才能生成'
+          : '全部文件准备完成后才能分析'
         : capacityStatus !== 'fits'
           ? '上下文容量必须检查通过'
           : !privacyConfirmed
             ? '请确认完整发送范围'
             : !aiTaskAvailable
               ? '当前 Provider 不可用，请稍后重试'
-              : '全部门禁已通过'
+              : '全部门禁已通过')
 
   return (
     <Wrapper>
+      {/* 页头双栏：左侧返回入口与标题纵向堆叠，右侧常驻草稿保存状态。 */}
       <div className="task-create__topline">
-        <button className="task-create__back" type="button" onClick={() => navigate('/tasks')}>
-          <ArrowLeft size={16} strokeWidth={2.1} aria-hidden="true" />
-          返回任务列表
-        </button>
-        <header className="task-create__heading">
-          <h1 className="task-create__title">新建填表任务</h1>
-          <p className="task-create__description">
-            把一张目标表和全部来源材料放到同一个上下文中；容量不通过时，整批分析不会开始。
-          </p>
-        </header>
+        <div className="task-create__header-main">
+          {/* 重新执行编辑态【阶段 4 步骤 9】的返回动作是"放弃编辑"：startRerun 不删除
+              旧版本与产物，导航回结果页仍可查看历史结果；普通新建/草稿恢复仍返回列表。 */}
+          <button
+            className="task-create__back"
+            type="button"
+            onClick={() =>
+              navigate(
+                isRerunEditing && task
+                  ? `/tasks/${encodeURIComponent(task.taskId)}/result`
+                  : '/tasks'
+              )
+            }
+          >
+            <ArrowLeft size={16} strokeWidth={2.1} aria-hidden="true" />
+            {isRerunEditing ? '放弃编辑' : '返回任务列表'}
+          </button>
+          <header className="task-create__heading">
+            <h1 className="task-create__title">
+              {isRerunEditing ? '重新执行任务' : isGenerate ? '新建生成任务' : '新建填表任务'}
+            </h1>
+            <p className="task-create__description">
+              {isRerunEditing
+                ? '可移除或新增来源文件、修改任务提示词；保存并重新执行后会完整重跑并生成新版本，旧版本与产物保留可查。'
+                : isGenerate
+                  ? '用任务提示词告诉 AI 如何处理全部来源材料；容量不通过时，整批生成不会开始。'
+                  : '把一张目标表和全部来源材料放到同一个上下文中；容量不通过时，整批分析不会开始。'}
+            </p>
+          </header>
+        </div>
+        <span
+          className={`task-create__draft-state${task ? ' task-create__draft-state--saved' : ''}`}
+        >
+          {task ? (
+            <CheckCircle2 size={15} strokeWidth={2.2} aria-hidden="true" />
+          ) : (
+            <Clock3 size={15} strokeWidth={2.2} aria-hidden="true" />
+          )}
+          {task ? '草稿已保存' : '尚未建立草稿'}
+        </span>
       </div>
-
-      <p className="task-create__mock-note">
-        <CircleHelp size={15} strokeWidth={2.1} aria-hidden="true" />
-        阶段 1 Mock 使用确定性演示元数据验证流程，不代表已经读取或上传真实文件内容。
-      </p>
 
       {scopedError?.scope === 'resume' ? (
         <div className="task-create__error">
@@ -813,149 +1076,226 @@ export function TaskCreateView(): React.JSX.Element {
       ) : null}
 
       <main className="task-create__desk" aria-busy={Boolean(busyAction)}>
-        <section className="task-create__identity" aria-label="任务名称与草稿状态">
-          <div className="task-create__identity-copy">
-            <TextField
-              id="task-name"
-              label="任务名称"
-              placeholder="例如：2026 年奖学金申请"
-              value={name}
-              error={nameError}
-              description={
-                task
-                  ? '任务名已随草稿保存；如需更名，请返回任务列表重新建立草稿。'
-                  : '首次选择文件时会自动建立本地草稿，并锁定当前名称。'
-              }
-              required
-              maxLength={80}
-              disabled={Boolean(task) || busyAction === 'resume'}
-              onChange={(event) => updateName(event.target.value)}
-            />
-            {scopedError?.scope === 'draft' ? (
-              <div className="task-create__error">
-                <ErrorPanel error={scopedError.error} />
-              </div>
-            ) : null}
-          </div>
-          <span
-            className={`task-create__draft-state${task ? ' task-create__draft-state--saved' : ''}`}
-          >
-            {task ? (
-              <CheckCircle2 size={15} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <Clock3 size={15} strokeWidth={2.2} aria-hidden="true" />
-            )}
-            {task ? '草稿已保存' : '尚未建立草稿'}
-          </span>
-        </section>
-
         <div className="task-create__pipeline">
-          <section className="task-create__files" aria-label="任务文件集合">
-            <div className="task-create__file-group">
-              <div className="task-create__section-head">
-                <div className="task-create__section-copy">
-                  <h2 className="task-create__section-title">目标工作簿</h2>
-                  <p className="task-create__section-note">仅一张非空 .xlsx，始终生成新文件。</p>
-                </div>
-                <Button
-                  variant="outlined"
-                  disabled={Boolean(busyAction)}
-                  isLoading={busyAction === 'target' || busyAction === 'draft'}
-                  loadingLabel="正在选择"
-                  leadingIcon={<FolderOpen size={16} strokeWidth={2.1} aria-hidden="true" />}
-                  onClick={() => void handleSelectTarget()}
+          {/* 左栏为五步收集列：类型 → 名称 → 目标表 → 来源材料 → 提示词。
+              步骤序号承载真实填答次序（类型锁定、生成任务无目标表、提示词按类型必填），
+              非装饰性编号；每步以 1px 薄雾线分隔，共享同一节奏。 */}
+          <section className="task-create__steps" aria-label="任务配置步骤">
+            <div className="task-create__step">
+              <span className="task-create__step-no" aria-hidden="true" />
+              <div className="task-create__step-body">
+                {/* 任务类型二选一：原生 radio 组保证键盘可达；草稿建立后锁定
+                    （类型随 createDraft 落库，创建后不可更改）。切换不重置已填输入。 */}
+                <fieldset
+                  className="task-create__type-fieldset"
+                  disabled={typeLocked || busyAction === 'resume'}
                 >
-                  {targetFile ? '重新选择目标表' : '选择目标工作簿'}
-                </Button>
-              </div>
-              {targetFile ? (
-                <TaskFileRow
-                  file={targetFile}
-                  displayStatus={
-                    busyAction === 'prepare' && targetFile.status === 'pending'
-                      ? 'reading'
-                      : targetFile.status
-                  }
-                  disabled={Boolean(busyAction)}
-                  removing={busyAction === `remove:${targetFile.id}`}
-                  onRemove={(file) => void handleRemoveFile(file)}
-                />
-              ) : (
-                <div className="task-create__empty">
-                  <span className="task-create__empty-icon" aria-hidden="true">
-                    <FileSpreadsheet size={18} strokeWidth={2} />
-                  </span>
-                  <div>
-                    <p className="task-create__empty-title">先选择要填写的 Excel 表</p>
-                    <p className="task-create__empty-copy">
-                      系统选择器负责校验文件；页面不会接收 File 对象或本机路径。
-                    </p>
+                  <legend className="task-create__type-legend">
+                    任务类型
+                    <span className="task-create__type-hint">
+                      {typeLocked ? '类型已随草稿保存，创建后不可更改' : '创建后不可更改'}
+                    </span>
+                  </legend>
+                  <div className="task-create__type-options">
+                    {taskTypeOptions.map((option) => {
+                      const TypeIcon = option.icon
+                      const active = taskType === option.value
+                      return (
+                        <label
+                          key={option.value}
+                          className={`task-create__type-option${active ? ' task-create__type-option--active' : ''}`}
+                        >
+                          <input
+                            className="task-create__type-radio"
+                            type="radio"
+                            name="task-type"
+                            value={option.value}
+                            checked={active}
+                            onChange={() => updateTaskType(option.value)}
+                          />
+                          <span className="task-create__type-icon">
+                            <TypeIcon size={16} strokeWidth={2.1} aria-hidden="true" />
+                          </span>
+                          <span className="task-create__type-copy">
+                            <span className="task-create__type-label">{option.label}</span>
+                            <span className="task-create__type-caption">{option.caption}</span>
+                          </span>
+                        </label>
+                      )
+                    })}
                   </div>
-                </div>
-              )}
+                </fieldset>
+              </div>
             </div>
 
-            <div className="task-create__file-group">
-              <div className="task-create__section-head">
-                <div className="task-create__section-copy">
-                  <h2 className="task-create__section-title">来源材料</h2>
-                  <p className="task-create__section-note">
-                    支持 PDF、Word、Excel、TXT 与图片，可一次选择多份。
-                  </p>
-                </div>
-                <div className="task-create__source-actions">
-                  <Button
-                    variant="outlined"
-                    disabled={Boolean(busyAction)}
-                    isLoading={busyAction === 'source' || busyAction === 'draft'}
-                    loadingLabel="正在选择"
-                    leadingIcon={<FilePlus2 size={16} strokeWidth={2.1} aria-hidden="true" />}
-                    onClick={() => void handleAddSources()}
-                  >
-                    添加来源材料
-                  </Button>
-                  <Button
-                    variant="outlined"
-                    disabled={Boolean(busyAction)}
-                    isLoading={busyAction === 'source' || busyAction === 'draft'}
-                    loadingLabel="正在选择"
-                    leadingIcon={<LibraryBig size={16} strokeWidth={2.1} aria-hidden="true" />}
-                    onClick={() => setPickerOpen(true)}
-                  >
-                    从资料库选择
-                  </Button>
-                </div>
+            <div className="task-create__step">
+              <span className="task-create__step-no" aria-hidden="true" />
+              <div className="task-create__step-body task-create__step-body--name">
+                <TextField
+                  id="task-name"
+                  label="任务名称"
+                  placeholder="例如：2026 年奖学金申请"
+                  value={name}
+                  error={nameError}
+                  description={
+                    task
+                      ? '任务名已随草稿保存；如需更名，请返回任务列表重新建立草稿。'
+                      : '首次选择文件时会自动建立本地草稿，并锁定当前名称。'
+                  }
+                  required
+                  maxLength={80}
+                  disabled={Boolean(task) || busyAction === 'resume'}
+                  onChange={(event) => updateName(event.target.value)}
+                />
+                {scopedError?.scope === 'draft' ? (
+                  <div className="task-create__error">
+                    <ErrorPanel error={scopedError.error} />
+                  </div>
+                ) : null}
               </div>
-              {sourceFiles.length > 0 ? (
-                <div className="task-create__source-list" aria-label="已选来源材料">
-                  {sourceFiles.map((file) => (
+            </div>
+
+            {/* 目标工作簿区块仅填表任务渲染【阶段 4】：生成任务无目标表概念，
+                上传入口与已选目标卡片整体隐藏（frontend-structure §6.1 条件渲染约定）。 */}
+            {!isGenerate ? (
+              <div className="task-create__step">
+                <span className="task-create__step-no" aria-hidden="true" />
+                <div className="task-create__step-body">
+                  <div className="task-create__section-head">
+                    <div className="task-create__section-copy">
+                      <h2 className="task-create__section-title">目标工作簿</h2>
+                      <p className="task-create__section-note">
+                        仅一张非空 .xlsx，始终生成新文件。
+                      </p>
+                    </div>
+                    <Button
+                      variant="outlined"
+                      disabled={Boolean(busyAction)}
+                      isLoading={busyAction === 'target' || busyAction === 'draft'}
+                      loadingLabel="正在选择"
+                      leadingIcon={<FolderOpen size={16} strokeWidth={2.1} aria-hidden="true" />}
+                      onClick={() => void handleSelectTarget()}
+                    >
+                      {targetFile ? '重新选择目标表' : '选择目标工作簿'}
+                    </Button>
+                  </div>
+                  {targetFile ? (
                     <TaskFileRow
-                      key={file.id}
-                      file={file}
+                      file={targetFile}
                       displayStatus={
-                        busyAction === 'prepare' && file.status === 'pending'
+                        busyAction === 'prepare' && targetFile.status === 'pending'
                           ? 'reading'
-                          : file.status
+                          : targetFile.status
                       }
                       disabled={Boolean(busyAction)}
-                      removing={busyAction === `remove:${file.id}`}
-                      onRemove={(selectedFile) => void handleRemoveFile(selectedFile)}
+                      removing={busyAction === `remove:${targetFile.id}`}
+                      onRemove={(file) => void handleRemoveFile(file)}
                     />
-                  ))}
+                  ) : (
+                    <div className="task-create__empty">
+                      <span className="task-create__empty-icon" aria-hidden="true">
+                        <FileSpreadsheet size={18} strokeWidth={2} />
+                      </span>
+                      <div>
+                        <p className="task-create__empty-title">先选择要填写的 Excel 表</p>
+                        <p className="task-create__empty-copy">
+                          系统选择器负责校验文件；页面不会接收 File 对象或本机路径。
+                        </p>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <div className="task-create__empty">
-                  <span className="task-create__empty-icon" aria-hidden="true">
-                    <FilePlus2 size={18} strokeWidth={2} />
-                  </span>
-                  <div>
-                    <p className="task-create__empty-title">加入支撑填表内容的全部材料</p>
-                    <p className="task-create__empty-copy">
-                      重复内容会按 Hash 复用；不会建立资料库或跨任务知识索引。
+              </div>
+            ) : null}
+
+            <div className="task-create__step">
+              <span className="task-create__step-no" aria-hidden="true" />
+              <div className="task-create__step-body">
+                <div className="task-create__section-head">
+                  <div className="task-create__section-copy">
+                    <h2 className="task-create__section-title">来源材料</h2>
+                    <p className="task-create__section-note">
+                      支持 PDF、Word、Excel、TXT 与图片，可一次选择多份。
                     </p>
                   </div>
+                  <div className="task-create__source-actions">
+                    <Button
+                      variant="outlined"
+                      disabled={Boolean(busyAction)}
+                      isLoading={busyAction === 'source' || busyAction === 'draft'}
+                      loadingLabel="正在选择"
+                      leadingIcon={<FilePlus2 size={16} strokeWidth={2.1} aria-hidden="true" />}
+                      onClick={() => void handleAddSources()}
+                    >
+                      添加来源材料
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      disabled={Boolean(busyAction)}
+                      isLoading={busyAction === 'source' || busyAction === 'draft'}
+                      loadingLabel="正在选择"
+                      leadingIcon={<LibraryBig size={16} strokeWidth={2.1} aria-hidden="true" />}
+                      onClick={() => setPickerOpen(true)}
+                    >
+                      从资料库选择
+                    </Button>
+                  </div>
                 </div>
-              )}
+                {sourceFiles.length > 0 ? (
+                  <div className="task-create__source-list" aria-label="已选来源材料">
+                    {/* 来源行统一消费 SourceFileRow【步骤 10】：承载资料库回链徽标、
+                      已删条目提示条与副本缺失错误态三态韧性；目标工作簿行保持
+                      TaskFileRow（无资料库来源语义）。 */}
+                    {sourceFiles.map((file) => (
+                      <SourceFileRow
+                        key={file.id}
+                        file={file}
+                        displayStatus={
+                          busyAction === 'prepare' && file.status === 'pending'
+                            ? 'reading'
+                            : file.status
+                        }
+                        disabled={Boolean(busyAction)}
+                        removing={busyAction === `remove:${file.id}`}
+                        onRemove={(selectedFile) => void handleRemoveFile(selectedFile)}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="task-create__empty">
+                    <span className="task-create__empty-icon" aria-hidden="true">
+                      <FilePlus2 size={18} strokeWidth={2} />
+                    </span>
+                    <div>
+                      <p className="task-create__empty-title">加入支撑填表内容的全部材料</p>
+                      <p className="task-create__empty-copy">
+                        重复内容会按 Hash 复用；不会建立资料库或跨任务知识索引。
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 任务提示词【阶段 4】：生成任务必填、填表任务选填；草稿建立后仍可编辑，
+                修改在推进流程（准备/开始）前由 hook 统一落库并派生新版本。 */}
+            <div className="task-create__step">
+              <span className="task-create__step-no" aria-hidden="true" />
+              <div className="task-create__step-body">
+                <PromptField
+                  id="task-prompt"
+                  value={prompt}
+                  onChange={updatePrompt}
+                  required={isGenerate}
+                  error={promptError}
+                  disabled={busyAction === 'resume'}
+                  description={
+                    isGenerate
+                      ? '必填：生成指令或问题，会与全部来源文件一同进入模型上下文。'
+                      : '选填：填写口径、评定标准或特殊约定，会随文件清单一并进入模型上下文。'
+                  }
+                />
+              </div>
             </div>
 
             {notice ? (
@@ -970,30 +1310,38 @@ export function TaskCreateView(): React.JSX.Element {
                 <ErrorPanel error={scopedError.error} onRetry={retryAction} />
               </div>
             ) : null}
-
-            <div className="task-create__file-controls">
-              <span className="task-create__file-gate">
-                {allFilesReady
-                  ? `${allFiles.length} 份文件已全部准备完成`
-                  : '文件集合改变后必须重新准备并检查容量'}
-              </span>
-              <Button
-                variant="secondary"
-                disabled={!task || !targetFile || sourceFiles.length === 0 || Boolean(busyAction)}
-                isLoading={busyAction === 'prepare' || busyAction === 'capacity'}
-                loadingLabel={busyAction === 'capacity' ? '正在检查容量' : '正在准备文件'}
-                leadingIcon={<RefreshCw size={16} strokeWidth={2.1} aria-hidden="true" />}
-                onClick={() => void handlePrepareAndCheck()}
-              >
-                {allFiles.some((file) => file.status === 'failed')
-                  ? '重新准备并检查容量'
-                  : '准备文件并检查容量'}
-              </Button>
-            </div>
           </section>
 
           <aside className="task-create__capacity" aria-labelledby="context-budget-title">
             <div className="task-create__capacity-body">
+              {/* 准备与容量检查动作收进门禁中枢：左栏只负责收集输入，右栏负责
+                  校验与启动，证据（状态/进度/清单）与其触发动作同栏呈现。 */}
+              <div className="task-create__prepare">
+                <Button
+                  variant="secondary"
+                  className="task-create__prepare-button"
+                  disabled={
+                    !task ||
+                    (!isGenerate && !targetFile) ||
+                    sourceFiles.length === 0 ||
+                    Boolean(busyAction)
+                  }
+                  isLoading={busyAction === 'prepare' || busyAction === 'capacity'}
+                  loadingLabel={busyAction === 'capacity' ? '正在检查容量' : '正在准备文件'}
+                  leadingIcon={<RefreshCw size={16} strokeWidth={2.1} aria-hidden="true" />}
+                  onClick={() => void handlePrepareAndCheck()}
+                >
+                  {allFiles.some((file) => file.status === 'failed')
+                    ? '重新准备并检查容量'
+                    : '准备文件并检查容量'}
+                </Button>
+                <p className="task-create__file-gate">
+                  {allFilesReady
+                    ? `${allFiles.length} 份文件已全部准备完成`
+                    : '文件集合改变后必须重新准备并检查容量'}
+                </p>
+              </div>
+
               <div className="task-create__capacity-head">
                 <div className="task-create__section-copy">
                   <h2 id="context-budget-title" className="task-create__section-title">
@@ -1009,7 +1357,9 @@ export function TaskCreateView(): React.JSX.Element {
               </div>
 
               <div
-                className="task-create__budget-track"
+                className={`task-create__budget-track${
+                  capacityStatus === 'exceeded' ? ' task-create__budget-track--exceeded' : ''
+                }`}
                 role="progressbar"
                 aria-label="上下文预计总量占 Provider 上限"
                 aria-valuemin={0}
@@ -1017,15 +1367,31 @@ export function TaskCreateView(): React.JSX.Element {
                 aria-valuenow={budget?.estimatedTotal ?? 0}
               >
                 <div
-                  className={`task-create__budget-fill${
-                    capacityStatus === 'exceeded' ? ' task-create__budget-fill--exceeded' : ''
-                  }`}
+                  className="task-create__budget-segment task-create__budget-segment--input"
                   style={
                     {
-                      '--budget-ratio': budget
-                        ? String(
-                            Math.min(1, budget.estimatedTotal / Math.max(1, budget.providerLimit))
-                          )
+                      '--segment-ratio': budget
+                        ? String(budgetSegmentRatio(budget.estimatedInput, budget.providerLimit))
+                        : '0'
+                    } as CSSProperties
+                  }
+                />
+                <div
+                  className="task-create__budget-segment task-create__budget-segment--output"
+                  style={
+                    {
+                      '--segment-ratio': budget
+                        ? String(budgetSegmentRatio(budget.reservedOutput, budget.providerLimit))
+                        : '0'
+                    } as CSSProperties
+                  }
+                />
+                <div
+                  className="task-create__budget-segment task-create__budget-segment--margin"
+                  style={
+                    {
+                      '--segment-ratio': budget
+                        ? String(budgetSegmentRatio(budget.safetyMargin, budget.providerLimit))
                         : '0'
                     } as CSSProperties
                   }
@@ -1040,19 +1406,34 @@ export function TaskCreateView(): React.JSX.Element {
                   </dd>
                 </div>
                 <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">预计输入</dt>
+                  <dt className="task-create__budget-label">
+                    <span className="task-create__budget-dot" aria-hidden="true" />
+                    预计输入
+                  </dt>
                   <dd className="task-create__budget-value">
                     {budget ? formatUnits(budget.estimatedInput) : '—'}
                   </dd>
                 </div>
                 <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">输出预留</dt>
+                  <dt className="task-create__budget-label">
+                    <span
+                      className="task-create__budget-dot task-create__budget-dot--output"
+                      aria-hidden="true"
+                    />
+                    输出预留
+                  </dt>
                   <dd className="task-create__budget-value">
                     {budget ? formatUnits(budget.reservedOutput) : '—'}
                   </dd>
                 </div>
                 <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">安全余量</dt>
+                  <dt className="task-create__budget-label">
+                    <span
+                      className="task-create__budget-dot task-create__budget-dot--margin"
+                      aria-hidden="true"
+                    />
+                    安全余量
+                  </dt>
                   <dd className="task-create__budget-value">
                     {budget ? formatUnits(budget.safetyMargin) : '—'}
                   </dd>
@@ -1093,21 +1474,38 @@ export function TaskCreateView(): React.JSX.Element {
                   onChange={(event) => setPrivacyConfirmed(event.target.checked)}
                 />
                 <span className="task-create__privacy-copy">
-                  我确认将目标表与全部 {sourceFiles.length} 份来源材料完整发送给当前
-                  Provider；不做摘要、 截断、抽样或部分提交。
+                  {isGenerate
+                    ? `我确认将全部 ${sourceFiles.length} 份来源材料完整发送给当前 Provider；不做摘要、截断、抽样或部分提交。`
+                    : `我确认将目标表与全部 ${sourceFiles.length} 份来源材料完整发送给当前 Provider；不做摘要、截断、抽样或部分提交。`}
                 </span>
               </label>
 
               <div className="task-create__primary">
+                {/* 主操作按类型分叉【阶段 4】：填表"开始分析"走 analyze；生成"开始生成"
+                    走 confirm（服务层生成分支直接产出 markdown 产物，无人工审核）。
+                    重新执行编辑态统一为"保存并重新执行"（PRD §5.15：保存后新版本
+                    完整重跑），底层仍是同一条 prepare → capacity → analyze/confirm 链路。 */}
                 <Button
                   variant="primary"
-                  disabled={!canAnalyze}
+                  disabled={!canSubmit}
                   isLoading={busyAction === 'analysis'}
-                  loadingLabel="正在提交完整文件集合"
-                  leadingIcon={<ShieldCheck size={17} strokeWidth={2.1} aria-hidden="true" />}
-                  onClick={() => void handleAnalyze()}
+                  loadingLabel={
+                    isRerunEditing
+                      ? '正在重新执行'
+                      : isGenerate
+                        ? '正在开始生成'
+                        : '正在提交完整文件集合'
+                  }
+                  leadingIcon={
+                    isGenerate ? (
+                      <Sparkles size={17} strokeWidth={2.1} aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck size={17} strokeWidth={2.1} aria-hidden="true" />
+                    )
+                  }
+                  onClick={() => void handleStart()}
                 >
-                  开始完整分析
+                  {isRerunEditing ? '保存并重新执行' : isGenerate ? '开始生成' : '开始分析'}
                 </Button>
               </div>
               <p className="task-create__gate-note" aria-live="polite">
@@ -1116,6 +1514,12 @@ export function TaskCreateView(): React.JSX.Element {
             </div>
           </aside>
         </div>
+
+        {/* Mock 边界脚注：常驻但退后（caption 级），不再占据页头黄金位置。 */}
+        <footer className="task-create__desk-foot">
+          <CircleHelp size={14} strokeWidth={2} aria-hidden="true" />
+          阶段 1 Mock 使用确定性演示元数据验证流程，不代表已经读取或上传真实文件内容。
+        </footer>
       </main>
 
       {/* 资料库选择器：确认后先关闭对话框再交给 handler 复制，页面按钮随

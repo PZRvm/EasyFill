@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, rename, rm, rmdir, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, posix, resolve, sep, win32 } from 'node:path'
 import { createEasyFillError } from '@shared/errors'
+import { CN_TZ_OFFSET_MS } from '../../database'
 import { SOURCE_FILE_WHITELIST } from '../task-file-store'
 
 // 模块职责：资料库受控副本的文件系统存储。只负责 storage_key 生成、副本复制、
@@ -99,15 +100,12 @@ function assertSafeStorageKey(storageKey: string): void {
   }
 }
 
-// 中国标准时间偏移（UTC+8）：与 database/index.ts 的 CN_TZ_OFFSET_MS 同一口径
-// （全库时间口径为北京时间，2026-09-03 裁决；文件存储模块不依赖持久层，
-// 无法直接复用该常量，两处需保持同步）。
-const CN_TZ_OFFSET_MS = 8 * 60 * 60 * 1000
-
 // 生成新副本的 POSIX 相对存储键：<yyyy>/<mm>/<uuid><ext>。
 // 分桶日期按北京时间取段：对当前时刻平移 +8h 后再取 ISO 日期，保证午夜前后
 // 桶归属与北京日期一致（此前按 UTC 分段，与全库北京口径相差 8 小时）；
 // 仍不依赖运行环境本地时区，桶边界跨机器确定。
+// 偏移常量复用 database 模块的 CN_TZ_OFFSET_MS（全库北京时间唯一来源），
+// 文件存储的日期分桶与持久层时间列读出保持同一口径。
 function nextStorageKey(extension: string, now: Date): string {
   const [year, month] = new Date(now.getTime() + CN_TZ_OFFSET_MS)
     .toISOString()

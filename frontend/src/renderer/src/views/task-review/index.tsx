@@ -341,8 +341,12 @@ export function TaskReviewView(): React.JSX.Element {
         <div>
           <p className="task-review__notice-title">输出为新文件，不覆盖原始模板</p>
           <p className="task-review__notice-copy">
-            预计生成“{task.originalFileName.replace(/\.xlsx$/i, '_已填写.xlsx')}”，Mock
-            阶段不会写入真实磁盘。
+            预计生成 “
+            {(task.originalFileName ?? task.targetFile?.fileName ?? '任务结果.xlsx').replace(
+              /\.xlsx$/i,
+              '_已填写.xlsx'
+            )}
+            ”，Mock 阶段不会写入真实磁盘。
           </p>
         </div>
       </aside>

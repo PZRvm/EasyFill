@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nowStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import { insertAnalysisVersion } from './analysis-version-repository'
 import {
@@ -20,14 +21,16 @@ import type { StoredTaskArtifact, TaskArtifactType } from './task-record-reposit
 import type { TaskActivity } from '@shared/contracts/task'
 
 // task-record 仓储测试：内存库 + 外键开启。覆盖四张记录表的 round-trip、
-// user_action 列白名单、产物不可变（唯一约束拒绝替换）与事件时间序。
+// user_action 列白名单、产物不可变（唯一约束拒绝替换）、事件时间序与
+// markdown 产物类型（002 起的生成任务产物枚举）。
 
 let db: Database.Database
 
 beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  runMigrations(db, [initialSchemaMigration])
+  // 版本行经 insertAnalysisVersion 写入（002 起含 prompt 列），测试库迁移到最新 Schema。
+  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
 })
 
 afterEach(() => {
@@ -269,6 +272,23 @@ describe('task_artifact ↔ StoredTaskArtifact', () => {
       insertTaskArtifact(db, 'task-1', makeArtifact('output_excel', 2, 'artifact-output-2'))
     ).not.toThrow()
     expect(listTaskArtifacts(db, 'task-1')).toHaveLength(2)
+  })
+
+  it('markdown 产物（002）：CHECK 接受并按既有链路读回，同位重复仍被唯一约束拒绝', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    const markdown = makeArtifact('markdown', 1, 'artifact-markdown-1')
+    markdown.fileName = '生成结果.md'
+    insertTaskArtifact(db, 'task-1', markdown)
+    expect(listTaskArtifacts(db, 'task-1')).toEqual([markdown])
+
+    // 枚举闭集仍由数据库强制：清单外的非法值被 CHECK 拒绝。
+    expect(() =>
+      insertTaskArtifact(db, 'task-1', makeArtifact('pdf' as TaskArtifactType, 1, 'artifact-bad'))
+    ).toThrow(/CHECK constraint failed/)
+    // 同 (task, markdown, version) 重复登记被 UNIQUE 拒绝，与既有产物一致。
+    expect(() =>
+      insertTaskArtifact(db, 'task-1', makeArtifact('markdown', 1, 'artifact-markdown-2'))
+    ).toThrow(/UNIQUE constraint failed/)
   })
 
   it('版本行不存在时产物写入被外键约束拒绝', () => {

@@ -5,7 +5,8 @@ import type {
   FieldDecision,
   FillTaskState,
   TaskFile,
-  TaskStatus
+  TaskStatus,
+  TaskType
 } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
@@ -20,6 +21,13 @@ import { mockProvider } from '../mocks/mock-fixtures'
 // 场景注入只作用于分析推进：文件复制、Hash、仓储写入不接受场景短路（阶段 2 计划红线）。
 // EASYFILL_MOCK_SCENARIO 环境变量语义自退役前的内存 Mock 服务原样迁移，
 // 由 Main 进程读取后经构造参数传入，Renderer 无法伪造场景。
+//
+// 生成任务（taskType='generate'）扩展【阶段 4 步骤 4】：
+// - 专用四步序列（适配 → 容量 → 生成 → 产物登记）与确定性 Markdown 产物夹具；
+// - 生成场景不产出 formSchema/decisions（负向约束，由引擎不提供任何生成侧
+//   表单/决策构造函数保证）；
+// - 输入指纹升级为 file_set_hash + 提示词指纹组合，文件集合或提示词任一变化
+//   均派生新 Analysis Version（applyFileCollectionChanged / applyPromptChanged）。
 
 // ===== 场景定义（与退役前的内存 Mock 服务完全一致）=====
 
@@ -89,7 +97,26 @@ export function stepsAt(
   stepId: string,
   currentStatus: 'running' | 'completed' | 'failed'
 ): AnalysisStep[] {
-  const steps = initialAnalysisSteps()
+  return advanceStepsTo(initialAnalysisSteps(), stepId, currentStatus)
+}
+
+/** 生成步骤序列上的同构推进：语义与 stepsAt 完全一致，仅步骤表不同。 */
+export function generationStepsAt(
+  stepId: string,
+  currentStatus: 'running' | 'completed' | 'failed'
+): AnalysisStep[] {
+  return advanceStepsTo(initialGenerationSteps(), stepId, currentStatus)
+}
+
+/**
+ * 步骤表推进的共用实现：目标步骤取入参状态，之前全部 completed，之后全部 pending。
+ * 抽出共用是为了让填表六步与生成四步共享同一推进语义，避免两份实现漂移。
+ */
+function advanceStepsTo(
+  steps: readonly AnalysisStep[],
+  stepId: string,
+  currentStatus: 'running' | 'completed' | 'failed'
+): AnalysisStep[] {
   const currentIndex = steps.findIndex((step) => step.id === stepId)
   return steps.map((step, index) => ({
     ...step,
@@ -115,6 +142,124 @@ export function completedAnalysisSteps(): AnalysisStep[] {
   return initialAnalysisSteps().map((step) => ({ ...step, status: 'completed' as const }))
 }
 
+// ===== 生成任务（generate）专用步骤序列与产物夹具 =====
+
+/**
+ * 生成任务四步序列（全部 pending）：适配 → 容量 → 生成 → 产物登记。
+ * id/label/status 结构与填表步骤同构（analysisStepSchema），供 task-progress
+ * 按 taskType 切换渲染；check-capacity 与填表序列共用同一 id，保持容量语义对齐。
+ */
+export function initialGenerationSteps(): AnalysisStep[] {
+  return [
+    { id: 'adapt-inputs', label: '适配来源材料', status: 'pending' },
+    { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
+    { id: 'generate-output', label: '执行内容生成', status: 'pending' },
+    { id: 'register-artifacts', label: '登记生成产物', status: 'pending' }
+  ]
+}
+
+/** 生成任务全部步骤 completed（产物登记完成、任务收尾时使用）。 */
+export function completedGenerationSteps(): AnalysisStep[] {
+  return initialGenerationSteps().map((step) => ({ ...step, status: 'completed' as const }))
+}
+
+/**
+ * 按任务类型取初始步骤序列：生成任务四步、填表任务六步。
+ * fill_task.taskType 落库前后共用的唯一分叉点，保证 draft 派生态与
+ * 输入变化重置（applyFileCollectionChanged / applyPromptChanged）的步骤口径一致。
+ */
+export function initialStepsForTaskType(taskType: TaskType): AnalysisStep[] {
+  return taskType === 'generate' ? initialGenerationSteps() : initialAnalysisSteps()
+}
+
+/**
+ * 生成 Markdown 产物的确定性长度上限：夹具体量远小于产物正文读取上限（1MB），
+ * 既约束异常超长输入（如绕过契约直接调用引擎）不会产出巨型产物，
+ * 也让"输出为空或超长"的最小校验有一条确定性的合格线。
+ */
+export const GENERATION_MARKDOWN_MAX_LENGTH = 20_000
+
+/** 生成产物的确定性文件名（artifact_type='markdown'，以 .md 结尾）。 */
+export function generationArtifactFileName(version: number): string {
+  return `生成结果-v${version}.md`
+}
+
+/**
+ * 构建生成任务的 Markdown 产物夹具（确定性：同输入必同输出）。
+ *
+ * 内容如实回显三要素——来源文件名列表、任务提示词、分析版本号——并显式标注
+ * Mock 语义（不伪造真实模型输出）。确定性保证：
+ * - 不掺随机数、不读时钟，重复调用逐字符一致；
+ * - 来源清单按文件名排序，调用方数组顺序不影响产物；
+ * - 超长输入（提示词或来源名超出上限）确定性截断到 GENERATION_MARKDOWN_MAX_LENGTH。
+ * 生成场景不产出 formSchema/decisions——本函数是纯文本产物，引擎也不提供任何
+ * 生成侧表单/决策构造能力（阶段 4 负向约束）。
+ */
+export function buildGenerationMarkdown(
+  sources: readonly TaskFile[],
+  prompt: string,
+  version: number
+): string {
+  // 来源清单按文件名排序后编号展示：顺序无关性是确定性契约的一部分。
+  const fileNames = sources
+    .map((file) => file.fileName)
+    .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
+  const trimmedPrompt = prompt.trim()
+  const promptEcho = trimmedPrompt === '' ? '（本次执行未携带任务提示词）' : trimmedPrompt
+  const lines: string[] = [
+    '# 易填通生成结果',
+    '',
+    '> 本文档由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。',
+    '',
+    `- 分析版本：v${version}`,
+    `- 来源材料：${fileNames.length} 份`,
+    '',
+    '## 任务提示词',
+    '',
+    promptEcho,
+    '',
+    '## 来源材料清单',
+    ''
+  ]
+  if (fileNames.length === 0) {
+    lines.push('（无来源材料）')
+  } else {
+    fileNames.forEach((fileName, index) => lines.push(`${index + 1}. ${fileName}`))
+  }
+  lines.push(
+    '',
+    '## 生成内容',
+    '',
+    '### 摘要',
+    '',
+    `依据任务提示词与 ${fileNames.length} 份来源材料（分析版本 v${version}），`,
+    '以下为 Mock 演示口径的结构化生成结果。',
+    '',
+    '### 材料要点',
+    ''
+  )
+  if (fileNames.length === 0) {
+    lines.push('- 本次执行未纳入任何来源材料。')
+  } else {
+    fileNames.forEach((fileName) =>
+      lines.push(`- ${fileName}：已纳入本次生成上下文（Mock 演示要点，非真实解析结论）。`)
+    )
+  }
+  lines.push(
+    '',
+    '### 结论',
+    '',
+    '本结果为确定性 Mock 夹具：来源文件集合、任务提示词与分析版本完全一致时，产出逐字符一致；',
+    '修改任一输入并重新执行将产生新的分析版本，旧版本产物保持可查。',
+    ''
+  )
+  const markdown = lines.join('\n')
+  // 确定性截断（按 UTF-16 码元）：仅在绕过契约的超长输入下触达，正常输入体量远低于上限。
+  return markdown.length > GENERATION_MARKDOWN_MAX_LENGTH
+    ? markdown.slice(0, GENERATION_MARKDOWN_MAX_LENGTH)
+    : markdown
+}
+
 // ===== 错误 retryable 语义表 =====
 
 /**
@@ -128,6 +273,7 @@ const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   'PROVIDER_TIMEOUT',
   'PROVIDER_CONTEXT_REJECTED',
   'PROVIDER_OUTPUT_INVALID',
+  'GENERATION_OUTPUT_INVALID',
   'TASK_WRITE_FAILED',
   'EXPORT_FILE_BUSY'
 ])
@@ -155,6 +301,17 @@ export function computeFileSetHash(files: readonly TaskFile[]): string {
   return createHash('sha256').update(canonical).digest('hex')
 }
 
+/**
+ * 计算任务提示词指纹（SHA-256 hex，复用 createHash 用法）。
+ * 归一规则：null/undefined/空串与纯空白统一视为"无提示词"，先 trim 再哈希——
+ * 既保证"未填写"与"清空"在同一任务内指纹一致，也容忍调用方未先过契约 trim。
+ */
+export function computePromptHash(prompt: string | null | undefined): string {
+  return createHash('sha256')
+    .update((prompt ?? '').trim())
+    .digest('hex')
+}
+
 // ===== draft 派生态 =====
 
 /** 派生 draft 态所需的 fill_task 行事实（字段名与 TaskRecord 读回形状对齐）。 */
@@ -162,6 +319,7 @@ export interface DraftTaskFacts {
   id: string
   ownerLocalId: string
   name: string
+  taskType: TaskType
   status: TaskStatus
   errorCode: string | null
   errorMessage: string | null
@@ -186,12 +344,17 @@ export function deriveDraftTaskState(
     taskId: facts.id,
     userId: facts.ownerLocalId,
     name: facts.name,
+    taskType: facts.taskType,
     status: facts.status,
     analysisVersion: 1,
     providerBinding: defaultProviderBinding(),
-    originalFileName: targetFile ? targetFile.fileName : '尚未选择目标工作簿',
+    // 生成任务无目标表：originalFileName 仅填表任务有意义（契约已放宽为可选），
+    // 填表任务 draft 态保持既有占位文案，行为不变。
+    ...(facts.taskType === 'form_fill'
+      ? { originalFileName: targetFile ? targetFile.fileName : '尚未选择目标工作簿' }
+      : {}),
     progress: 0,
-    steps: initialAnalysisSteps(),
+    steps: initialStepsForTaskType(facts.taskType),
     decisions: [],
     validationIssues: [],
     createdAt: facts.createdAt,
@@ -323,6 +486,46 @@ export function analysisFailureForScenario(
         true
       ),
       stepId: 'validate-output'
+    }
+  }
+  return null
+}
+
+/**
+ * 生成任务失败注入【阶段 4 步骤 4】：触发机制与 analysisFailureForScenario 完全
+ * 一致（全局场景命中 或 任一来源文件名包含对应标记，校验顺序同样为
+ * provider_rejected → ai_timeout → invalid_output），仅错误映射不同：
+ * - 生成链路中与 Provider 交互的唯一步骤是"执行生成"，三类失败都定位 generate-output；
+ * - 模拟结构化异常在生成场景不是结构化解析失败，而是最小校验失败——产物为空或
+ *   超过 GENERATION_MARKDOWN_MAX_LENGTH，错误码 GENERATION_OUTPUT_INVALID
+ *   沿用既有 SCREAMING_SNAKE 命名风格，retryable=true 允许同一输入集重试。
+ */
+export function generationFailureForScenario(
+  scenario: MockScenario,
+  sourceFileNames: readonly string[] = []
+): AnalysisFailure | null {
+  const markerHit = (marker: string): boolean =>
+    sourceFileNames.some((name) => name.includes(marker))
+  if (scenario === 'provider_rejected' || markerHit(PROVIDER_REJECTED_FILE_MARKER)) {
+    return {
+      error: createEasyFillError(
+        'PROVIDER_CONTEXT_REJECTED',
+        'Provider 实际拒绝了完整文件集合，请重新检查容量',
+        true
+      ),
+      stepId: 'generate-output'
+    }
+  }
+  if (scenario === 'ai_timeout' || markerHit(AI_TIMEOUT_FILE_MARKER)) {
+    return {
+      error: createEasyFillError('PROVIDER_TIMEOUT', 'AI 服务响应超时，请重试同一输入集', true),
+      stepId: 'generate-output'
+    }
+  }
+  if (scenario === 'invalid_output' || markerHit(INVALID_OUTPUT_FILE_MARKER)) {
+    return {
+      error: createEasyFillError('GENERATION_OUTPUT_INVALID', '生成结果为空或超过长度上限', true),
+      stepId: 'generate-output'
     }
   }
   return null
@@ -524,17 +727,18 @@ export function reviewStatusFor(decisions: readonly FieldDecision[]): TaskStatus
 // ===== 状态推进片段 =====
 
 /**
- * 文件集合变化推进（对齐 mock 的 markFileCollectionChanged）：
- * 版本 +1、回到 draft、清空结果域与决策（历史产物行与活动由仓储保留，
- * loadAggregate 依据"活动版本上的输出产物"判定结果域是否出现）。
+ * 输入变化（文件集合或提示词）共用的版本重置片段：版本 +1、回到 draft、
+ * 清空结果域与决策，步骤条按任务类型重置（生成四步 / 填表六步）。
+ * 历史产物行与活动由仓储保留，loadAggregate 依据"活动版本上的输出产物"
+ * 判定结果域是否出现——引擎只负责推进语义，不负责持久化。
  */
-export function applyFileCollectionChanged(state: FillTaskState, now: string): FillTaskState {
+function applyInputChanged(state: FillTaskState, now: string): FillTaskState {
   const next: FillTaskState = {
     ...state,
     analysisVersion: (state.analysisVersion ?? 0) + 1,
     status: 'draft',
     progress: 0,
-    steps: initialAnalysisSteps(),
+    steps: initialStepsForTaskType(state.taskType),
     decisions: [],
     validationIssues: [],
     updatedAt: now
@@ -547,6 +751,28 @@ export function applyFileCollectionChanged(state: FillTaskState, now: string): F
   delete next.outputFileName
   delete next.error
   return next
+}
+
+/**
+ * 文件集合变化推进（对齐 mock 的 markFileCollectionChanged）：
+ * 版本 +1、回到 draft、清空结果域与决策（历史产物行与活动由仓储保留，
+ * loadAggregate 依据"活动版本上的输出产物"判定结果域是否出现）。
+ * form_fill 任务的步骤重置与既有六步序列逐项一致（完全兼容）；
+ * generate 任务重置到生成四步。
+ */
+export function applyFileCollectionChanged(state: FillTaskState, now: string): FillTaskState {
+  return applyInputChanged(state, now)
+}
+
+/**
+ * 提示词变化推进【阶段 4 步骤 4】：与文件集合变化同一"新 Analysis Version"语义
+ * （版本 +1、回到 draft、清空结果域与决策、旧产物保留）。调用方先把新提示词合入
+ * state（`applyPromptChanged({ ...state, prompt }, now)`），再由本函数完成版本推进。
+ * fill_task 既有 form_fill 行为不受影响：不带提示词的填表任务不会走到本函数的
+ * 调用点（服务层仅在提示词实际变化时调用）。
+ */
+export function applyPromptChanged(state: FillTaskState, now: string): FillTaskState {
+  return applyInputChanged(state, now)
 }
 
 /** 分析失败推进（对齐 mock 的 failAnalysis）：步骤条定位到失败步骤。 */

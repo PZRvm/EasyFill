@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3'
 import { createEasyFillError, isEasyFillError } from '@shared/errors'
 import { initialSchemaMigration } from './migrations/001-initial-schema'
+import { taskTypePromptMigration } from './migrations/002-task-type-prompt'
 import { prepareDatabaseFile, runMigrations } from './migrations/migrator'
 import type { Migration } from './migrations/migrator'
 
@@ -17,7 +18,7 @@ import type { Migration } from './migrations/migrator'
 // - 排序/比较直接使用整数列；界面展示时再按本地时区格式化。
 
 /** 全部迁移列表：版本号从 1 开始严格连续（runMigrations 会校验）。 */
-export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration]
+export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration, taskTypePromptMigration]
 
 /** 配置单条连接的运行参数：外键强制、WAL 日志与桌面单进程下的稳妥默认值。 */
 function configureConnection(db: Database.Database): void {
@@ -131,8 +132,13 @@ export function toStoredTime(input: Date | string | number): StoredTime {
   return parsed
 }
 
-/** 中国标准时间偏移（UTC+8）。 */
-const CN_TZ_OFFSET_MS = 8 * 60 * 60 * 1000
+/**
+ * 中国标准时间偏移（UTC+8），单位毫秒。
+ * 全库北京时间的唯一常量来源（2026-09-03 裁决）：时间列读出格式化
+ * （formatCstIso/fromStoredTime）与资料库存储键的北京日期分桶
+ * （library-file-store）共用，禁止在其他模块另建副本。
+ */
+export const CN_TZ_OFFSET_MS = 8 * 60 * 60 * 1000
 
 /**
  * 毫秒 → +08:00 ISO 字符串的共享格式化实现：北京时间口径的唯一格式化入口。

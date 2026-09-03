@@ -106,6 +106,7 @@ const reviewTask: FillTaskState = {
   taskId: 'task-review',
   userId: 'user-1',
   name: '奖学金申请',
+  taskType: 'form_fill',
   status: 'awaiting_confirmation',
   providerBinding: { providerId: 'mock', modelId: 'mock-v1', adapterVersion: '1.0.0' },
   originalFileName: '奖学金申请.xlsx',

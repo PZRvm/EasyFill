@@ -1,12 +1,15 @@
-import { FileDown, FileSpreadsheet } from 'lucide-react'
+import { FileDown, FileSpreadsheet, FileText } from 'lucide-react'
 import styled from 'styled-components'
 import type { TaskArtifact } from '@shared/contracts/task'
 
 interface ExportPanelProps {
   artifacts: TaskArtifact[]
-  originalFileName: string
+  // Excel 形态在说明中回显原始模板名；生成（markdown）形态无目标表，允许缺省。
+  originalFileName?: string
   selectedArtifactId: string | null
   onSelect: (artifactId: string) => void
+  // 导出形态【阶段 4】：excel 沿用既有文案与图标；markdown 为生成任务的 .md 产物形态。
+  kind?: 'excel' | 'markdown'
 }
 
 const Wrapper = styled.div`
@@ -143,13 +146,18 @@ const Wrapper = styled.div`
   }
 `
 
-// 导出面板只允许在当前任务已登记的产物版本中选择，与底部主操作共用同一选中 ID。
+// 导出面板只允许在当前任务已登记的产物版本中选择，与底部主操作共用同一选中 ID；
+// 生成（markdown）形态切换文案与图标，导出链路复用同一 exportTask 通道。
 export function ExportPanel({
   artifacts,
   originalFileName,
   selectedArtifactId,
-  onSelect
+  onSelect,
+  kind = 'excel'
 }: ExportPanelProps): React.JSX.Element {
+  const isMarkdown = kind === 'markdown'
+  const VersionIcon = isMarkdown ? FileText : FileSpreadsheet
+
   return (
     <Wrapper>
       <section aria-labelledby="export-panel-title">
@@ -159,7 +167,9 @@ export function ExportPanel({
               导出产物
             </h2>
             <p className="export-panel__note">
-              选择要导出的结果版本；原始模板 {originalFileName} 始终保留。
+              {isMarkdown
+                ? '选择要导出的 Markdown 结果版本；导出经保存对话框确认后写入 .md 文件副本。'
+                : `选择要导出的结果版本；原始模板 ${originalFileName ?? '未命名工作簿'} 始终保留。`}
             </p>
           </div>
           <FileDown size={19} strokeWidth={1.9} aria-hidden="true" />
@@ -187,7 +197,7 @@ export function ExportPanel({
                   />
                   <div>
                     <span className="export-panel__version-title">
-                      <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />
+                      <VersionIcon size={15} strokeWidth={1.9} aria-hidden="true" />
                       版本 v{artifact.version}
                     </span>
                     <p className="export-panel__version-file" title={artifact.fileName}>
@@ -206,8 +216,9 @@ export function ExportPanel({
           <p className="export-panel__mock-note">
             <FileDown size={14} strokeWidth={2} aria-hidden="true" />
             <span>
-              Mock 说明：导出只在任务历史中登记一条导出记录，不会在本地写入真实 Excel
-              文件；真实文件导出将在后续阶段接入。
+              {isMarkdown
+                ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
+                : 'Mock 说明：导出只在任务历史中登记一条导出记录，不会在本地写入真实 Excel 文件；真实文件导出将在后续阶段接入。'}
             </span>
           </p>
         </div>

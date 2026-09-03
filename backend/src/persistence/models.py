@@ -1,7 +1,8 @@
 """服务端数据库 SQLAlchemy 模型（7 张 MVP 表）。
 
 权威表结构来源：docs/architecture/database-design.md §3；本文件与
-src/persistence/migrations/versions/0001_initial.py 必须保持一致（迁移以测试核对）。
+src/persistence/migrations/versions/ 下的迁移链（当前 head 0002）必须保持一致
+（迁移以测试核对）。
 
 安全约定（集成测试守卫）：
 - 任何表不得出现保存客户端绝对路径的列（无 path / local_ref 类字段）；
@@ -116,6 +117,14 @@ class RemoteTask(ModelBase):
     status: Mapped[str] = mapped_column(String(40), default="created")
     # 当前 Analysis Version
     analysis_version: Mapped[int] = mapped_column(Integer, default=1)
+    # 任务类型 form_fill / generate：服务端工作流分叉依据（生成任务跳过 Form
+    # Schema 构建、字段决策与人工审核暂停节点）；默认 form_fill 兼容 v1 既有数据
+    # 【0002 迁移新增，database-design §3.9】
+    task_type: Mapped[str] = mapped_column(String(20), default="form_fill")
+    # 任务提示词 SHA-256 指纹（hex 定长 64 字符）：与 file_set_hash 构成 Analysis
+    # Version 的输入指纹对，用于重试幂等校验；服务端不存提示词原文（数据最小化）
+    # 【0002 迁移新增，database-design §3.9】
+    prompt_hash: Mapped[str | None] = mapped_column(String(64))
     # Provider Binding 四元组：任务创建后不可变更
     provider_id: Mapped[str] = mapped_column(String(64))
     model_id: Mapped[str] = mapped_column(String(64))

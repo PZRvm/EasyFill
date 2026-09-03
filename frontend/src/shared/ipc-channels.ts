@@ -30,6 +30,10 @@ export const IPC_CHANNELS = {
     confirm: 'tasks:confirm',
     reopenReview: 'tasks:reopen-review',
     export: 'tasks:export',
+    // 阶段 4 追加：任务提示词修改、重新执行入口与产物正文读取（Markdown 预览/复制）。
+    updatePrompt: 'tasks:update-prompt',
+    startRerun: 'tasks:start-rerun',
+    readArtifactContent: 'tasks:read-artifact-content',
     delete: 'tasks:delete'
   },
   settings: {

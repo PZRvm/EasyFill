@@ -19,11 +19,13 @@ import {
   createTaskDraftInputSchema,
   fillTaskStateSchema,
   submitReviewInputSchema,
+  taskArtifactContentSchema,
   taskArtifactIdInputSchema,
   taskFileIdInputSchema,
   taskFileSchema,
   taskIdInputSchema,
-  taskListQuerySchema
+  taskListQuerySchema,
+  updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import { normalizeEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
@@ -206,6 +208,27 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     ({ taskId }) => service.reopenTaskReview(taskId)
   )
   // 导出输入必须同时携带 taskId 与 artifactId，产物归属由 Service 二次校验。
+  // 阶段 4：任务提示词修改——Renderer 只传文本，长度与空值校验在边界与服务层双重执行。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.updatePrompt,
+    updateTaskPromptInputSchema,
+    fillTaskStateSchema,
+    ({ taskId, prompt }) => service.updateTaskPrompt(taskId, prompt)
+  )
+  // 阶段 4：重新执行入口——进入编辑态；是否可重执行由服务层状态门槛裁决。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.startRerun,
+    taskIdInputSchema,
+    fillTaskStateSchema,
+    ({ taskId }) => service.startRerun(taskId)
+  )
+  // 阶段 4：产物正文读取——仅 markdown/report 可读，输出带截断标记。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.readArtifactContent,
+    taskArtifactIdInputSchema,
+    taskArtifactContentSchema,
+    ({ taskId, artifactId }) => service.readArtifactContent(taskId, artifactId)
+  )
   registerValidatedHandler(
     IPC_CHANNELS.tasks.export,
     taskArtifactIdInputSchema,

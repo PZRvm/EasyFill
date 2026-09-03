@@ -4,6 +4,7 @@ import { initialSchemaMigration } from '../migrations/001-initial-schema'
 import { runMigrations } from '../migrations/migrator'
 import {
   findByOwnerAndHash,
+  getLibraryEntriesByIds,
   getLibraryEntryById,
   insertLibraryEntry,
   listLibraryEntries,
@@ -86,6 +87,30 @@ describe('findByOwnerAndHash', () => {
     const hits = findByOwnerAndHash(db, OWNER_A, 'hash-same')
     expect(hits.map((entry) => entry.entryId)).toEqual([a1.entryId])
     expect(findByOwnerAndHash(db, OWNER_A, 'hash-other')).toEqual([])
+  })
+})
+
+// 【阶段 4 步骤 5】任务来源回链（libraryOrigin）的组装态批量查询。
+describe('getLibraryEntriesByIds', () => {
+  it('按 id 批量读取本 owner 条目并返回映射；重复 id 幂等、他 owner 与不存在 id 不出现', () => {
+    const first = seedEntry({ name: '批量条目一' })
+    const second = seedEntry({ name: '批量条目二' })
+    seedEntry({ name: '他人条目', ownerLocalId: OWNER_B })
+
+    const hits = getLibraryEntriesByIds(db, OWNER_A, [
+      first.entryId,
+      second.entryId,
+      second.entryId,
+      'library-entry-missing'
+    ])
+    expect(hits.size).toBe(2)
+    expect(hits.get(first.entryId)).toMatchObject({ entryId: first.entryId, name: '批量条目一' })
+    expect(hits.get(second.entryId)).toMatchObject({ entryId: second.entryId, name: '批量条目二' })
+    // 回链消费方只读存在性与名称：tags 固定空数组（不触发标签 join 的额外查询）。
+    expect(hits.get(first.entryId)?.tags).toEqual([])
+    // 空入参与他 owner 作用域：空映射，不泄露存在性。
+    expect(getLibraryEntriesByIds(db, OWNER_A, []).size).toBe(0)
+    expect(getLibraryEntriesByIds(db, OWNER_B, [first.entryId]).size).toBe(0)
   })
 })
 

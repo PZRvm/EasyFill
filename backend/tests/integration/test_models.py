@@ -1,4 +1,8 @@
-"""模型行为集成测试：唯一约束、外键开启、事务助手与无客户端路径列。"""
+"""模型行为集成测试：唯一约束、外键开启、事务助手与无客户端路径列。
+
+0002（remote_task 增 task_type/prompt_hash）覆盖：ORM 默认值与显式读写，
+保证模型定义与迁移结构对齐。
+"""
 
 from datetime import timedelta
 
@@ -125,3 +129,43 @@ def test_with_transaction_commit_and_rollback(migrated_engine):
     with factory() as session:
         login_names = [user.login_name for user in session.query(UserAccount).all()]
     assert login_names == ["u1"]
+
+
+def test_remote_task_generation_column_defaults(migrated_engine):
+    """0002 模型对齐：不传两列时 ORM 默认 task_type='form_fill'、prompt_hash 为空。"""
+    factory = create_session_factory(migrated_engine)
+    with factory() as session, with_transaction(session):
+        task_id = _insert_user_and_task(session, "carol")
+
+    # 换新会话从库中读回，验证默认值真实落库而非仅对象内存态
+    with factory() as session:
+        task = session.get(RemoteTask, task_id)
+        assert task.task_type == "form_fill"
+        assert task.prompt_hash is None
+
+
+def test_remote_task_accepts_generate_type_and_prompt_hash(migrated_engine):
+    """生成任务两列可显式写入并读回（模型定义与 0002 迁移结构一致）。"""
+    factory = create_session_factory(migrated_engine)
+    with factory() as session, with_transaction(session):
+        user = UserAccount(login_name="dave", password_hash="hashed-secret")
+        session.add(user)
+        session.flush()
+        session.add(
+            RemoteTask(
+                user_id=user.id,
+                client_task_id="client-gen",
+                task_type="generate",
+                prompt_hash="c" * 64,
+                provider_id="mock",
+                model_id="mock-mini",
+                adapter_version="md-1",
+                capability_version="cap-1",
+                file_set_hash="a" * 64,
+            )
+        )
+
+    with factory() as session:
+        task = session.query(RemoteTask).filter_by(client_task_id="client-gen").one()
+        assert task.task_type == "generate"
+        assert task.prompt_hash == "c" * 64

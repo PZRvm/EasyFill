@@ -31,10 +31,17 @@ import {
   reviewInputSchema,
   addSourceFilesFromLibraryInputSchema,
   LIBRARY_SOURCE_MAX_ENTRIES,
+  TASK_PROMPT_MAX_LENGTH,
+  fillTaskStateSchema,
+  libraryOriginSchema,
+  taskArtifactContentSchema,
+  taskArtifactSchema,
   taskFileSchema,
   taskFilterSchema,
   taskStatusSchema,
-  taskStatusesForFilter
+  taskStatusesForFilter,
+  taskTypeSchema,
+  updateTaskPromptInputSchema
 } from './task'
 
 // 契约测试验证 TypeScript 无法覆盖的运行时边界，非法输入不得进入 Main Service。
@@ -51,8 +58,16 @@ describe('Shared 运行时契约', () => {
   })
 
   it('任务草稿只接受受控名称，非法输入被拒绝', () => {
-    expect(createTaskDraftInputSchema.safeParse({ name: '  ', extra: 'field' }).success).toBe(false)
-    expect(createTaskDraftInputSchema.safeParse({ name: '直接上下文任务' }).success).toBe(true)
+    expect(
+      createTaskDraftInputSchema.safeParse({ name: '  ', taskType: 'form_fill', extra: 'field' })
+        .success
+    ).toBe(false)
+    expect(
+      createTaskDraftInputSchema.safeParse({
+        name: '直接上下文任务',
+        taskType: 'form_fill'
+      }).success
+    ).toBe(true)
   })
 
   it('任务状态不再接受已退役的资料检索阶段', () => {
@@ -503,5 +518,152 @@ describe('资料库来源材料输入契约', () => {
     expect(
       addSourceFilesFromLibraryInputSchema.safeParse({ taskId: '', entryIds: ['e1'] }).success
     ).toBe(false)
+  })
+})
+
+// ===== 阶段 4：任务类型 / 任务提示词 / markdown 产物 / 回链契约 =====
+
+describe('阶段 4 任务类型与提示词契约', () => {
+  it('任务类型是 form_fill/generate 闭集，非法值拒绝', () => {
+    expect(taskTypeSchema.safeParse('form_fill').success).toBe(true)
+    expect(taskTypeSchema.safeParse('generate').success).toBe(true)
+    expect(taskTypeSchema.safeParse('FORM_FILL').success).toBe(false)
+    expect(taskTypeSchema.safeParse('unknown').success).toBe(false)
+  })
+
+  it('生成任务创建必须携带非空提示词，填表任务提示词可选', () => {
+    expect(
+      createTaskDraftInputSchema.safeParse({ name: '生成任务', taskType: 'generate' }).success
+    ).toBe(false)
+    expect(
+      createTaskDraftInputSchema.safeParse({
+        name: '生成任务',
+        taskType: 'generate',
+        prompt: '   '
+      }).success
+    ).toBe(false)
+    expect(
+      createTaskDraftInputSchema.safeParse({
+        name: '生成任务',
+        taskType: 'generate',
+        prompt: '总结这些材料的共同点'
+      }).success
+    ).toBe(true)
+    expect(
+      createTaskDraftInputSchema.safeParse({ name: '填表任务', taskType: 'form_fill' }).success
+    ).toBe(true)
+  })
+
+  it('提示词超长在创建与修改两个入口都被拒绝', () => {
+    const tooLong = '长'.repeat(TASK_PROMPT_MAX_LENGTH + 1)
+    expect(
+      createTaskDraftInputSchema.safeParse({
+        name: '生成任务',
+        taskType: 'generate',
+        prompt: tooLong
+      }).success
+    ).toBe(false)
+    expect(updateTaskPromptInputSchema.safeParse({ taskId: 't1', prompt: tooLong }).success).toBe(
+      false
+    )
+    expect(
+      updateTaskPromptInputSchema.safeParse({ taskId: 't1', prompt: '新的填写口径' }).success
+    ).toBe(true)
+    // prompt 缺省表示清空提示词（是否允许清空由服务层按任务类型裁决）
+    expect(updateTaskPromptInputSchema.safeParse({ taskId: 't1' }).success).toBe(true)
+  })
+
+  it('任务状态契约：taskType 必填、originalFileName 放宽为可选、prompt 有上限', () => {
+    const base = {
+      taskId: 't1',
+      userId: 'user-1',
+      name: '任务',
+      status: 'draft',
+      analysisVersion: 1,
+      providerBinding: {
+        providerId: 'mock',
+        modelId: 'mock-model',
+        adapterVersion: '1',
+        capabilityVersion: '1'
+      },
+      progress: 0,
+      steps: [{ id: 's1', label: '读取文件', status: 'pending' as const }],
+      decisions: [],
+      validationIssues: [],
+      createdAt: '2026-09-03T00:00:00.000+08:00',
+      updatedAt: '2026-09-03T00:00:00.000+08:00'
+    }
+    // 缺 taskType 拒绝
+    expect(fillTaskStateSchema.safeParse(base).success).toBe(false)
+    // 生成任务：无 originalFileName 合法（无目标表），prompt 必须满足上限约束
+    expect(fillTaskStateSchema.safeParse({ ...base, taskType: 'generate' }).success).toBe(true)
+    expect(
+      fillTaskStateSchema.safeParse({
+        ...base,
+        taskType: 'generate',
+        prompt: '长'.repeat(TASK_PROMPT_MAX_LENGTH + 1)
+      }).success
+    ).toBe(false)
+    // 填表任务草稿态：originalFileName 可缺省（选定目标后由服务层保证）
+    expect(fillTaskStateSchema.safeParse({ ...base, taskType: 'form_fill' }).success).toBe(true)
+  })
+})
+
+describe('阶段 4 产物与回链契约', () => {
+  it('产物类型是含 markdown 的闭集，产物 DTO 必须携带 artifactType', () => {
+    const artifact = {
+      artifactId: 'a1',
+      version: 1,
+      fileName: '生成结果.md',
+      createdAt: '2026-09-03T00:00:00.000+08:00'
+    }
+    expect(taskArtifactSchema.safeParse(artifact).success).toBe(false)
+    expect(taskArtifactSchema.safeParse({ ...artifact, artifactType: 'markdown' }).success).toBe(
+      true
+    )
+    expect(
+      taskArtifactSchema.safeParse({ ...artifact, artifactType: 'unknown_type' }).success
+    ).toBe(false)
+  })
+
+  it('产物正文读取结果必须携带截断标记', () => {
+    expect(taskArtifactContentSchema.safeParse({ text: '# 标题' }).success).toBe(false)
+    expect(taskArtifactContentSchema.safeParse({ text: '# 标题', truncated: false }).success).toBe(
+      true
+    )
+    expect(
+      taskArtifactContentSchema.safeParse({ text: '# 标题', truncated: true, extra: 1 }).success
+    ).toBe(false)
+  })
+
+  it('来源文件回链信息携带条目标识与删除标记', () => {
+    const origin = { entryId: 'e1', entryName: '奖学金证明', deleted: false }
+    expect(libraryOriginSchema.safeParse(origin).success).toBe(true)
+    expect(libraryOriginSchema.safeParse({ ...origin, deleted: 'no' }).success).toBe(false)
+    expect(
+      libraryOriginSchema.safeParse({ entryId: '', entryName: 'x', deleted: true }).success
+    ).toBe(false)
+  })
+
+  it('任务文件可选携带回链信息，其他字段规则保持不变', () => {
+    const file = {
+      id: 'f1',
+      taskId: 't1',
+      role: 'source',
+      sourceId: 's1',
+      fileName: '证明.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1024,
+      contentHash: 'hash',
+      status: 'ready'
+    }
+    expect(taskFileSchema.safeParse(file).success).toBe(true)
+    expect(
+      taskFileSchema.safeParse({
+        ...file,
+        libraryOrigin: { entryId: 'e1', entryName: '奖学金证明', deleted: true }
+      }).success
+    ).toBe(true)
   })
 })

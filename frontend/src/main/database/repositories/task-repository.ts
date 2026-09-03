@@ -8,7 +8,8 @@ import type {
   FillTaskState,
   TaskArtifact,
   TaskFile,
-  TaskStatus
+  TaskStatus,
+  TaskType
 } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError } from '@shared/errors'
@@ -38,7 +39,7 @@ import {
   listTaskArtifacts,
   listValidationIssues
 } from './task-record-repository'
-import type { StoredTaskArtifact, TaskArtifactType } from './task-record-repository'
+import type { StoredTaskArtifact, TaskArtifactType, NewTaskEvent } from './task-record-repository'
 
 // 任务聚合仓储：fill_task 行级 CRUD + FillTaskState 聚合的单事务保存与完整重组。
 // 本模块是 FillTaskState 读写唯一入口：组合五个叶子仓储，不重复实现它们的 SQL；
@@ -50,6 +51,7 @@ import type { StoredTaskArtifact, TaskArtifactType } from './task-record-reposit
 //
 // 持久化域（表列）：
 // - fill_task：身份与状态（owner/status/name/error/completed_at/active_analysis_version）
+//   + task_type（任务类型，创建后不可更改——只经创建路径写入，更新路径不触碰）
 //   + presentation_json（只存 { progress, steps }，DDL 注释已约束）；
 // - task_file / analysis_version / form_schema / field_decision / validation_issue /
 //   task_artifact / user_action / task_event：全部经叶子仓储读写。
@@ -107,6 +109,8 @@ export interface TaskRecord {
   ownerLocalId: string
   remoteTaskId: string | null
   name: string
+  /** 任务类型：创建后不可更改（002 迁移列，读出缺省回 form_fill 防御历史异常行）。 */
+  taskType: TaskType
   status: TaskStatus
   activeAnalysisVersion: number | null
   completedAt: string | null
@@ -116,11 +120,12 @@ export interface TaskRecord {
   updatedAt: string
 }
 
-/** createTask 输入：任务 id 与归属由调用方（服务层）决定。 */
+/** createTask 输入：任务 id 与归属由调用方（服务层）决定；taskType 缺省填表任务。 */
 export interface NewTaskInput {
   taskId: string
   ownerLocalId: string
   name: string
+  taskType?: TaskType
 }
 
 /**
@@ -155,14 +160,18 @@ export interface SaveAggregateOptions {
   outputSchemaVersion?: string
   /** 新增产物的存储事实；集合中出现库内尚不存在的 artifactId 时必须提供。 */
   artifactFacts?: readonly ArtifactStorageFact[]
+  /** 与聚合同一事务追加的任务事件（如资料库来源回链）：聚合与事件要么同时落库、
+   *  要么同时回滚，消除"文件行存在而回链事件缺失"的崩溃窗口（审查 L6 收口）。 */
+  taskEvents?: readonly NewTaskEvent[]
 }
 
-/** fill_task 行形状：列名与 001-initial-schema 完全一致。 */
+/** fill_task 行形状：列名与迁移后的现行 Schema 完全一致（task_type/prompt 见 002）。 */
 interface FillTaskRow {
   id: string
   owner_local_id: string
   remote_task_id: string | null
   name: string
+  task_type: TaskType
   status: TaskStatus
   active_analysis_version: number | null
   created_at: number
@@ -174,7 +183,7 @@ interface FillTaskRow {
 }
 
 /** 查询列清单：显式列出而非 SELECT *，避免列漂移时静默读到 undefined。 */
-const FILL_TASK_COLUMNS = `id, owner_local_id, remote_task_id, name, status,
+const FILL_TASK_COLUMNS = `id, owner_local_id, remote_task_id, name, task_type, status,
   active_analysis_version, created_at, updated_at, completed_at, error_code,
   error_message, presentation_json`
 
@@ -184,6 +193,8 @@ function toTaskRecord(row: Omit<FillTaskRow, 'presentation_json'>): TaskRecord {
     ownerLocalId: row.owner_local_id,
     remoteTaskId: row.remote_task_id,
     name: row.name,
+    // 列为 NOT NULL DEFAULT 'form_fill'（002），空值仅可能来自异常写入，缺省回填表任务。
+    taskType: row.task_type ?? 'form_fill',
     status: row.status,
     activeAnalysisVersion: row.active_analysis_version,
     completedAt: fromStoredTime(row.completed_at),
@@ -204,11 +215,13 @@ function taskNotFoundError(taskId: string): EasyFillError {
 /** 创建任务行（status=draft，无活动版本）；聚合内容随后由 saveAggregate 落库。 */
 export function createTask(db: Database.Database, input: NewTaskInput): void {
   const now = nowStoredTime()
+  // task_type 只在创建时写入（创建后不可更改）；缺省落列默认值同义的 form_fill。
   db.prepare(
-    `INSERT INTO fill_task (id, owner_local_id, name, status, active_analysis_version,
-       created_at, updated_at, completed_at, error_code, error_message, presentation_json)
-     VALUES (?, ?, ?, 'draft', NULL, ?, ?, NULL, NULL, NULL, NULL)`
-  ).run(input.taskId, input.ownerLocalId, input.name, now, now)
+    `INSERT INTO fill_task (id, owner_local_id, name, task_type, status,
+       active_analysis_version, created_at, updated_at, completed_at, error_code,
+       error_message, presentation_json)
+     VALUES (?, ?, ?, ?, 'draft', NULL, ?, ?, NULL, NULL, NULL, NULL)`
+  ).run(input.taskId, input.ownerLocalId, input.name, input.taskType ?? 'form_fill', now, now)
 }
 
 /**
@@ -258,8 +271,9 @@ export function updateTaskCore(db: Database.Database, taskId: string, patch: Tas
 export function getTaskById(db: Database.Database, taskId: string): TaskRecord {
   const row = db
     .prepare(
-      `SELECT id, owner_local_id, remote_task_id, name, status, active_analysis_version,
-         created_at, updated_at, completed_at, error_code, error_message
+      `SELECT id, owner_local_id, remote_task_id, name, task_type, status,
+         active_analysis_version, created_at, updated_at, completed_at, error_code,
+         error_message
        FROM fill_task WHERE id = ?`
     )
     .get(taskId) as Omit<FillTaskRow, 'presentation_json'> | undefined
@@ -271,8 +285,9 @@ export function getTaskById(db: Database.Database, taskId: string): TaskRecord {
 export function listTasksByOwner(db: Database.Database, ownerLocalId: string): TaskRecord[] {
   const rows = db
     .prepare(
-      `SELECT id, owner_local_id, remote_task_id, name, status, active_analysis_version,
-         created_at, updated_at, completed_at, error_code, error_message
+      `SELECT id, owner_local_id, remote_task_id, name, task_type, status,
+         active_analysis_version, created_at, updated_at, completed_at, error_code,
+         error_message
        FROM fill_task WHERE owner_local_id = ? ORDER BY created_at DESC, rowid DESC`
     )
     .all(ownerLocalId) as Omit<FillTaskRow, 'presentation_json'>[]
@@ -334,8 +349,9 @@ export function listTasksByOwnerPage(
   ).count
   const rows = db
     .prepare(
-      `SELECT id, owner_local_id, remote_task_id, name, status, active_analysis_version,
-         created_at, updated_at, completed_at, error_code, error_message
+      `SELECT id, owner_local_id, remote_task_id, name, task_type, status,
+         active_analysis_version, created_at, updated_at, completed_at, error_code,
+         error_message
        FROM fill_task ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`
     )
     .all(...params, pageSize, (page - 1) * pageSize) as Omit<FillTaskRow, 'presentation_json'>[]
@@ -564,14 +580,16 @@ export function saveAggregate(
     const presentationJson = JSON.stringify({ progress: state.progress, steps: state.steps })
     if (!existingTask) {
       db.prepare(
-        `INSERT INTO fill_task (id, owner_local_id, remote_task_id, name, status,
+        `INSERT INTO fill_task (id, owner_local_id, remote_task_id, name, task_type, status,
            active_analysis_version, created_at, updated_at, completed_at, error_code,
            error_message, presentation_json)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
       ).run(
         state.taskId,
         state.userId,
         state.name,
+        // 任务类型只在任务行首次落库时写入，后续更新路径不触碰（创建后不可更改）。
+        state.taskType,
         state.status,
         analysisVersion,
         toStoredTime(state.createdAt),
@@ -645,6 +663,8 @@ export function saveAggregate(
         adapterVersion: state.providerBinding.adapterVersion,
         // 契约中 capabilityVersion 可选，列上 NOT NULL，缺省以空串占位（读回省略键）。
         capabilityVersion: state.providerBinding.capabilityVersion ?? '',
+        // 提示词随版本行落库（§2.4：修改即新版本，版本行存在时此处不再触碰）。
+        prompt: state.prompt,
         // 容量未检查时数值列按 0/unknown 落库；budget_context_json 保持 NULL，
         // load 端据此把 contextBudget 派生为缺省，不会读出伪容量。
         contextLimit: state.contextBudget?.providerLimit ?? 0,
@@ -740,7 +760,13 @@ export function saveAggregate(
       }
     }
 
-    // 8. 审计事件：每次成功保存一条（失败时随事务回滚，不留"保存成功"的假记录）。
+    // 8. 调用方要求的领域事件（如资料库来源回链）与聚合同事务追加：
+    //    聚合提交成功它们必然存在，聚合失败随事务一起回滚，二者不会失配。
+    for (const event of options?.taskEvents ?? []) {
+      appendTaskEvent(db, event)
+    }
+
+    // 9. 审计事件：每次成功保存一条（失败时随事务回滚，不留"保存成功"的假记录）。
     appendTaskEvent(db, {
       taskId: state.taskId,
       eventType: AGGREGATE_SAVED_EVENT_TYPE,
@@ -820,6 +846,8 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
     taskId,
     userId: taskRow.owner_local_id,
     name: taskRow.name,
+    // 任务类型来自 fill_task 行（002 起常驻列），空值防御性回落 form_fill。
+    taskType: taskRow.task_type ?? 'form_fill',
     status: taskRow.status,
     analysisVersion: taskRow.active_analysis_version ?? undefined,
     providerBinding: {
@@ -841,6 +869,9 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
   }
   if (targetFile) state.targetFile = targetFile
   if (sourceFiles.length > 0) state.sourceFiles = sourceFiles
+
+  // 任务提示词挂当前活动版本行（§2.4）：未填写（NULL）时省略键，与契约可选语义一致。
+  if (activeVersion.prompt !== null) state.prompt = activeVersion.prompt
 
   // 容量上下文：budget_context_json 有 checkedAt 才视为已完成容量检查。
   const budgetContext = parseBudgetContext(
@@ -883,6 +914,7 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
 function toArtifactDto(artifact: StoredTaskArtifact): TaskArtifact {
   return {
     artifactId: artifact.artifactId,
+    artifactType: artifact.artifactType,
     version: artifact.version,
     fileName: artifact.fileName,
     createdAt: artifact.createdAt

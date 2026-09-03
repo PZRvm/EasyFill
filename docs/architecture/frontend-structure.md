@@ -1,8 +1,8 @@
 # 前端项目骨架说明
 
-> 版本：3.5（2026-09-03 提示词必填范围修正：生成必填/填表选填【3.8 修订】）
+> 版本：3.6（2026-09-03 公共组件清单对齐阶段 4 实现：SourceFileRow 入清单，PromptField/MarkdownPreview 归界面私有；同日早前：提示词必填范围修正【3.8 修订】）
 >
-> 更新日期：2026-09-02
+> 更新日期：2026-09-03
 >
 > 工程：Electron + React + TypeScript + electron-vite
 
@@ -263,14 +263,15 @@ ErrorPanel
 FileDropZone
 FileReadStatusBadge
 ContextBudgetBar
-PromptField
-MarkdownPreview
+SourceFileRow
 LoadingState
 Pagination
 SelectField
 StatusBadge
 TextField
 ```
+
+组件归属核对（阶段 4 落地口径）：`SourceFileRow`（来源文件行：资料库回链徽标 / 已删条目提示条 / 副本缺失错误态三态渲染）为公共组件，创建页、重新执行编辑态与结果页跨界面消费【3.5/3.6 追加】；`PromptField` 归 `task-create` 私有、`MarkdownPreview` 归 `task-result` 私有（见 §5.4），不进公共清单。
 
 功能图标统一使用 `lucide-react` 按需导入并显式设置尺寸和线宽。不得使用 Emoji、Unicode 特殊字符或英文字母冒充图标；状态圆点、必填星号和页码除外。
 

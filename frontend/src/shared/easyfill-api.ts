@@ -15,6 +15,7 @@ import type {
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
+  TaskArtifactContent,
   TaskFile,
   TaskListQuery
 } from './contracts/task'
@@ -54,6 +55,12 @@ export interface EasyFillAPI {
     confirm(taskId: string): Promise<FillTaskState>
     reopenReview(taskId: string): Promise<FillTaskState>
     // 导出必须携带当前任务已登记的产物 ID，由 Main 校验归属后登记导出记录。
+    // 阶段 4：修改任务提示词（prompt 缺省表示清空，能否清空由 Main 按任务类型裁决）。
+    updatePrompt(taskId: string, prompt?: string): Promise<FillTaskState>
+    // 阶段 4：重新执行入口——完成/失败任务进入编辑态，保存后完整重跑产生新版本。
+    startRerun(taskId: string): Promise<FillTaskState>
+    // 阶段 4：读取 markdown/report 产物正文（超 1MB 截断并标记 truncated）。
+    readArtifactContent(taskId: string, artifactId: string): Promise<TaskArtifactContent>
     export(taskId: string, artifactId: string): Promise<string>
     delete(taskId: string): Promise<void>
   }

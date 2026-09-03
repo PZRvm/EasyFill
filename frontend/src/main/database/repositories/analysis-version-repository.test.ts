@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nowStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import {
   getActiveAnalysisVersion,
@@ -11,14 +12,15 @@ import {
 import type { NewAnalysisVersion } from './analysis-version-repository'
 
 // analysis_version 仓储测试：内存库 + 外键开启。重点覆盖版本不可变语义——
-// 文件集合变化只能新增版本行，旧行原样保留。
+// 文件集合变化只能新增版本行，旧行原样保留；prompt 列（002）的空值与携带读写。
 
 let db: Database.Database
 
 beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  runMigrations(db, [initialSchemaMigration])
+  // prompt 列自 002 起存在，测试库必须迁移到现行最新 Schema。
+  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
 })
 
 afterEach(() => {
@@ -73,12 +75,27 @@ describe('insertAnalysisVersion / listAnalysisVersions', () => {
     expect(listAnalysisVersions(db, 'task-1')).toEqual([
       {
         ...input,
+        prompt: null,
         requestId: null,
         startedAt: null,
         finishedAt: null,
         createdAt: expect.any(String)
       }
     ])
+  })
+
+  it('prompt 可空列：携带时原样读回，未携带读回 null（§2.4 修改即新版本）', () => {
+    insertTaskRow('task-1')
+    insertAnalysisVersion(db, makeVersionInput('task-1', 1, 'version-1', 'fileset-aaa'))
+
+    insertAnalysisVersion(db, {
+      ...makeVersionInput('task-1', 2, 'version-2', 'fileset-bbb'),
+      prompt: '请汇总这些材料中的获奖情况。'
+    })
+
+    const versions = listAnalysisVersions(db, 'task-1')
+    expect(versions[0].prompt).toBeNull()
+    expect(versions[1].prompt).toBe('请汇总这些材料中的获奖情况。')
   })
 
   it('可选列显式传入时读回为 UTC ISO 字符串', () => {

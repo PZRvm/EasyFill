@@ -217,6 +217,8 @@ function requestTaskSnapshot(taskId: string): Promise<FillTaskState> {
 
 function getFileSummary(task: FillTaskState): string {
   const sourceCount = task.sourceFiles?.length ?? 0
+  // 生成任务没有目标表：摘要只描述来源材料数量，不出现目标表表述或 undefined。
+  if (task.taskType === 'generate') return `${sourceCount} 份来源材料`
   const targetName = task.targetFile?.fileName ?? task.originalFileName
   return `${targetName} · ${sourceCount} 份来源材料`
 }

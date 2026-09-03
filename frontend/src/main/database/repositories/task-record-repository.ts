@@ -33,8 +33,8 @@ export const USER_ACTION_COLUMN_WHITELIST = [
   'created_at'
 ] as const
 
-/** 产物类型枚举，与 DDL CHECK 约束一致。 */
-export type TaskArtifactType = 'original_excel' | 'output_excel' | 'report' | 'preview'
+/** 产物类型枚举，与 DDL CHECK 约束一致（002 起 markdown 用于生成任务产物）。 */
+export type TaskArtifactType = 'original_excel' | 'output_excel' | 'report' | 'preview' | 'markdown'
 
 /**
  * Main 内部产物超集：契约 TaskArtifact（不含存储信息）叠加持久化事实列。

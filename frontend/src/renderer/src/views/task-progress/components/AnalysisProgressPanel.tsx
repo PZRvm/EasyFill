@@ -22,6 +22,16 @@ const directAnalysisSteps: ReadonlyArray<DirectAnalysisStep> = [
   { id: 'human-review', label: '等待人工处理' }
 ]
 
+// 生成任务四步序列【阶段 4】：id 与 analysis-mock-engine 的 initialGenerationSteps
+// 一一对应（适配 → 容量 → 生成 → 产物登记），文案沿用引擎口径；步骤状态仍只读
+// Main 推进的 state.steps，Renderer 不自行推进。
+const generationProgressSteps: ReadonlyArray<DirectAnalysisStep> = [
+  { id: 'adapt-inputs', label: '适配来源材料' },
+  { id: 'check-capacity', label: '复核上下文容量' },
+  { id: 'generate-output', label: '执行内容生成' },
+  { id: 'register-artifacts', label: '登记生成产物' }
+]
+
 const stepStatusLabels: Record<AnalysisStep['status'], string> = {
   pending: '等待开始',
   running: '正在处理',
@@ -255,7 +265,31 @@ function getStepStatus(task: FillTaskState, stepId: string): AnalysisStep['statu
   return 'pending'
 }
 
-function getContinueCopy(status: TaskStatus): { title: string; copy: string; action: string } {
+// 生成任务没有审核环节与目标表：完成文案指向 Markdown 结果页，草稿文案只提来源材料
+// 与任务提示词；awaiting_* 两态在生成链路不会出现，无需生成侧分支。
+function getGenerationContinueCopy(status: TaskStatus): {
+  title: string
+  copy: string
+  action: string
+} {
+  if (status === 'draft') {
+    return {
+      title: '任务需要补充材料',
+      copy: '返回任务配置页，确认来源材料和任务提示词后再开始生成。',
+      action: '继续配置'
+    }
+  }
+  return {
+    title: '任务结果已生成',
+    copy: '进入结果页查看 Markdown 生成结果，可预览、复制正文或导出 .md 文件。',
+    action: '查看结果'
+  }
+}
+
+function getContinueCopy(task: FillTaskState): { title: string; copy: string; action: string } {
+  if (task.taskType === 'generate') return getGenerationContinueCopy(task.status)
+
+  const status = task.status
   if (status === 'draft') {
     return {
       title: '任务需要补充文件',
@@ -284,16 +318,20 @@ function getContinueCopy(status: TaskStatus): { title: string; copy: string; act
   }
 }
 
-// 进度面板固定呈现直接上下文六步，只消费 Main 的权威快照，不自行推进任务。
+// 进度面板按任务类型切换步骤表与文案：填表固定六步、生成固定四步，
+// 两者都只消费 Main 的权威快照，不自行推进任务。
 export function AnalysisProgressPanel({
   task,
   onContinue
 }: AnalysisProgressPanelProps): React.JSX.Element {
+  const isGeneration = task.taskType === 'generate'
+  const progressSteps = isGeneration ? generationProgressSteps : directAnalysisSteps
+  const progressAriaLabel = isGeneration ? '任务生成进度' : '任务直接分析进度'
   const canContinue = continueStatuses.has(task.status)
-  const continueCopy = canContinue ? getContinueCopy(task.status) : null
+  const continueCopy = canContinue ? getContinueCopy(task) : null
 
   return (
-    <Wrapper as="section" aria-label="任务直接分析进度">
+    <Wrapper as="section" aria-label={progressAriaLabel}>
       <div>
         <div className="analysis-panel__progress-copy">
           <p className="analysis-panel__progress-label">任务进度</p>
@@ -302,7 +340,7 @@ export function AnalysisProgressPanel({
         <div
           className="analysis-panel__track"
           role="progressbar"
-          aria-label="任务直接分析进度"
+          aria-label={progressAriaLabel}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={task.progress}
@@ -315,7 +353,7 @@ export function AnalysisProgressPanel({
       </div>
 
       <div className="analysis-panel__steps">
-        {directAnalysisSteps.map((step) => {
+        {progressSteps.map((step) => {
           const status = getStepStatus(task, step.id)
           return (
             <div className="analysis-panel__step" key={step.id}>
@@ -354,8 +392,9 @@ export function AnalysisProgressPanel({
         <div>
           <p className="analysis-panel__notice-title">完整材料整批处理，原文件保持不变</p>
           <p className="analysis-panel__notice-copy">
-            目标表、Form Schema
-            与全部来源材料会在容量通过后进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。
+            {isGeneration
+              ? '全部来源材料与任务提示词会在容量通过后进入同一次生成请求；结果只登记为新的 Markdown 产物，不修改任何原始文件。'
+              : '目标表、Form Schema 与全部来源材料会在容量通过后进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。'}
           </p>
         </div>
       </aside>

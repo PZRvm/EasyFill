@@ -3,6 +3,7 @@ import type {
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
+  TaskArtifactContent,
   TaskFile,
   TaskListQuery
 } from '@shared/contracts/task'
@@ -47,5 +48,17 @@ export const tasksApi = Object.freeze({
   // 导出必须携带已登记产物 ID；缺省导出已随旧结果页一并退役。
   export: (taskId: string, artifactId: string): Promise<string> =>
     invokeEasyFill(IPC_CHANNELS.tasks.export, { taskId, artifactId }),
+  // 阶段 4：修改任务提示词（prompt 缺省表示清空，是否允许由 Main 按任务类型裁决）。
+  updatePrompt: (taskId: string, prompt?: string): Promise<FillTaskState> =>
+    invokeEasyFill(
+      IPC_CHANNELS.tasks.updatePrompt,
+      prompt === undefined ? { taskId } : { taskId, prompt }
+    ),
+  // 阶段 4：重新执行入口（仅完成/失败任务可进入，编辑后完整重跑产生新版本）。
+  startRerun: (taskId: string): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.startRerun, { taskId }),
+  // 阶段 4：读取 markdown/report 产物正文（超 1MB 截断并标记 truncated）。
+  readArtifactContent: (taskId: string, artifactId: string): Promise<TaskArtifactContent> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.readArtifactContent, { taskId, artifactId }),
   delete: (taskId: string): Promise<void> => invokeEasyFill(IPC_CHANNELS.tasks.delete, { taskId })
 })

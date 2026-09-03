@@ -24,7 +24,7 @@ describe('类型化 Preload API', () => {
     electronMocks.invoke.mockResolvedValue({ ok: true, data: undefined })
   })
 
-  it('34 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('37 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -51,7 +51,7 @@ describe('类型化 Preload API', () => {
     await authApi.logout()
     await authApi.getSession()
     await authApi.clearSession()
-    await tasksApi.createDraft({ name: '直接上下文任务' })
+    await tasksApi.createDraft({ taskType: 'form_fill', name: '直接上下文任务' })
     await tasksApi.list()
     await tasksApi.get('task-1')
     await tasksApi.setTargetFile('task-1')
@@ -67,6 +67,10 @@ describe('类型化 Preload API', () => {
     await tasksApi.confirm('task-1')
     await tasksApi.reopenReview('task-1')
     await tasksApi.export('task-1', 'artifact-1')
+    await tasksApi.updatePrompt('task-1', '新的填写口径')
+    await tasksApi.updatePrompt('task-1')
+    await tasksApi.startRerun('task-1')
+    await tasksApi.readArtifactContent('task-1', 'artifact-1')
     await tasksApi.delete('task-1')
     await libraryApi.addFiles()
     await libraryApi.list()
@@ -78,8 +82,8 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 16→17 方法（2.5 新增从资料库加入）：逐一绑定唯一 Channel，无重复。
-    expect(taskChannels).toHaveLength(17)
+    // tasks 域 17→20 方法（阶段 4 新增提示词修改/重执行/产物正文读取）：唯一 Channel，无重复。
+    expect(taskChannels).toHaveLength(20)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     expect(electronMocks.invoke.mock.calls).toEqual([
       [IPC_CHANNELS.system.checkStartup, undefined],
@@ -91,7 +95,7 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.auth.logout, undefined],
       [IPC_CHANNELS.auth.getSession, undefined],
       [IPC_CHANNELS.auth.clearSession, undefined],
-      [IPC_CHANNELS.tasks.createDraft, { name: '直接上下文任务' }],
+      [IPC_CHANNELS.tasks.createDraft, { taskType: 'form_fill', name: '直接上下文任务' }],
       [IPC_CHANNELS.tasks.list, undefined],
       [IPC_CHANNELS.tasks.get, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.setTargetFile, { taskId: 'task-1' }],
@@ -110,6 +114,10 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.confirm, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.reopenReview, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.export, { taskId: 'task-1', artifactId: 'artifact-1' }],
+      [IPC_CHANNELS.tasks.updatePrompt, { taskId: 'task-1', prompt: '新的填写口径' }],
+      [IPC_CHANNELS.tasks.updatePrompt, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.startRerun, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.readArtifactContent, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.delete, { taskId: 'task-1' }],
       [IPC_CHANNELS.library.addFiles, undefined],
       [IPC_CHANNELS.library.list, undefined],

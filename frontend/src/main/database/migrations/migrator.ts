@@ -4,7 +4,16 @@ import { copyFileSync, existsSync, renameSync, statSync } from 'node:fs'
 // 迁移器：负责 schema_version 表维护、逐版本事务迁移、失败自动回滚，
 // 以及打开连接前的库文件级操作（旧知识库库文件备份改名、迁移前带时间戳备份）。
 // 本模块只做结构演进，不读写任何业务表数据；表结构权威来源为
-// docs/architecture/database-design.md，DDL 唯一入口是 001-initial-schema.ts。
+// docs/architecture/database-design.md，已发布迁移的 DDL 入口是
+// 001-initial-schema.ts（冻结，后续演进一律新增编号迁移文件）。
+//
+// ===== 迁移外键窗口 =====
+// PRAGMA foreign_keys 是连接级开关，且在事务内是空操作（BEGIN 之后切换不生效），
+// 因此必须在任何 BEGIN 之前切换。runMigrations 会先读取并关闭外键、等全部
+// 待执行版本 COMMIT 后再恢复原值：表重建类迁移（002 起"建新表 → 回填 → DROP →
+// 改名"）需要 DROP 被子表引用的父表，若在外键开启下执行，DROP 会级联清空子表
+// 数据。窗口关闭期间引用完整性由迁移内的 PRAGMA foreign_key_check 空结果断言
+// 与迁移前字节级备份兜底。
 
 /** 单个迁移定义：up 在独立事务中执行，抛错即整体回滚该版本。 */
 export interface Migration {
@@ -50,7 +59,10 @@ function readCurrentVersion(db: Database.Database): number {
  * - 每个待执行版本包裹在独立 BEGIN IMMEDIATE 事务中：DDL 与 schema_version 写入
  *   要么同时生效、要么同时回滚（SQLite 的 DDL 可回滚），中途失败自动回滚该版本；
  * - 已应用版本幂等跳过；迁移列表版本号必须从 1 开始严格连续，库内版本高于
- *   程序已知版本时拒绝执行（防降级运行旧程序写坏新库）。
+ *   程序已知版本时拒绝执行（防降级运行旧程序写坏新库）；
+ * - 存在待执行版本时开启"外键窗口"（见模块头注释）：事务外关闭 foreign_keys、
+ *   全部版本 COMMIT（或失败回滚）后恢复调用前的原值，保证迁移结束后连接的
+ *   外键强制状态与调用前完全一致。
  */
 export function runMigrations(db: Database.Database, migrations: readonly Migration[]): number {
   migrations.forEach((migration, index) => {
@@ -73,22 +85,33 @@ export function runMigrations(db: Database.Database, migrations: readonly Migrat
     throw new Error(`数据库 Schema 版本（${current}）高于程序已知版本（${latest}），拒绝继续迁移`)
   }
 
-  for (const migration of migrations) {
-    if (migration.version <= current) continue
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      migration.up(db)
-      db.prepare('INSERT INTO schema_version (version, name, applied_at) VALUES (?, ?, ?)').run(
-        migration.version,
-        migration.name,
-        Date.now()
-      )
-      db.exec('COMMIT')
-    } catch (error) {
-      // 回滚整个迁移事务：恢复 DDL 并丢弃版本登记，原库内容保持迁移前状态。
-      db.exec('ROLLBACK')
-      throw error
+  const pending = migrations.filter((migration) => migration.version > current)
+  if (pending.length === 0) return current
+
+  // 外键窗口：在首个 BEGIN 之前读取并关闭外键（事务内切换是空操作，见模块头注释）。
+  const originalForeignKeys = db.pragma('foreign_keys', { simple: true }) as number
+  db.pragma('foreign_keys = OFF')
+  try {
+    for (const migration of pending) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        migration.up(db)
+        db.prepare('INSERT INTO schema_version (version, name, applied_at) VALUES (?, ?, ?)').run(
+          migration.version,
+          migration.name,
+          Date.now()
+        )
+        db.exec('COMMIT')
+      } catch (error) {
+        // 回滚整个迁移事务：恢复 DDL 并丢弃版本登记，原库内容保持迁移前状态。
+        db.exec('ROLLBACK')
+        throw error
+      }
     }
+  } finally {
+    // 无论全部成功还是中途失败，都把连接的外键设置恢复为进入窗口前的原值；
+    // 此时已不在任何事务内（COMMIT/ROLLBACK 均已结束），PRAGMA 切换真实生效。
+    db.pragma(`foreign_keys = ${originalForeignKeys ? 'ON' : 'OFF'}`)
   }
   return current
 }

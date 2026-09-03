@@ -1,8 +1,8 @@
 # 项目开发进度
 
-> 更新日期：2026-09-02
+> 更新日期：2026-09-03
 >
-> 当前阶段：阶段 3 已完成（2026-09-02）；下一步进入阶段 4 新增页面与交互 Mock【3.6 重排】
+> 当前阶段：阶段 4 已完成（2026-09-03）；下一步进入阶段 5 Flask 鉴权、文件适配与直接分析【3.6 重排】
 >
 > 软件名称：易填通
 
@@ -31,7 +31,7 @@ EasyFill 当前只做智能填表：
 | 阶段 2   | 客户端任务存储、文件生命周期与本地资料库存储  | **已完成**（2026-09-02）；SQLite 15 表 + 迁移器、真实文件副本与对话框、服务端分页、E2E 10 项含重启持久化，finish review 修复轮闭环 |
 | 阶段 2.5 | 任务来源材料接入本地资料库（PRD 3.2）        | **已完成**（2026-09-02）；显式复制语义、选择器与 IPC、E2E 11 项，审查 6 项修复闭环 |
 | 阶段 3   | 后端骨架与整体数据库设计【3.4 变更】         | **已完成**（2026-09-02）；Flask 骨架 + 7 表迁移底座 + /api/health + ER 图 + 接口文档，101 后端测试全绿，审查 4 中 8 低全部处置 |
-| 阶段 4   | 新增页面与交互 Mock（任务类型/说明/重执行/Markdown/韧性）【3.6 重排】 | 未开始                                                  |
+| 阶段 4   | 数据库 v2 迁移与新增页面 Mock（双库 task_type/prompt/prompt_hash/markdown + 任务类型/提示词/重执行/韧性）【3.6/3.9 重排】 | **已完成**（2026-09-03）；客户端 002 + 服务端 Alembic 002 双库迁移（含迁移器外键窗口）、任务类型二选一与 PromptField、Markdown 结果页、重新执行编辑态（复用创建页 resume）、韧性三态 SourceFileRow 公共组件与三个新 IPC 通道，前端 457 / 后端 107 单测与 E2E 14 项（core-flow 11 + generation-flow 3）全绿 |
 | 阶段 5   | Flask 鉴权、文件适配、Provider 与直接分析（原阶段 4）【3.6 重排】 | 未开始                                                  |
 | 阶段 6   | 生成任务后端接入（原阶段 4.5）【3.6 重排】 | 未开始                                                          |
 | 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | 未开始                                                          |
@@ -102,7 +102,11 @@ EasyFill 当前只做智能填表：
 
 2026-09-03（PRD 3.7/3.8）任务说明正名为**任务提示词**（本质是提供给 AI 的提示词、与上传文件同为模型核心输入）并修正必填范围（生成任务必填、填表任务选填）；界面草图（§5.4 提示词区块与任务类型）、前端骨架、数据库说明（含 ER 图合并为单一文档、`analysis_version.prompt` 入字段表）、功能清单、规格（GEN-003/REX-001）、开发阶段与步骤路线均已同步【3.7/3.8 修订】。
 
-下一步进入[阶段 4：新增页面与交互 Mock](./steps/04-task-type-pages-mock.md)。
+2026-09-03（3.9 重排）双库 v2 数据库迁移（客户端 002 + 服务端 Alembic 002：task_type / prompt / prompt_hash / markdown 产物）自阶段 6 前移至阶段 4 一次落齐，阶段 5—9 零数据库结构变更【3.9 重排】。
+
+阶段 4 已于 2026-09-03 验收完成（[计划](../notes/plans/20260903012507-阶段4数据库v2迁移与任务类型页面Mock开发计划.md)、[需求](./steps/04-task-type-pages-mock.md)）：双库 v2 迁移一次落齐——客户端 `002-task-type-prompt`（`fill_task.task_type` CHECK 默认 `form_fill` 回填、`analysis_version.prompt` 可空列、`task_artifact` CHECK 扩 `markdown`；迁移器新增外键窗口 + `foreign_key_check` 断言，v1 数据一字不丢）与服务端 `0002_remote_task_generation`（`remote_task.task_type` 默认 `form_fill` + `prompt_hash` 可空指纹列，models.py 对齐，upgrade/downgrade 往返测试）。页面层：创建页任务类型二选一 + PromptField（生成必填/填表选填、4000 字上限）；进度/结果页按 `taskType` 条件渲染，生成结果页含 MarkdownPreview（等宽原文预览）、复制与 `.md` 导出、版本历史；重新执行编辑态复用创建页 resume 形态（保存即新版本完整重跑，旧版本与产物保留可查）。韧性三态：`libraryOrigin` 经 `library_source_linked` 事件快照 + 组装时按 entryId 对照 `library_entry` 存在性计算（两域零跨引用），已删条目提示条与副本缺失文件级 FILE_MISSING 错误态无崩溃路径，SourceFileRow 提升为公共组件。新增 `tasks:update-prompt` / `tasks:start-rerun` / `tasks:read-artifact-content` 三个 IPC 通道（preload 白名单 37 方法）；服务层新增 TASK_PROMPT_REQUIRED、TASK_TYPE_MISMATCH、TASK_NOT_RERUNNABLE、TASK_ARTIFACT_NOT_READABLE、TASK_ARTIFACT_READ_FAILED 错误码。收尾波次（步骤 12）已交付 generation-flow E2E 3 项（生成闭环与重执行新版本、填表携带提示词回归、韧性三态）并全量通过：typecheck / lint / 单测 457 / E2E 14（含构建）/ 后端 ruff·format·pytest 107 全绿，重启持久化 E2E 证明在生成闭环用例内。
+
+下一步进入[阶段 5：Flask 鉴权、文件适配与直接分析](./steps/05-direct-context-analysis.md)。
 
 ## 6. 常用验证命令
 

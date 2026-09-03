@@ -189,6 +189,36 @@ export function getLibraryEntryById(
   return toStoredEntry(row, loadEntryTags(db, [entryId]).get(entryId) ?? [])
 }
 
+/**
+ * 按 id 批量读取当前 owner 的条目【阶段 4 步骤 5 追加】：任务来源回链（libraryOrigin）
+ * 的组装态查询——任务侧持有的 entryId 列表经一次 IN 查询对齐当前条目存在性，
+ * 避免逐文件查询造成 N+1 放大。
+ *
+ * owner 隔离与 getLibraryEntryById 同口径：他 owner 的 id 视同不存在（不泄露存在性）。
+ * 返回 entryId → 条目映射；调用方负责入参去重（重复 id 映射天然幂等）。
+ * tags 固定为空数组：回链消费方只读 name/存在性，不触发标签 join 的额外查询。
+ */
+export function getLibraryEntriesByIds(
+  db: Database.Database,
+  ownerLocalId: string,
+  entryIds: readonly string[]
+): Map<string, StoredLibraryEntry> {
+  const entriesById = new Map<string, StoredLibraryEntry>()
+  const uniqueIds = [...new Set(entryIds)]
+  if (uniqueIds.length === 0) return entriesById
+  const placeholders = uniqueIds.map(() => '?').join(', ')
+  const rows = db
+    .prepare(
+      `SELECT ${ENTRY_COLUMNS} FROM library_entry
+       WHERE owner_local_id = ? AND id IN (${placeholders})`
+    )
+    .all(ownerLocalId, ...uniqueIds) as LibraryEntryRow[]
+  for (const row of rows) {
+    entriesById.set(row.id, toStoredEntry(row, []))
+  }
+  return entriesById
+}
+
 /** 同 owner 同内容 Hash 查重（重复提示依据）；跨 owner 的相同内容不算重复。 */
 export function findByOwnerAndHash(
   db: Database.Database,

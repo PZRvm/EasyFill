@@ -121,7 +121,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     })
     await expect(privacyConfirmation).toBeEnabled()
     await privacyConfirmation.click()
-    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
 
     // Conflict 选择候选、Missing 手填、Inferred 接受推断，逐字段保存草稿；
@@ -189,7 +189,7 @@ test('容量超限时阻断完整分析并可在移除材料后恢复', async ()
     await expect(page.getByText('容量已超限')).toBeVisible()
     await expect(page.getByText(/完整文件集合预计超过/)).toBeVisible()
     await expect(page.getByRole('checkbox', { name: /完整发送/ })).toBeDisabled()
-    await expect(page.getByRole('button', { name: '开始完整分析' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '开始分析' })).toBeDisabled()
 
     await page
       .getByRole('button', { name: /移除来源材料/ })
@@ -250,7 +250,7 @@ test('AI 超时失败展示可重试错误且不产生部分结果', async () =>
     await expect(page.getByText('容量可用')).toBeVisible()
 
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
-    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByText('AI 服务响应超时，请重试同一输入集')).toBeVisible()
     await expect(page).toHaveURL(/#\/tasks\/new/)
   } finally {
@@ -291,7 +291,7 @@ test('Provider 实际拒绝完整文件集合', async () => {
     await expect(page.getByText('容量可用')).toBeVisible()
 
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
-    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByText('Provider 实际拒绝了完整文件集合')).toBeVisible()
     await expect(page).toHaveURL(/#\/tasks\/new/)
   } finally {
@@ -552,7 +552,7 @@ test('从资料库选择来源材料完成完整分析', async () => {
     await page.getByRole('button', { name: '准备文件并检查容量' }).click()
     await expect(page.getByText('容量可用')).toBeVisible()
     await page.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }).click()
-    await page.getByRole('button', { name: '开始完整分析' }).click()
+    await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
 
     expect(runtimeErrors).toEqual([])

@@ -4,6 +4,12 @@ import { pageQuerySchema } from './pagination'
 import { reportSummarySchema, validationIssueSchema } from './report'
 
 export const fieldStatusSchema = z.enum(['Confirmed', 'Inferred', 'Missing', 'Conflict'])
+// 任务类型【3.5 追加】：form_fill 填表 / generate 生成；创建后不可更改，
+// 决定后续工作流分叉（生成任务无目标表/Form Schema/字段决策）。
+export const taskTypeSchema = z.enum(['form_fill', 'generate'])
+// 任务提示词长度上限【3.6/3.8 追加】：生成指令/填写口径的自然语言上限，
+// 4000 字符覆盖常规说明同时阻断超长文本进入模型上下文与库列。
+export const TASK_PROMPT_MAX_LENGTH = 4_000
 // 阶段 1 状态机只覆盖直接上下文任务流；新增或调整状态必须同步 task-route 与页面映射。
 export const taskStatusSchema = z.enum([
   'draft',
@@ -102,12 +108,23 @@ export const sourceReferenceSchema = z
   .strict()
 
 // 公开 TaskFile 不包含 localRef 或绝对路径；文件系统引用只允许存在于 Main 内部模型。
+// libraryOrigin【3.6 追加】：来源文件来自资料库副本时的回链信息——deleted 仅如实反映
+// 条目当前存在性（副本语义：删除条目不影响任务文件），由 Main 组装态时计算。
+export const libraryOriginSchema = z
+  .object({
+    entryId: z.string().min(1),
+    entryName: z.string().min(1),
+    deleted: z.boolean()
+  })
+  .strict()
+
 export const taskFileSchema = z
   .object({
     id: z.string().min(1),
     taskId: z.string().min(1),
     role: taskFileRoleSchema,
     sourceId: z.string().min(1).optional(),
+    libraryOrigin: libraryOriginSchema.optional(),
     fileName: z.string().min(1),
     extension: z.string().min(1),
     mimeType: z.string().min(1),
@@ -303,12 +320,32 @@ export const fillReportSchema = reportSummarySchema
   })
   .strict()
 
+// 产物类型【3.5 追加 markdown】：生成任务的 Markdown 输出与填表任务的
+// Excel/报告产物共用产物登记链路；枚举与数据库 task_artifact.artifact_type CHECK 对齐。
+export const taskArtifactTypeSchema = z.enum([
+  'original_excel',
+  'output_excel',
+  'report',
+  'preview',
+  'markdown'
+])
+
 export const taskArtifactSchema = z
   .object({
     artifactId: z.string().min(1),
+    artifactType: taskArtifactTypeSchema,
     version: z.number().int().positive(),
     fileName: z.string().min(1),
     createdAt: z.string().datetime({ offset: true })
+  })
+  .strict()
+
+// 产物正文读取结果【3.5 追加】：供 Markdown 预览/复制消费；超过读取上限时
+// truncated=true 且 text 为截断后内容，Renderer 必须按截断态提示。
+export const taskArtifactContentSchema = z
+  .object({
+    text: z.string(),
+    truncated: z.boolean()
   })
   .strict()
 
@@ -328,13 +365,19 @@ export const fillTaskStateSchema = z
     taskId: z.string().min(1),
     userId: z.string().min(1),
     name: z.string().min(1),
+    taskType: taskTypeSchema,
     status: taskStatusSchema,
     analysisVersion: z.number().int().positive().optional(),
     providerBinding: providerBindingSchema,
     targetFile: taskFileSchema.optional(),
     sourceFiles: z.array(taskFileSchema).optional(),
     contextBudget: contextBudgetSchema.optional(),
-    originalFileName: z.string().min(1),
+    // 任务提示词【3.6/3.8】：生成任务必填、填表任务选填；随版本进入模型上下文，
+    // 修改即产生新 Analysis Version。生成任务在创建与重执行保存时由服务层强制非空。
+    prompt: z.string().min(1).max(TASK_PROMPT_MAX_LENGTH).optional(),
+    // 生成任务无目标表：originalFileName 仅填表任务在选定目标后有意义，
+    // draft 态（尚未选目标）允许缺省，由服务层在进入分析前校验填表任务必须存在。
+    originalFileName: z.string().min(1).optional(),
     progress: z.number().min(0).max(100),
     steps: z.array(analysisStepSchema),
     formSchema: formSchemaSchema.optional(),
@@ -352,9 +395,26 @@ export const fillTaskStateSchema = z
   })
   .strict()
 
+// 创建任务入参：任务类型必选且创建后不可更改；生成任务必须携带提示词（superRefine）。
 export const createTaskDraftInputSchema = z
   .object({
-    name: z.string().trim().min(1).max(80)
+    name: z.string().trim().min(1).max(80),
+    taskType: taskTypeSchema,
+    prompt: z.string().trim().min(1).max(TASK_PROMPT_MAX_LENGTH).optional()
+  })
+  .strict()
+  .superRefine((input, context) => {
+    if (input.taskType === 'generate' && !input.prompt) {
+      context.addIssue({ code: 'custom', message: '生成任务必须填写任务提示词' })
+    }
+  })
+
+// 修改任务提示词入参【3.6 追加】：仅在任务可编辑状态接受；prompt 缺省表示清空
+// （填表任务允许，生成任务清空由服务层拒绝），长度上限与创建一致。
+export const updateTaskPromptInputSchema = z
+  .object({
+    taskId: z.string().min(1),
+    prompt: z.string().trim().min(1).max(TASK_PROMPT_MAX_LENGTH).optional()
   })
   .strict()
 
@@ -406,6 +466,7 @@ export const submitReviewInputSchema = z
   .strict()
 
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
+export type TaskType = z.infer<typeof taskTypeSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
 export type TaskFilter = z.infer<typeof taskFilterSchema>
 // 入参类型取 z.input：page/pageSize 有默认值，调用方可以省略（省略即契约默认页）。
@@ -426,8 +487,12 @@ export type AnalysisStep = z.infer<typeof analysisStepSchema>
 export type FillReport = z.infer<typeof fillReportSchema>
 export type FillTaskState = z.infer<typeof fillTaskStateSchema>
 export type TaskArtifact = z.infer<typeof taskArtifactSchema>
+export type TaskArtifactType = z.infer<typeof taskArtifactTypeSchema>
+export type TaskArtifactContent = z.infer<typeof taskArtifactContentSchema>
+export type LibraryOrigin = z.infer<typeof libraryOriginSchema>
 export type TaskActivity = z.infer<typeof taskActivitySchema>
 export type CreateTaskDraftInput = z.infer<typeof createTaskDraftInputSchema>
+export type UpdateTaskPromptInput = z.infer<typeof updateTaskPromptInputSchema>
 export type ReviewDecisionInput = z.infer<typeof reviewDecisionInputSchema>
 export type ReviewInput = z.infer<typeof reviewInputSchema>
 export type TaskIdInput = z.infer<typeof taskIdInputSchema>

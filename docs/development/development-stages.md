@@ -1,8 +1,8 @@
 # EasyFill（易填通）MVP 开发阶段计划
 
-> 版本：3.8
+> 版本：4.0（2026-09-03 阶段 4 完成登记：双库 v2 迁移与新增页面 Mock 闭环；同日早前：双库 v2 迁移前移至阶段 4，后续阶段零数据库结构变更【3.9 重排】）
 >
-> 更新日期：2026-09-02
+> 更新日期：2026-09-03
 >
 > 周期目标：一个月内跑通“一张目标 Excel + 多份来源文档”的直接上下文智能填表闭环
 
@@ -14,7 +14,7 @@
 → 本地资料库前端 Mock 闭环（仅元数据）
 → 客户端任务数据库和受控文件目录
 → Flask 后端骨架与整体数据库设计【3.4 变更】
-→ 新增页面与交互 Mock（任务类型/说明/重执行/Markdown/韧性）【3.6 重排】
+→ 数据库 v2 迁移与新增页面 Mock（双库结构演进一次落齐）【3.6/3.9 重排】
 → Flask 用户鉴权、逐文件 MarkItDown 适配、Form Schema 与容量预检
 → Provider 和直接上下文工作流
 → 人工审核、Excel 写入、校验、报告和历史
@@ -68,21 +68,26 @@
 | 1.5  | 本地资料库前端（Mock）        | 资料库页面、导航与 library 域 Mock 闭环【3.1 追加】     |
 | 2    | 客户端任务存储与文件生命周期 | SQLite、任务目录、附件、版本仓储和资料库真实存储【3.1 追加】 |
 | 3    | 后端骨架与整体数据库设计     | Flask 骨架、后端数据库、迁移与测试底座【3.4 变更】    |
-| 4    | 新增页面与交互 Mock【3.6 重排】 | 任务类型二选一、任务提示词（生成必填/填表选填）、重新执行编辑、Markdown 结果页与韧性提示 |
+| 4    | 数据库 v2 迁移与新增页面 Mock【3.6/3.9 重排】 | 双库 v2 迁移（task_type/prompt/prompt_hash/markdown）+ 任务类型二选一、任务提示词、重新执行编辑、Markdown 结果页与韧性提示 |
 | 5    | 后端鉴权与直接分析【3.6 重排】 | JWT、MarkItDown 文件适配、Form Schema、Context Budget、Provider、LangGraph 和字段决策 |
-| 6    | 生成任务后端接入【3.6 重排】 | 生成 API、提问/说明版本化、Markdown 产物真实闭环 |
+| 6    | 生成任务后端接入【3.6/3.9 重排】 | 生成 API 与工作流分叉、Markdown 产物真实闭环（存储结构由阶段 4 交付） |
 | 7    | 人工审核与 Excel 自动填写    | 风险处理、来源审核和新 Excel 产物                     |
 | 8    | 校验、报告、历史与清理       | 校验报告、版本历史和临时文件清理                      |
 | 9    | 联调与比赛发布               | 双场景 E2E（含生成与重新执行）、Windows/macOS 包和演示材料 |
 
 ## 5. 各阶段任务
 
-### 5.6 阶段 4：新增页面与交互 Mock【3.6 追加】
+### 5.6 阶段 4：数据库 v2 迁移与新增页面 Mock【3.6 追加，3.9 重排】
 
 > 前置：阶段 1—3 已完成（Mock 基础设施 + 真实本地存储）。按阶段 1/1.5 的 Mock 闭环模式交付 3.5/3.6 的全部前端面，分析推进仍由 `analysis-mock-engine` 承担。
+>
+> 已于 2026-09-03 完成：双库 v2 迁移（客户端 002 + 服务端 Alembic 002）与任务类型二选一、任务提示词、Markdown 结果页、重新执行编辑态、韧性三态 Mock 闭环全部落地（前端 457 / 后端 107 单测与 E2E 14 项全绿）；进度详情见 [process.md](../process.md)。
 
 任务：
 
+- 客户端 v2 迁移：`fill_task.task_type`、`analysis_version.prompt`（生成必填 / 填表选填）、`task_artifact.artifact_type` 扩 `markdown`（database-design §2.13）；仓储与契约接线、升降级/幂等测试【3.9 前移】。
+- 服务端 v2 迁移：`remote_task.task_type` 与 `remote_task.prompt_hash`（database-design §3.9，原文不落服务端）；Alembic 002 与模型一致性测试【3.9 前移】。
+- 重启持久化（单测 + E2E）：task_type/prompt/markdown 产物跨重启保留【3.9 前移】。
 - 任务创建页任务类型二选一：填表（目标表 + 来源文件 + 选填任务提示词）/ 生成（来源文件 + 必填任务提示词，无目标表）【3.8 修订】。
 - 生成任务 Mock 闭环：创建 → 进度 → Markdown 结果页（预览/复制/导出 `.md` Mock）→ 历史版本。
 - 重新执行 Mock：任务详情/结果页“重新执行”入口 → 编辑态（移除/新增来源文件、修改说明/提问）→ 新版本 Mock 分析。
@@ -136,7 +141,6 @@
 
 任务：
 
-- 客户端 v2 迁移：`fill_task.task_type`、`analysis_version.prompt`（生成必填 / 填表可选）、`task_artifact.artifact_type` 扩 `markdown`（database-design §2.13）；服务端 v2 迁移：`remote_task.task_type` 与 `remote_task.prompt_hash`（database-design §3.9）。
 - 后端生成 API：复用逐文件 MarkItDown 适配与两级 Context Budget，单次模型生成 Markdown，非空与长度校验后登记产物。
 - 生成任务状态机为填表任务子集（不进入 awaiting_user_input/filling/validating）。
 - 客户端接线真实生成链路；结果页 Markdown 预览、复制与 `.md` 导出真实化；重新提问生成新版本，旧版本保留。

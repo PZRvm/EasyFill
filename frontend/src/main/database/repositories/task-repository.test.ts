@@ -1,11 +1,13 @@
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
+import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import { getActiveAnalysisVersion, listAnalysisVersions } from './analysis-version-repository'
 import { getFieldDecisions } from './field-decision-repository'
 import { getFormSchema } from './form-schema-repository'
 import { getTaskFiles } from './task-file-repository'
+import { listTaskEvents } from './task-record-repository'
 import {
   createTask,
   deleteTaskById,
@@ -30,14 +32,15 @@ import { isEasyFillError } from '@shared/errors'
 // 任务聚合仓储测试：内存库 + 外键开启（与叶子仓储测试同一写法，绝不触碰真实数据目录）。
 // 重点覆盖：完整态 round-trip（派生域一律用导出的派生函数构造夹具）、
 // 单事务中途失败整体回滚、版本不可变（文件集合变化新版本 + 旧版本原样保留）、
-// 同版本全量替换、fill_task 行级 CRUD 与 load 的缺失语义。
+// 同版本全量替换、fill_task 行级 CRUD（含 task_type 创建后不可更改）与 load 的缺失语义。
 
 let db: Database.Database
 
 beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  runMigrations(db, [initialSchemaMigration])
+  // 聚合读写覆盖 task_type/prompt（002 列），测试库迁移到现行最新 Schema。
+  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
 })
 
 afterEach(() => {
@@ -148,6 +151,7 @@ function makeOutputArtifact(
 function toArtifactDto(artifact: TypedArtifact): NonNullable<FillTaskState['artifacts']>[number] {
   return {
     artifactId: artifact.artifactId,
+    artifactType: artifact.artifactType,
     version: artifact.version,
     fileName: artifact.fileName,
     createdAt: artifact.createdAt
@@ -436,6 +440,7 @@ function buildCompleteState(
     taskId,
     userId: 'user-agg',
     name: '2026 奖学金申请',
+    taskType: 'form_fill',
     status: 'completed',
     analysisVersion: overrides.analysisVersion ?? 3,
     providerBinding: { ...FIXTURE_BINDING },
@@ -450,6 +455,7 @@ function buildCompleteState(
     validationIssues: issues,
     artifacts: artifacts.map((artifact) => ({
       artifactId: artifact.artifactId,
+      artifactType: artifact.artifactType,
       version: artifact.version,
       fileName: artifact.fileName,
       createdAt: artifact.createdAt
@@ -520,6 +526,31 @@ describe('fill_task 行级 CRUD', () => {
     }
     expectErrorCode(deleted, 'TASK_NOT_FOUND')
     expect(listTasksByOwner(db, 'user-a')).toEqual([])
+  })
+
+  it('task_type 随创建落库且创建后不可更改：缺省 form_fill，读取携带真实类型', () => {
+    // 缺省创建：未显式携带类型时落列默认值 form_fill（与 002 迁移回填口径一致）。
+    createTask(db, { taskId: 'task-type-default', ownerLocalId: 'user-a', name: '缺省类型' })
+    expect(getTaskById(db, 'task-type-default').taskType).toBe('form_fill')
+
+    // 生成任务：创建路径显式携带，行读取与列表读取都携带真实类型。
+    createTask(db, {
+      taskId: 'task-type-generate',
+      ownerLocalId: 'user-a',
+      name: '生成任务',
+      taskType: 'generate'
+    })
+    expect(getTaskById(db, 'task-type-generate').taskType).toBe('generate')
+    // 同批插入同毫秒，列表最新在前：generate 在前、default 在后。
+    expect(listTasksByOwner(db, 'user-a').map((task) => [task.id, task.taskType])).toEqual([
+      ['task-type-generate', 'generate'],
+      ['task-type-default', 'form_fill']
+    ])
+
+    // updateTaskCore 的可变列不包含 task_type：任何更新路径都无法改写任务类型。
+    updateTaskCore(db, 'task-type-generate', { name: '改名后的生成任务' })
+    expect(getTaskById(db, 'task-type-generate').name).toBe('改名后的生成任务')
+    expect(getTaskById(db, 'task-type-generate').taskType).toBe('generate')
   })
 })
 
@@ -614,6 +645,7 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
       taskId: TASK_ID,
       userId: 'user-agg',
       name: '文件读取失败场景',
+      taskType: 'form_fill',
       status: 'failed',
       analysisVersion: 3,
       providerBinding: { ...FIXTURE_BINDING },
@@ -656,6 +688,41 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
     saveAggregate(db, state, filesOf(targetFile, [failedSource]), { fileSetHash: 'fileset-v3' })
 
     expect(loadAggregate(db, TASK_ID)).toEqual(state)
+  })
+
+  it('生成任务 round-trip：task_type=generate 与提示词随版本行落库并完整恢复', () => {
+    // 生成任务无目标表：只有来源文件，提示词挂版本行（§2.4 修改即新版本）。
+    const sourceFiles = makeSourceFiles('task-generate')
+    const state: FillTaskState = {
+      taskId: 'task-generate',
+      userId: 'user-agg',
+      name: '生成个人陈述',
+      taskType: 'generate',
+      status: 'completed',
+      analysisVersion: 1,
+      providerBinding: { ...FIXTURE_BINDING },
+      sourceFiles,
+      prompt: '请依据材料生成一份个人陈述，突出学业表现。',
+      originalFileName: '尚未选择目标工作簿',
+      progress: 100,
+      steps: structuredClone(COMPLETED_STEPS),
+      decisions: [],
+      validationIssues: [],
+      createdAt: NOW,
+      updatedAt: NOW
+    }
+    const files = sourceFiles.map((file) => ({
+      file,
+      pathRef: `tasks/task-generate/files/${file.id}${file.extension}`
+    }))
+    saveAggregate(db, state, files, { fileSetHash: 'fileset-generate' })
+
+    const loaded = loadAggregate(db, 'task-generate')
+    expect(loaded).toEqual(state)
+
+    // 版本行真实持有 prompt 与任务的生成类型事实。
+    const [version] = listAnalysisVersions(db, 'task-generate')
+    expect(version.prompt).toBe('请依据材料生成一份个人陈述，突出学业表现。')
   })
 
   it('同一版本重复保存：决策与容量事实按最新状态全量替换，版本行不新增', () => {
@@ -748,6 +815,58 @@ describe('聚合保存的事务边界', () => {
   })
 })
 
+describe('SaveAggregateOptions.taskEvents 与聚合同事务（审查 L6）', () => {
+  it('聚合成功时 linkage 事件随事务落库，与审计事件并存', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+    const linkageEvent = {
+      taskId: TASK_ID,
+      eventType: 'library_source_linked',
+      detail: { taskFileId: 'src-1', sourceId: 'lib-1', entryId: 'entry-1', entryName: '实习证明' }
+    }
+
+    saveAggregate(db, state, files, {
+      fileSetHash: 'fileset-v3',
+      artifactFacts: facts,
+      taskEvents: [linkageEvent]
+    })
+
+    const types = listTaskEvents(db, TASK_ID).map((event) => event.eventType)
+    expect(types).toContain('library_source_linked')
+    // 审计事件仍在（聚合保存本身的一条）。
+    expect(countRows('task_event')).toBe(2)
+  })
+
+  it('聚合保存失败时 linkage 事件随事务回滚，不会出现"事件在、行不在"', () => {
+    const { state, files, facts } = buildCompleteState(TASK_ID)
+    // 决策引用越界触发聚合保存中途失败（同既有回滚用例的失败注入方式）。
+    const badDecisions = structuredClone(state.decisions)
+    badDecisions[0].sources = [{ sourceId: 'S-404', fileName: '越界来源.pdf' }]
+    const badState: FillTaskState = { ...state, decisions: badDecisions }
+
+    let thrown: unknown
+    try {
+      saveAggregate(db, badState, files, {
+        fileSetHash: 'fileset-v3',
+        artifactFacts: facts,
+        taskEvents: [
+          {
+            taskId: TASK_ID,
+            eventType: 'library_source_linked',
+            detail: { taskFileId: 'src-1', sourceId: 'lib-1', entryId: 'entry-1' }
+          }
+        ]
+      })
+    } catch (error) {
+      thrown = error
+    }
+    expectErrorCode(thrown, 'INVALID_INPUT')
+
+    // linkage 与审计事件都不落库：事件与文件行永远不会单边存在。
+    expect(countRows('task_event')).toBe(0)
+    expect(countRows('task_file')).toBe(0)
+  })
+})
+
 describe('版本不可变与文件集合变化', () => {
   it('删除一个来源 + 版本 +1：旧版本/表单/决策原样保留，新版本生成且可再次完成', () => {
     const first = buildCompleteState(TASK_ID)
@@ -770,6 +889,7 @@ describe('版本不可变与文件集合变化', () => {
       taskId: TASK_ID,
       userId: 'user-agg',
       name: '2026 奖学金申请',
+      taskType: 'form_fill',
       status: 'draft',
       analysisVersion: 4,
       providerBinding: { ...FIXTURE_BINDING },

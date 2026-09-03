@@ -20,7 +20,7 @@
 | 1.5 | [本地资料库前端（Mock）](./01.5-library-frontend-mock.md) | 资料库页面、导航与 library 域 Mock 闭环【3.1 追加】 |
 | 2 | [客户端任务存储与文件生命周期](./02-task-storage-attachments.md) | SQLite、任务目录、附件与版本数据底座 |
 | 3 | [后端骨架与整体数据库设计](./03-backend-skeleton-database.md) | Flask 骨架、后端数据库与迁移测试底座【3.4 变更】 |
-| 4 | [新增页面与交互 Mock](./04-task-type-pages-mock.md) | 任务类型二选一、任务提示词（生成必填/填表选填）、重新执行编辑、Markdown 结果页与韧性提示【3.6 追加，3.8 修订】 |
+| 4 | [数据库 v2 迁移与新增页面 Mock](./04-task-type-pages-mock.md) | 双库 v2 迁移（task_type/prompt/prompt_hash/markdown）+ 任务类型二选一、任务提示词、重新执行编辑、Markdown 结果页与韧性提示【3.6/3.9 重排】 |
 | 5 | [Flask 鉴权、文件适配与直接上下文分析](./05-direct-context-analysis.md) | JWT 鉴权、MarkItDown 适配、Form Schema、Context Budget、Provider 和字段状态【3.6 重排（原阶段 4）】 |
 | 6 | [生成任务后端接入](./06-generation-task-backend.md) | 生成 API、提问/说明版本化、Markdown 产物真实闭环【3.6 重排（原阶段 4.5）】 |
 | 7 | [人工审核与 Excel 自动填写](./07-human-review-excel-fill.md) | 风险处理和新 Excel 产物【3.6 重排（原阶段 5）】 |
@@ -35,7 +35,7 @@
 → 任务来源材料接入本地资料库（显式复制，PRD 3.2）
 → 本地任务和附件版本
 → Flask 后端骨架与后端数据库【3.4 变更】
-→ 新增页面与交互 Mock（任务类型/说明/重执行/Markdown/韧性）【3.6 追加】
+→ 数据库 v2 迁移与新增页面 Mock（双库结构演进一次落齐）【3.6/3.9 重排】
 → 用户鉴权、逐文件 MarkItDown 适配、Form Schema 和容量预检
 → 目标表与全部来源文件直接联合分析
 → 生成任务：同管线任务提示词生成 Markdown【3.5 追加，3.8 修订】

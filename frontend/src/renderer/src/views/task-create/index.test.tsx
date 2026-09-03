@@ -19,7 +19,9 @@ const apiMocks = vi.hoisted(() => ({
     removeTaskFile: vi.fn(),
     prepareFiles: vi.fn(),
     checkCapacity: vi.fn(),
-    analyze: vi.fn()
+    analyze: vi.fn(),
+    confirm: vi.fn(),
+    updatePrompt: vi.fn()
   },
   library: {
     list: vi.fn()
@@ -27,10 +29,13 @@ const apiMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../services/easyfill-api', () => ({ easyfillApi: apiMocks }))
+// handleApiError 必须是稳定引用：use-task-draft 的 resume effect 以它为依赖，
+// 每次渲染返回新函数会让 effect 反复重跑，把编辑中的输入回灌成快照旧值。
+const sessionStub = vi.hoisted(() => ({
+  handleApiError: (error: unknown) => error
+}))
 vi.mock('../../app/providers/session-context', () => ({
-  useSession: () => ({
-    handleApiError: (error: unknown) => error
-  })
+  useSession: () => sessionStub
 }))
 vi.mock('../../app/app-shell-context', () => ({
   useAppShellContext: () => ({ provider: null, startup: null, aiTaskAvailable: true })
@@ -147,6 +152,7 @@ function createTask(overrides: Partial<FillTaskState> = {}): FillTaskState {
     taskId: 'task-draft',
     userId: 'user-1',
     name: '测试填表任务',
+    taskType: 'form_fill',
     status: 'draft',
     analysisVersion: 1,
     providerBinding: {
@@ -173,9 +179,13 @@ function renderView(initialEntry = '/tasks/new'): void {
         <Routes>
           <Route path="/tasks/new" element={<TaskCreateView />} />
           <Route path="/tasks/:taskId/resolve" element={<p>风险处理页</p>} />
+          {/* 生成任务"开始生成"（confirm）返回 completed，按共享状态路由进结果页。 */}
+          <Route path="/tasks/:taskId/result" element={<p>结果页</p>} />
           <Route path="/tasks" element={<p>任务列表页</p>} />
           {/* 声明式断言目标：资料库选择器的空库引导应把用户带到资料库列表页。 */}
           <Route path="/library" element={<p>资料库页</p>} />
+          {/* 声明式断言目标：来源行回链徽标应把用户带到资料条目详情页。 */}
+          <Route path="/library/:entryId" element={<p>资料条目详情页</p>} />
         </Routes>
       </MemoryRouter>
     </StyleProvider>
@@ -226,7 +236,10 @@ describe('阶段 1 任务创建与完整上下文门禁', () => {
     await selectCompleteFileSet(user)
 
     expect(apiMocks.tasks.createDraft).toHaveBeenCalledTimes(1)
-    expect(apiMocks.tasks.createDraft).toHaveBeenCalledWith({ name: '测试填表任务' })
+    expect(apiMocks.tasks.createDraft).toHaveBeenCalledWith({
+      taskType: 'form_fill',
+      name: '测试填表任务'
+    })
     expect(apiMocks.tasks.setTargetFile).toHaveBeenCalledWith('task-draft')
     expect(apiMocks.tasks.addSourceFiles).toHaveBeenCalledWith('task-draft')
     expect(apiMocks.tasks.setTargetFile.mock.calls[0]).toHaveLength(1)
@@ -244,7 +257,7 @@ describe('阶段 1 任务创建与完整上下文门禁', () => {
     renderView()
     await selectCompleteFileSet(user)
 
-    const analyzeButton = screen.getByRole('button', { name: '开始完整分析' })
+    const analyzeButton = screen.getByRole('button', { name: '开始分析' })
     expect(analyzeButton).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '准备文件并检查容量' }))
 
@@ -302,7 +315,7 @@ describe('阶段 1 任务创建与完整上下文门禁', () => {
     expect(await screen.findByText('容量已超限')).toBeInTheDocument()
     expect(screen.getByText('完整文件集合预计超过 Mock Provider 上下文上限')).toBeInTheDocument()
     expect(screen.getByRole('checkbox', { name: /完整发送/ })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '开始完整分析' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '开始分析' })).toBeDisabled()
     expect(apiMocks.tasks.analyze).not.toHaveBeenCalled()
   })
 
@@ -343,7 +356,7 @@ describe('阶段 1 任务创建与完整上下文门禁', () => {
     expect(await screen.findByText('至少一个来源文件读取失败')).toBeInTheDocument()
     expect(screen.getByText('无法读取来源文件，请移除后重试')).toBeInTheDocument()
     expect(apiMocks.tasks.checkCapacity).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: '开始完整分析' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '开始分析' })).toBeDisabled()
 
     await user.click(screen.getByRole('button', { name: '重试' }))
     await waitFor(() => expect(apiMocks.tasks.prepareFiles).toHaveBeenCalledTimes(2))
@@ -502,5 +515,504 @@ describe('从资料库选择来源材料', () => {
 
     expect(await screen.findByText('资料库页')).toBeInTheDocument()
     expect(apiMocks.tasks.addSourceFilesFromLibrary).not.toHaveBeenCalled()
+  })
+})
+
+// 任务类型二选一与任务提示词【阶段 4，PRD §5.14 / §13】：生成任务无目标表区块、
+// 提示词必填；填表任务提示词选填且不参与门控；类型切换保留已填输入，
+// 草稿建立后类型锁定（taskType 随 createDraft 落库，创建后不可更改）。
+describe('任务类型切换与任务提示词', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.createDraft.mockResolvedValue(createTask())
+    apiMocks.tasks.get.mockResolvedValue(createTask())
+    apiMocks.tasks.setTargetFile.mockResolvedValue(targetFile)
+    apiMocks.tasks.addSourceFiles.mockResolvedValue(sourceFiles)
+    apiMocks.tasks.addSourceFilesFromLibrary.mockResolvedValue([])
+    apiMocks.tasks.removeTaskFile.mockResolvedValue(undefined)
+    apiMocks.tasks.prepareFiles.mockResolvedValue(
+      createTask({
+        status: 'checking_context',
+        targetFile: { ...targetFile, status: 'ready' },
+        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'ready' }))
+      })
+    )
+    apiMocks.tasks.checkCapacity.mockResolvedValue(fitsBudget)
+    apiMocks.tasks.analyze.mockResolvedValue(
+      createTask({ status: 'awaiting_user_input', targetFile, sourceFiles })
+    )
+    // 生成任务主操作：confirm 返回 completed，按共享状态路由进结果页。
+    apiMocks.tasks.confirm.mockResolvedValue(
+      createTask({ taskType: 'generate', status: 'completed' })
+    )
+    // 提示词落库默认返回 draft 态快照（对齐服务层 applyPromptChanged 的回退语义）。
+    apiMocks.tasks.updatePrompt.mockResolvedValue(createTask())
+    apiMocks.library.list.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: DEFAULT_PAGE_SIZE
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('生成任务隐藏目标表区块，隐私提示改为仅来源文档口径', async () => {
+    const user = userEvent.setup()
+    renderView()
+
+    // 默认填表任务：目标表区块与含目标表表述的隐私文案存在。
+    expect(screen.getByRole('heading', { name: '目标工作簿' })).toBeInTheDocument()
+    expect(screen.getByText(/来源材料完整发送/).textContent).toContain('目标表')
+
+    await user.click(screen.getByRole('radio', { name: /生成任务/ }))
+    // 上传入口与区块标题整体隐藏；主按钮与门禁文案切换为生成口径。
+    expect(screen.queryByRole('heading', { name: '目标工作簿' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '选择目标工作簿' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '开始生成' })).toBeDisabled()
+    expect(screen.getByText('先填写任务提示词，告诉 AI 要生成什么')).toBeInTheDocument()
+    // 隐私提示只保留来源文档表述，不再包含"目标表"。
+    expect(screen.getByText(/来源材料完整发送/).textContent).not.toContain('目标表')
+  })
+
+  it('生成任务缺少提示词时阻止建立草稿并显示必填错误，提交按钮禁用', async () => {
+    const user = userEvent.setup()
+    renderView()
+
+    await user.click(screen.getByRole('radio', { name: /生成任务/ }))
+    await user.type(screen.getByRole('textbox', { name: /任务名称/ }), '测试生成任务')
+    // 未填提示词直接添加来源：惰性建草稿被就地拦截，不发起注定失败的请求。
+    await user.click(screen.getByRole('button', { name: '添加来源材料' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('生成任务必须填写任务提示词')
+    expect(apiMocks.tasks.createDraft).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.addSourceFiles).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '开始生成' })).toBeDisabled()
+
+    // 补填提示词后错误清除，可正常建立草稿。
+    await user.type(screen.getByRole('textbox', { name: /任务提示词/ }), '请生成奖学金评定说明')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('生成任务门禁通过后经 confirm 开始生成并路由到结果页', async () => {
+    const user = userEvent.setup()
+    const prompt = '请根据材料生成奖学金评定说明'
+    apiMocks.tasks.createDraft.mockResolvedValue(createTask({ taskType: 'generate', prompt }))
+    apiMocks.tasks.prepareFiles.mockResolvedValue(
+      createTask({
+        taskType: 'generate',
+        status: 'checking_context',
+        targetFile: undefined,
+        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'ready' })),
+        prompt
+      })
+    )
+    apiMocks.tasks.confirm.mockResolvedValue(
+      createTask({ taskType: 'generate', status: 'completed', prompt })
+    )
+    renderView()
+
+    await user.click(screen.getByRole('radio', { name: /生成任务/ }))
+    await user.type(screen.getByRole('textbox', { name: /任务名称/ }), '测试生成任务')
+    await user.type(screen.getByRole('textbox', { name: /任务提示词/ }), prompt)
+    await user.click(screen.getByRole('button', { name: '添加来源材料' }))
+
+    // 草稿携带任务类型与提示词建立；生成任务全程不触碰目标表入口。
+    expect(apiMocks.tasks.createDraft).toHaveBeenCalledWith({
+      taskType: 'generate',
+      name: '测试生成任务',
+      prompt
+    })
+    expect(apiMocks.tasks.setTargetFile).not.toHaveBeenCalled()
+
+    const generateButton = screen.getByRole('button', { name: '开始生成' })
+    expect(generateButton).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '准备文件并检查容量' }))
+    expect(await screen.findByText('容量可用')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }))
+    expect(generateButton).toBeEnabled()
+    await user.click(generateButton)
+
+    expect(await screen.findByText('结果页')).toBeInTheDocument()
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledWith('task-draft')
+    expect(apiMocks.tasks.analyze).not.toHaveBeenCalled()
+  })
+
+  it('切换类型保留提示词与来源列表，草稿建立后类型锁定不可更改', async () => {
+    const user = userEvent.setup()
+    renderView()
+
+    await user.type(screen.getByRole('textbox', { name: /任务提示词/ }), '按 2025 年评定标准填写')
+    // 填表 → 生成 → 填表：目标表区块随类型显隐，提示词内容不重置。
+    await user.click(screen.getByRole('radio', { name: /生成任务/ }))
+    expect(screen.getByRole('textbox', { name: /任务提示词/ })).toHaveValue(
+      '按 2025 年评定标准填写'
+    )
+    expect(screen.queryByRole('heading', { name: '目标工作簿' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: /填表任务/ }))
+    expect(screen.getByRole('textbox', { name: /任务提示词/ })).toHaveValue(
+      '按 2025 年评定标准填写'
+    )
+    expect(screen.getByRole('heading', { name: '目标工作簿' })).toBeInTheDocument()
+
+    // 建立草稿（选择来源）后类型锁定；来源列表与提示词均保留。
+    await user.type(screen.getByRole('textbox', { name: /任务名称/ }), '测试填表任务')
+    await user.click(screen.getByRole('button', { name: '添加来源材料' }))
+    expect(await screen.findByText('个人简历.docx')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /生成任务/ })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: /填表任务/ })).toBeDisabled()
+    expect(screen.getByRole('textbox', { name: /任务提示词/ })).toHaveValue(
+      '按 2025 年评定标准填写'
+    )
+  })
+
+  it('草稿建立后修改提示词，在准备文件前随 updatePrompt 落库', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.updatePrompt.mockResolvedValue(
+      createTask({
+        status: 'draft',
+        targetFile: { ...targetFile, status: 'ready' },
+        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'ready' })),
+        prompt: '按 2025 年评定标准填写'
+      })
+    )
+    renderView()
+
+    // 建草稿时提示词为空（填表任务选填），随后补填。
+    await selectCompleteFileSet(user)
+    await user.type(screen.getByRole('textbox', { name: /任务提示词/ }), '按 2025 年评定标准填写')
+    await user.click(screen.getByRole('button', { name: '准备文件并检查容量' }))
+
+    await waitFor(() => expect(apiMocks.tasks.updatePrompt).toHaveBeenCalledTimes(1))
+    expect(apiMocks.tasks.updatePrompt).toHaveBeenCalledWith('task-draft', '按 2025 年评定标准填写')
+    // 提示词先于准备动作落库，随后正常推进容量检查。
+    expect(apiMocks.tasks.updatePrompt.mock.invocationCallOrder[0]).toBeLessThan(
+      apiMocks.tasks.prepareFiles.mock.invocationCallOrder[0]
+    )
+    expect(await screen.findByText('容量可用')).toBeInTheDocument()
+  })
+
+  it('容量通过后修改提示词：开始分析先落库并引导重新准备，不直接提交', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.updatePrompt.mockResolvedValue(
+      createTask({
+        status: 'draft',
+        targetFile: { ...targetFile, status: 'ready' },
+        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'ready' })),
+        prompt: '按最新口径填写'
+      })
+    )
+    renderView()
+
+    await selectCompleteFileSet(user)
+    await user.click(screen.getByRole('button', { name: '准备文件并检查容量' }))
+    expect(await screen.findByText('容量可用')).toBeInTheDocument()
+    await user.click(screen.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }))
+    const analyzeButton = screen.getByRole('button', { name: '开始分析' })
+    expect(analyzeButton).toBeEnabled()
+
+    // 修改提示词后直接开始：先落库（新版本回 draft、容量失效），中止本次提交。
+    await user.type(screen.getByRole('textbox', { name: /任务提示词/ }), '按最新口径填写')
+    await user.click(analyzeButton)
+
+    expect(
+      await screen.findByText('任务提示词已更新；文件集合需要重新准备并检查容量后才能继续。')
+    ).toBeInTheDocument()
+    expect(apiMocks.tasks.updatePrompt).toHaveBeenCalledWith('task-draft', '按最新口径填写')
+    expect(apiMocks.tasks.analyze).not.toHaveBeenCalled()
+  })
+})
+
+// ===== 重新执行编辑态【阶段 4 步骤 9，PRD §5.15】=====
+// 结果页 startRerun 后按共享状态路由进入本页（/tasks/new?taskId=，draft 态）：
+// 复用创建页既有编辑能力——来源增删、PromptField 改提示词、重新推进流程；
+// 类型锁定（落库后不可更改）；"放弃编辑"返回旧结果（旧版本产物不受影响）。
+describe('重新执行编辑态（复用创建页）', () => {
+  // startRerun 后的来源文件：文件全部回 pending（startRerun 语义）。
+  const rerunSourceFiles: TaskFile[] = sourceFiles.map((file) => ({
+    ...file,
+    taskId: 'task-rerun',
+    status: 'pending'
+  }))
+  // startRerun 后的任务快照：v1 已完成过一轮（markdown 产物保留），startRerun 回
+  // draft、文件全部 pending、提示词保留；analysisVersion 仍为 1（新版本由输入
+  // 变化派生——修改提示词时经 updatePrompt 落库为 v2）。
+  const rerunEditingTask = createTask({
+    taskId: 'task-rerun',
+    taskType: 'generate',
+    status: 'draft',
+    analysisVersion: 1,
+    prompt: '请汇总材料生成个人小结',
+    targetFile: undefined,
+    originalFileName: undefined,
+    sourceFiles: rerunSourceFiles,
+    artifacts: [
+      {
+        artifactId: 'task-rerun-markdown-1',
+        artifactType: 'markdown',
+        version: 1,
+        fileName: '生成结果-v1.md',
+        createdAt: '2026-09-02T01:00:00.000Z'
+      }
+    ]
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(rerunEditingTask)
+    apiMocks.tasks.addSourceFiles.mockResolvedValue(
+      rerunSourceFiles.map((file) => ({ ...file, status: 'ready' as const }))
+    )
+    apiMocks.tasks.removeTaskFile.mockResolvedValue(undefined)
+    // 修改提示词 → updatePrompt 派生 v2（回 draft、容量失效），旧产物保留在快照中。
+    apiMocks.tasks.updatePrompt.mockResolvedValue(
+      createTask({
+        taskId: 'task-rerun',
+        taskType: 'generate',
+        status: 'draft',
+        analysisVersion: 2,
+        prompt: '请改写为面向教师的正式小结',
+        targetFile: undefined,
+        originalFileName: undefined,
+        sourceFiles: rerunSourceFiles,
+        artifacts: rerunEditingTask.artifacts
+      })
+    )
+    // 准备文件后回到 checking_context（v2 快照，旧产物仍随快照读回）。
+    apiMocks.tasks.prepareFiles.mockResolvedValue(
+      createTask({
+        taskId: 'task-rerun',
+        taskType: 'generate',
+        status: 'checking_context',
+        analysisVersion: 2,
+        prompt: '请改写为面向教师的正式小结',
+        targetFile: undefined,
+        originalFileName: undefined,
+        sourceFiles: rerunSourceFiles.map((file) => ({ ...file, status: 'ready' as const })),
+        artifacts: rerunEditingTask.artifacts
+      })
+    )
+    apiMocks.tasks.checkCapacity.mockResolvedValue(fitsBudget)
+    apiMocks.tasks.confirm.mockResolvedValue(
+      createTask({
+        taskId: 'task-rerun',
+        taskType: 'generate',
+        status: 'completed',
+        analysisVersion: 2,
+        prompt: '请改写为面向教师的正式小结',
+        artifacts: rerunEditingTask.artifacts
+      })
+    )
+    apiMocks.library.list.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: DEFAULT_PAGE_SIZE
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('进入编辑态：文件与提示词回显，类型锁定，放弃编辑返回旧结果', async () => {
+    const user = userEvent.setup()
+    renderView('/tasks/new?taskId=task-rerun')
+
+    // 编辑态标题与来源文件、提示词均随快照恢复。
+    expect(await screen.findByText('重新执行任务')).toBeInTheDocument()
+    expect(screen.getByText('个人简历.docx')).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: /任务提示词/ })).toHaveValue(
+      '请汇总材料生成个人小结'
+    )
+    // 类型锁定：startRerun 不改变 taskType，落库后 radio 整组禁用（契约约束）。
+    expect(screen.getByRole('radio', { name: /填表任务/ })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: /生成任务/ })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: /生成任务/ })).toBeChecked()
+
+    // 放弃编辑：返回旧结果页（旧版本产物不受影响），不触发任何任务状态变更。
+    await user.click(screen.getByRole('button', { name: '放弃编辑' }))
+    expect(await screen.findByText('结果页')).toBeInTheDocument()
+    expect(apiMocks.tasks.updatePrompt).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.confirm).not.toHaveBeenCalled()
+  })
+
+  it('修改提示词后保存并重新执行：updatePrompt 派生新版本并完整重跑', async () => {
+    const user = userEvent.setup()
+    renderView('/tasks/new?taskId=task-rerun')
+
+    // 等快照恢复完成（提示词回显是 resume 落定信号，期间按钮因 task 为空而禁用），
+    // 再清空重输提示词模拟编辑过程。
+    const promptField = await screen.findByDisplayValue('请汇总材料生成个人小结')
+    await user.clear(promptField)
+    await user.type(promptField, '请改写为面向教师的正式小结')
+
+    // 准备文件并检查容量：新提示词先经 updatePrompt 落库（服务层语义 = 实际变化即
+    // analysisVersion +1 并回 draft），随后按 v2 快照推进准备与容量检查。
+    await user.click(screen.getByRole('button', { name: '准备文件并检查容量' }))
+    await waitFor(() => expect(apiMocks.tasks.updatePrompt).toHaveBeenCalledTimes(1))
+    expect(apiMocks.tasks.updatePrompt).toHaveBeenCalledWith(
+      'task-rerun',
+      '请改写为面向教师的正式小结'
+    )
+    // 落库必须先于准备动作：保证新版本先派生，再进入推进流程。
+    expect(apiMocks.tasks.updatePrompt.mock.invocationCallOrder[0]).toBeLessThan(
+      apiMocks.tasks.prepareFiles.mock.invocationCallOrder[0]
+    )
+    expect(await screen.findByText('容量可用')).toBeInTheDocument()
+
+    // 门禁通过依赖 v2 快照（checking_context + fits + 隐私确认）：
+    //"保存并重新执行"可点击即证明页面已消费递增后的版本快照。
+    await user.click(screen.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }))
+    const rerunButton = screen.getByRole('button', { name: '保存并重新执行' })
+    expect(rerunButton).toBeEnabled()
+    await user.click(rerunButton)
+
+    // 生成任务完整重跑走 confirm；完成后按共享状态路由回到结果页。
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledWith('task-rerun')
+    expect(apiMocks.tasks.analyze).not.toHaveBeenCalled()
+    expect(await screen.findByText('结果页')).toBeInTheDocument()
+  })
+
+  it('普通草稿恢复（无历史产物）不进入重执行编辑态：返回动作仍是任务列表', async () => {
+    apiMocks.tasks.get.mockResolvedValue(createTask())
+    renderView('/tasks/new?taskId=task-draft')
+
+    // 等 resume 请求落定后再断言，避免用默认渲染形态冒充恢复后的终态。
+    await waitFor(() => expect(apiMocks.tasks.get).toHaveBeenCalledWith('task-draft'))
+    expect(await screen.findByText('新建填表任务')).toBeInTheDocument()
+    expect(screen.queryByText('重新执行任务')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '返回任务列表' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '放弃编辑' })).not.toBeInTheDocument()
+  })
+})
+
+// ===== 资料库回链与删除韧性【阶段 4 步骤 10，PRD §5.15 / §13】=====
+// 来源行三态经 resume 快照注入（libraryOrigin 与 FILE_MISSING 均由 Main 组装态
+// tasks.get 计算）：正常回链 / 已删提示条 / 副本缺失错误行；创建页与重执行编辑态
+// 共用同一列表（resume 形态），此处覆盖即同时覆盖两处入口。
+describe('资料库回链与删除韧性（来源行三态）', () => {
+  // 三态来源文件：正常回链（条目存在）、已删提示（条目删除、副本不受影响）、
+  // 副本缺失（failed + FILE_MISSING 文件级错误）。
+  const resilientSourceFiles: TaskFile[] = [
+    {
+      id: 'task-resume-source-linked',
+      taskId: 'task-resume',
+      role: 'source',
+      sourceId: 'source-linked',
+      libraryOrigin: { entryId: 'library-entry-live', entryName: '本科成绩单', deleted: false },
+      fileName: '本科成绩单.pdf',
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 348_160,
+      contentHash: 'sha256-demo-linked',
+      status: 'ready',
+      estimatedInputUnits: 3_200
+    },
+    {
+      id: 'task-resume-source-deleted',
+      taskId: 'task-resume',
+      role: 'source',
+      sourceId: 'source-deleted',
+      libraryOrigin: { entryId: 'library-entry-gone', entryName: '获奖证书', deleted: true },
+      fileName: '获奖证书.jpg',
+      extension: '.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 1_204_736,
+      contentHash: 'sha256-demo-deleted',
+      status: 'ready',
+      estimatedInputUnits: 1_800
+    },
+    {
+      id: 'task-resume-source-missing',
+      taskId: 'task-resume',
+      role: 'source',
+      sourceId: 'source-missing',
+      libraryOrigin: { entryId: 'library-entry-missing', entryName: '实习证明', deleted: false },
+      fileName: '实习证明.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 24_576,
+      contentHash: 'sha256-demo-missing',
+      status: 'failed',
+      error: {
+        code: 'FILE_MISSING',
+        message: '任务文件副本缺失，请移除后重新选择文件',
+        retryable: false
+      }
+    }
+  ]
+
+  const resilientTask = createTask({
+    taskId: 'task-resume',
+    status: 'draft',
+    sourceFiles: resilientSourceFiles
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(resilientTask)
+    apiMocks.tasks.removeTaskFile.mockResolvedValue(undefined)
+    apiMocks.library.list.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: DEFAULT_PAGE_SIZE
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('正常回链：徽标展示条目名，点击经应用内导航进入条目详情页', async () => {
+    const user = userEvent.setup()
+    renderView('/tasks/new?taskId=task-resume')
+
+    // resume 快照回填后三行齐备；回链徽标以条目名为可访问名的一部分。
+    const badge = await screen.findByRole('button', {
+      name: '来自资料库 本科成绩单，查看条目详情'
+    })
+    expect(badge).toBeInTheDocument()
+
+    await user.click(badge)
+    // 应用内导航落地 /library/:entryId（不新开系统窗口）。
+    expect(await screen.findByText('资料条目详情页')).toBeInTheDocument()
+  })
+
+  it('条目已删：行内提示条逐字对齐 §13 文案，不出现跳转元素且不阻塞移除', async () => {
+    const user = userEvent.setup()
+    renderView('/tasks/new?taskId=task-resume')
+
+    await screen.findByText('本科成绩单.pdf')
+    expect(
+      screen.getByText('该文件的原资料库条目已删除，任务中的副本不受影响。')
+    ).toBeInTheDocument()
+    // 已删态无跳转：该行不渲染回链徽标（其余行的徽标仍在，用条目名区分）。
+    expect(screen.queryByRole('button', { name: /来自资料库 获奖证书/ })).not.toBeInTheDocument()
+    // 副本语义：已删行的移除能力照常可用（不阻塞任何操作）。
+    await user.click(screen.getByRole('button', { name: '移除来源材料 获奖证书.jpg' }))
+    await waitFor(() =>
+      expect(apiMocks.tasks.removeTaskFile).toHaveBeenCalledWith(
+        'task-resume',
+        'task-resume-source-deleted'
+      )
+    )
+  })
+
+  it('副本缺失：错误行渲染错误信息与引导文案，页面不崩溃且可移除重选', async () => {
+    const user = userEvent.setup()
+    renderView('/tasks/new?taskId=task-resume')
+
+    await screen.findByText('本科成绩单.pdf')
+    // FILE_MISSING 错误态：错误信息 + "请移除后重新选择文件"引导，行内就地呈现。
+    expect(screen.getByRole('alert')).toHaveTextContent('任务文件副本缺失，请移除后重新选择文件')
+    expect(screen.getByText('请移除后重新选择文件。')).toBeInTheDocument()
+    // 页面正常可用：门禁提示与移除按钮照常渲染，无白屏路径。
+    expect(screen.getByText('文件集合改变后必须重新准备并检查容量')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '移除来源材料 实习证明.docx' }))
+    await waitFor(() =>
+      expect(apiMocks.tasks.removeTaskFile).toHaveBeenCalledWith(
+        'task-resume',
+        'task-resume-source-missing'
+      )
+    )
   })
 })

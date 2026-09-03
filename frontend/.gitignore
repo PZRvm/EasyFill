@@ -6,3 +6,6 @@ out
 test-results
 playwright-report
 *.log*
+
+# TypeScript 增量构建缓存（typecheck 产物，不入库）
+*.tsbuildinfo

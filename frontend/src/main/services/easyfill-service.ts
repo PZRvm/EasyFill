@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { type Dirent, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { appendFile, copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { type Dirent, existsSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFile, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, posix } from 'node:path'
 import type { LoginInput, RegisterInput, Session } from '@shared/contracts/auth'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
@@ -14,20 +14,24 @@ import type {
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
+  TaskArtifactContent,
   TaskFile,
   TaskListQuery,
   TaskStatus
 } from '@shared/contracts/task'
 import {
   addSourceFilesFromLibraryInputSchema,
+  createTaskDraftInputSchema,
   taskListQuerySchema,
-  taskStatusesForFilter
+  taskStatusesForFilter,
+  updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
+  getLibraryEntriesByIds,
   getLibraryEntryById,
   listLibraryEntries
 } from '../database/repositories/library-repository'
@@ -54,19 +58,27 @@ import {
   listTaskArtifacts,
   listTaskEvents
 } from '../database/repositories/task-record-repository'
+import type { NewTaskEvent } from '../database/repositories/task-record-repository'
 import { mockProvider, mockSession, mockSettings } from '../mocks/mock-fixtures'
 import {
   analysisFailureForScenario,
   applyAnalysisFailure,
   applyFileCollectionChanged,
+  applyPromptChanged,
   buildDecisions,
   buildFormSchema,
+  buildGenerationMarkdown,
   completedAnalysisSteps,
+  completedGenerationSteps,
   computeCapacityOutcome,
   computeFileSetHash,
+  computePromptHash,
   defaultProviderBinding,
   deriveDraftTaskState,
-  initialAnalysisSteps,
+  generationArtifactFileName,
+  generationFailureForScenario,
+  generationStepsAt,
+  initialStepsForTaskType,
   retryableForErrorCode,
   reviewStatusFor,
   stepsAt,
@@ -94,6 +106,12 @@ import type { TaskFileStore } from './task-file-store'
 //
 // 内存态边界（仅允许三类）：session（鉴权 Mock 至阶段 4）、settings（仅两项可编辑值，
 // localDataPath 由数据根实时派生）、scenario（场景开关）。任务与资料库数据一律查库。
+//
+// 阶段 4 扩展：任务类型分叉（生成任务无目标表/Form Schema/字段决策，confirmTask
+// 为生成入口）、任务提示词（analysis_version.prompt 唯一存储点，修改即新版本）、
+// 重新执行（startRerun 编辑态 → 输入变化派生新版本完整重跑）、产物正文读取
+// （readArtifactContent，1MB 截断）与组装态韧性（副本缺失 FILE_MISSING 文件级
+// 错误 + 资料库回链 libraryOrigin，均不抛异常保证页面可打开）。
 
 /** 打开对话框选项（与 electron OpenDialogOptions 的交集，properties 只取打开语义）。 */
 export interface EasyFillOpenDialogOptions {
@@ -134,6 +152,23 @@ const FILE_READ_FAILURE_EVENT = 'mock_file_read_failure_injected'
 
 /** 单个任务文件物理副本清理失败的审计事件类型。 */
 const FILE_CLEANUP_FAILED_EVENT = 'task_file_cleanup_failed'
+
+/**
+ * 资料库来源回链登记的 task_event 类型【阶段 4 步骤 5】：
+ * 从资料库加入来源材料时按新文件行追加，detail 携带 {sourceId, entryId, entryName}。
+ * task_file 与 library_entry 零外键是既定架构（database-design §2.12，副本语义），
+ * 该 append-only 事件流因此成为 libraryOrigin 的唯一持久化事实源——条目日后删除
+ * 仍能凭事件快照提示"来源条目已删除"，而不依赖条目行存在。
+ */
+const LIBRARY_SOURCE_LINKED_EVENT = 'library_source_linked'
+
+/** 物理副本缺失的文件级错误码（组装态装饰写入，不升级为任务级错误）。 */
+const FILE_MISSING_ERROR_CODE = 'FILE_MISSING'
+
+/** 产物正文读取上限（1MiB = 1_048_576 字节）：超出截断并置 truncated=true
+ *  （契约 taskArtifactContentSchema）。system.ts 的 COPY_TEXT_MAX_LENGTH 与本上限
+ *  数值对齐（字符数 ≥ 字节数口径），保证读到的正文总能走 system.copyText 复制。 */
+const ARTIFACT_CONTENT_MAX_BYTES = 1024 * 1024
 
 function clone<T>(value: T): T {
   return structuredClone(value)
@@ -181,6 +216,45 @@ function estimateInputUnits(sizeBytes: number): number {
 
 function cancelledSelectionError(): EasyFillError {
   return taskError('FILE_SELECTION_CANCELLED', '已取消文件选择', false)
+}
+
+/**
+ * 按字节上限截断 UTF-8 文本【阶段 4 步骤 5】：未超限原样返回（truncated=false）；
+ * 超限时以二分收缩字符数，保证截断点落在字符边界（不把多字节字符劈成两半），
+ * 截断后字节数必然不超过上限。
+ */
+function truncateUtf8Text(text: string, maxBytes: number): TaskArtifactContent {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, truncated: false }
+  }
+  // 在 [0, text.length] 上二分查找"前 m 个字符的 UTF-8 字节数 ≤ maxBytes"的最大 m：
+  // 该谓词随 m 单调（前缀只增不减），标准的"找最后一个真值"二分。
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  return { text: text.slice(0, low), truncated: true }
+}
+
+/**
+ * linkage 事件 detail 的运行时形状校验（JSON 文本列容错）：
+ * 缺字段或类型不符的事件直接忽略，不让脏数据中断组装。
+ */
+function isLibraryLinkDetail(
+  detail: Record<string, unknown> | null
+): detail is { sourceId: string; entryId: string; entryName: string } {
+  return (
+    detail !== null &&
+    typeof detail.sourceId === 'string' &&
+    typeof detail.entryId === 'string' &&
+    typeof detail.entryName === 'string'
+  )
 }
 
 /** 当前数据库已应用的最新迁移版本（迁移链唯一入口 MIGRATIONS 的末项）。 */
@@ -448,10 +522,26 @@ export class EasyFillService {
 
   createTaskDraft(input: CreateTaskDraftInput): FillTaskState {
     const session = this.assertSession()
-    // 草稿只落 fill_task 行（无版本行）；FillTaskState 由读取路径按引擎默认值派生，
-    // 避免"draft 无版本行"与聚合"保存完成即可完整恢复"约束的冲突。
+    // 纵深防御一（阶段 4）：IPC 入口的契约 superRefine 已挡"generate 缺 prompt"，
+    // 绕过 IPC 直接调用（单测）时这里再以统一错误信封拒绝一次，不依赖 Zod 报错形态。
+    if (input.taskType === 'generate' && !input.prompt?.trim()) {
+      throw taskError('TASK_PROMPT_REQUIRED', '生成任务必须填写任务提示词', false)
+    }
+    // 纵深防御二：其余形态（名称长度、提示词长度上限等）过一遍创建契约。
+    const { name, taskType, prompt } = createTaskDraftInputSchema.parse(input)
     const taskId = this.nextTaskId(session.user.id)
-    createTask(this.db, { taskId, ownerLocalId: session.user.id, name: input.name })
+    createTask(this.db, {
+      taskId,
+      ownerLocalId: session.user.id,
+      name,
+      taskType
+    })
+    // 草稿创建即保存版本 1 聚合【阶段 4】：taskType 经 fill_task 行落库（创建后不可
+    // 更改，读取路径不再垫默认值）；prompt 的唯一持久化位置是 analysis_version.prompt
+    // ——服务不持有任务内存态，纯草稿若不建版本行，提示词在首次文件操作前就会丢失。
+    const draft = deriveDraftTaskState(getTaskById(this.db, taskId), getTaskFiles(this.db, taskId))
+    const initial: FillTaskState = prompt ? { ...draft, prompt } : draft
+    this.saveTaskState(initial)
     return clone(this.loadTaskState(taskId))
   }
 
@@ -488,6 +578,11 @@ export class EasyFillService {
   async setTargetFile(taskId: string): Promise<TaskFile> {
     this.assertSession()
     const record = getTaskById(this.db, taskId)
+    // 类型分叉防御【阶段 4】：生成任务没有目标工作簿概念（无 Form Schema/字段决策），
+    // 类型创建后不可更改，入口直接拒绝而非静默忽略。
+    if (record.taskType === 'generate') {
+      throw taskError('TASK_TYPE_MISMATCH', '生成任务没有目标工作簿，不能选择目标表', false)
+    }
     this.assertFileCollectionEditable(record.status)
 
     const picked = await (
@@ -611,10 +706,13 @@ export class EasyFillService {
       )
     }
     const libraryStore = this.resolveLibraryStore()
-    // storageKey 只在 Main 内解析为库内绝对路径，Renderer 全程零路径。
+    // storageKey 只在 Main 内解析为库内绝对路径，Renderer 全程零路径；
+    // libraryOrigin 携带条目名快照随加入流程落 linkage 事件（回链事实源，见
+    // appendSourceFiles），条目日后删除仍可凭快照提示来源名。
     const picks = entries.map((entry) => ({
       sourcePath: libraryStore.resolve(entry!.storageKey),
-      fileName: entry!.fileName
+      fileName: entry!.fileName,
+      libraryOrigin: { entryId: entry!.entryId, entryName: entry!.name }
     }))
     try {
       return await this.appendSourceFiles(id, picks)
@@ -631,27 +729,34 @@ export class EasyFillService {
   /**
    * 复制+去重+组装的共享私有助手（系统对话框与资料库两条来源路径共用，避免两份
    * 循环漂移导致去重/序号/清理不一致）：
-   * - 入参为"来源绝对路径 + 展示 fileName"列表——系统来源取源文件 basename，
-   *   资料库来源取条目入库文件名快照；
+   * - 入参为"来源绝对路径 + 展示 fileName + 可选资料库回链快照"列表——系统来源取
+   *   源文件 basename，资料库来源取条目入库文件名快照并携带 entryId/entryName；
    * - 与现有来源同 contentHash 的副本即时 removeFile 清理并跳过：按内容 Hash
    *   复用，容量不会二次累计；
+   * - 资料库来源在聚合保存成功后追加 linkage 事件（libraryOrigin 唯一事实源）；
    * - 返回保存后的完整来源列表（全部来源而非仅新增），与 addSourceFiles 历史形状一致。
    */
   private async appendSourceFiles(
     taskId: string,
-    picks: Array<{ sourcePath: string; fileName: string }>
+    picks: Array<{
+      sourcePath: string
+      fileName: string
+      libraryOrigin?: { entryId: string; entryName: string }
+    }>
   ): Promise<TaskFile[]> {
     const current = this.loadTaskState(taskId)
     const existingHashes = new Set((current.sourceFiles ?? []).map((file) => file.contentHash))
     const newFileRefs = new Map<string, string>()
     const additions: TaskFile[] = []
+    // 新增文件的资料库回链快照（file.id → entryId/entryName），保存成功后据此落事件。
+    const additionOrigins = new Map<string, { entryId: string; entryName: string }>()
     // 本批已成功复制、尚未落库的副本引用：批次中途失败时整体回收，
     // 避免"文件已写、数据库零行"的跨资源孤儿（对齐资料库上传的整批回收口径）。
     const batchCopiedRefs: string[] = []
     let fileSeq = this.nextFileSequence(current)
     let sourceSeq = this.nextSourceSequence(current)
     try {
-      for (const { sourcePath, fileName } of picks) {
+      for (const { sourcePath, fileName, libraryOrigin } of picks) {
         const copy = await this.store.copyIntoTask(taskId, sourcePath, 'source')
         batchCopiedRefs.push(copy.pathRef)
         if (existingHashes.has(copy.contentHash)) {
@@ -678,6 +783,7 @@ export class EasyFillService {
         sourceSeq += 1
         additions.push(file)
         newFileRefs.set(file.id, copy.pathRef)
+        if (libraryOrigin) additionOrigins.set(file.id, libraryOrigin)
       }
     } catch (batchError) {
       // 本批复制中途失败：尽力回收已复制的副本（DB 侧尚无任何行，回收后回到
@@ -707,7 +813,27 @@ export class EasyFillService {
       { ...current, sourceFiles: [...(current.sourceFiles ?? []), ...additions] },
       nowIso()
     )
-    this.saveTaskState(next, newFileRefs)
+    // 资料库来源回链登记【审查 L6 收口】：事件随 saveTaskState 的聚合事务一并落库
+    // （SaveAggregateOptions.taskEvents），聚合与回链要么同时提交、要么同时回滚，
+    // 消除"文件行存在而事件缺失 → 重启后回链静默退化"的崩溃窗口。
+    // 组装态（decorateLibraryOrigins）据此对照条目当前存在性计算回链/已删提示。
+    const linkageEvents: NewTaskEvent[] = []
+    for (const file of additions) {
+      const origin = additionOrigins.get(file.id)
+      if (origin && file.sourceId) {
+        linkageEvents.push({
+          taskId,
+          eventType: LIBRARY_SOURCE_LINKED_EVENT,
+          detail: {
+            taskFileId: file.id,
+            sourceId: file.sourceId,
+            entryId: origin.entryId,
+            entryName: origin.entryName
+          }
+        })
+      }
+    }
+    this.saveTaskState(next, newFileRefs, { taskEvents: linkageEvents })
     return clone(next.sourceFiles ?? [])
   }
 
@@ -745,23 +871,36 @@ export class EasyFillService {
   async prepareTaskFiles(taskId: string): Promise<FillTaskState> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
-    if (!current.targetFile || (current.sourceFiles?.length ?? 0) === 0) {
+    // 完整性门槛按任务类型分叉【阶段 4】：填表任务需要目标表 + 来源；生成任务没有
+    // 目标表概念（不构建 Form Schema 与字段决策），来源 ≥1 即可。
+    if (current.taskType === 'generate') {
+      if ((current.sourceFiles?.length ?? 0) === 0) {
+        throw taskError('TASK_FILES_INCOMPLETE', '请至少选择一个来源文件', false)
+      }
+    } else if (!current.targetFile || (current.sourceFiles?.length ?? 0) === 0) {
       throw taskError('TASK_FILES_INCOMPLETE', '请选择一个目标工作簿和至少一个来源文件', false)
     }
     if (!['draft', 'failed', 'cancelled', 'preparing_files'].includes(current.status)) {
       throw taskError('TASK_STATE_MISMATCH', '当前任务状态不能准备文件', false)
     }
+    // 韧性门禁【阶段 4】：物理副本缺失（组装态已置 failed + FILE_MISSING，见
+    // decorateResilientState）不允许进入准备——继续推进只会把缺失副本当作可读输入，
+    // 引导用户先移除缺失文件再重新选择。
+    if (collectTaskFiles(current).some((file) => file.error?.code === FILE_MISSING_ERROR_CODE)) {
+      throw taskError('TASK_FILES_NOT_READY', '存在物理副本缺失的文件，请移除后重新选择', false)
+    }
     const now = nowIso()
-    // 基础推进：进入 preparing_files，全部文件置 ready（对齐 mock）。
-    // targetFile 已由上方的完整性校验保证存在。
-    const target = current.targetFile
+    // 基础推进：进入 preparing_files，全部文件置 ready（对齐 mock）。生成任务没有
+    // 目标表（setTargetFile 已拒绝），目标键按存在性条件展开。
     const base: FillTaskState = {
       ...current,
       status: 'preparing_files',
       progress: 12,
       error: undefined,
       decisions: [],
-      targetFile: { ...target, status: 'ready', error: undefined },
+      ...(current.targetFile
+        ? { targetFile: { ...current.targetFile, status: 'ready', error: undefined } }
+        : {}),
       sourceFiles: (current.sourceFiles ?? []).map((file) => ({
         ...file,
         status: 'ready',
@@ -788,7 +927,12 @@ export class EasyFillService {
         sourceFiles,
         status: 'failed',
         progress: 18,
-        steps: stepsAt('prepare-files', 'failed'),
+        // 步骤条按类型分叉：生成任务定位到"适配来源材料"（四步序列首步），
+        // 填表任务保持既有"准备任务文件"。
+        steps:
+          current.taskType === 'generate'
+            ? generationStepsAt('adapt-inputs', 'failed')
+            : stepsAt('prepare-files', 'failed'),
         contextBudget: unknownBudget(now),
         error: taskError('TASK_FILE_READ_FAILED', '至少一个来源文件读取失败', true),
         updatedAt: now
@@ -807,10 +951,15 @@ export class EasyFillService {
       ...base,
       status: 'checking_context',
       progress: 28,
-      steps: stepsAt('check-capacity', 'running'),
+      // 容量复核是填表六步与生成四步共用的当前步骤：步骤表按任务类型切换。
+      steps:
+        current.taskType === 'generate'
+          ? generationStepsAt('check-capacity', 'running')
+          : stepsAt('check-capacity', 'running'),
       updatedAt: now
     }
-    // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过）。
+    // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过；
+    // 生成任务无目标表，登记自然跳过）。
     const { state, fact } = await this.registerOriginalArtifact(prepared, now)
     this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
     return this.loadTaskState(taskId)
@@ -829,7 +978,11 @@ export class EasyFillService {
       ...current,
       contextBudget: outcome.budget,
       progress: outcome.progress,
-      steps: outcome.steps,
+      // 容量完成的步骤定位两序列同构（check-capacity completed），生成任务切换到四步表。
+      steps:
+        current.taskType === 'generate'
+          ? generationStepsAt('check-capacity', 'completed')
+          : outcome.steps,
       updatedAt: now
     }
     // 聚合保存会刷新活动版本行的容量事实列（容量检查不产生新版本号）。
@@ -840,6 +993,15 @@ export class EasyFillService {
   analyzeTask(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
+    // 类型分叉防御【阶段 4】：生成任务不进入填表分析（不构建 Form Schema 与字段
+    // 决策，不触碰五表），生成执行入口是 confirmTask 的生成分支。
+    if (current.taskType === 'generate') {
+      throw taskError(
+        'TASK_TYPE_MISMATCH',
+        '生成任务不执行填表分析，请完成容量检查后直接生成',
+        false
+      )
+    }
     if (current.status !== 'checking_context') {
       throw taskError('TASK_STATE_MISMATCH', '只有完成容量检查的任务可以开始分析', false)
     }
@@ -872,9 +1034,12 @@ export class EasyFillService {
     // 决策/FormSchema 的字段 id 按版本全新生成（form_field.id 全局主键约束）。
     const version = current.analysisVersion ?? 1
     const decisions = buildDecisions(current.sourceFiles ?? [], version)
+    // originalFileName 契约放宽后可能缺省（生成任务/未选目标）；Form Schema 构建仅在
+    // 填表链路发生，此处置信目标文件存在，兜底防止 undefined 进入快照。
+    const workbookName = current.originalFileName ?? current.targetFile?.fileName ?? '未命名工作簿'
     const next: FillTaskState = {
       ...started,
-      formSchema: buildFormSchema(taskId, current.originalFileName, version),
+      formSchema: buildFormSchema(taskId, workbookName, version),
       decisions,
       status: reviewStatusFor(decisions),
       progress: 82,
@@ -933,7 +1098,7 @@ export class EasyFillService {
         })),
         status: 'draft',
         progress: 0,
-        steps: initialAnalysisSteps(),
+        steps: initialStepsForTaskType(current.taskType),
         decisions: [],
         contextBudget: undefined,
         error: undefined,
@@ -944,7 +1109,7 @@ export class EasyFillService {
         ...current,
         status: 'checking_context',
         progress: 42,
-        steps: initialAnalysisSteps(),
+        steps: initialStepsForTaskType(current.taskType),
         decisions: [],
         error: undefined,
         updatedAt: now
@@ -1010,6 +1175,12 @@ export class EasyFillService {
   async confirmTask(taskId: string): Promise<FillTaskState> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
+    // 任务类型分叉【阶段 4】：生成任务以 confirmTask 为"开始生成"入口——容量通过后
+    // 直接走 生成 → markdown 产物登记 → completed，没有人工审核环节；填表任务保持
+    // 既有"最终审核确认"语义（目标门禁 awaiting_confirmation 不变）。
+    if (current.taskType === 'generate') {
+      return this.confirmGenerationTask(current)
+    }
     if (current.status !== 'awaiting_confirmation') {
       throw taskError('TASK_STATE_MISMATCH', '任务尚未进入最终审核状态', false)
     }
@@ -1033,8 +1204,11 @@ export class EasyFillService {
     const artifactVersion =
       storedArtifacts.filter((artifact) => artifact.artifactType === 'output_excel').length + 1
     const suffix = artifactVersion === 1 ? '' : `_v${artifactVersion}`
-    const outputFileName = current.originalFileName.replace(/\.xlsx$/i, `_已填写${suffix}.xlsx`)
-    const reportFileName = current.originalFileName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
+    // 填表完成路径置信目标已选定：originalFileName 缺省时回落目标文件名（契约放宽兜底）。
+    const resultBaseName =
+      current.originalFileName ?? current.targetFile?.fileName ?? '任务结果.xlsx'
+    const outputFileName = resultBaseName.replace(/\.xlsx$/i, `_已填写${suffix}.xlsx`)
+    const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
 
     // 输出 xlsx 占位：复制当前版本原件字节（真实 Excel 写入属阶段 5）。
     // 优先取原件产物的存储引用，无产物行时按目标文件行回查副本位置。
@@ -1058,16 +1232,22 @@ export class EasyFillService {
         ? validationIssuesFor(current.analysisVersion ?? 1)
         : []
     const report = deriveFillReport(taskId, current.decisions, issues)
-    const reportCopy = await this.writeReportFile(taskId, JSON.stringify(report, null, 2))
+    const reportCopy = await this.writeTaskTextFile(
+      taskId,
+      JSON.stringify(report, null, 2),
+      '.json'
+    )
 
     const outputDto = {
       artifactId: `${taskId}-artifact-${artifactVersion}`,
+      artifactType: 'output_excel' as const,
       version: artifactVersion,
       fileName: outputFileName,
       createdAt: now
     }
     const reportDto = {
       artifactId: `${taskId}-report-${artifactVersion}`,
+      artifactType: 'report' as const,
       version: artifactVersion,
       fileName: reportFileName,
       createdAt: now
@@ -1111,6 +1291,11 @@ export class EasyFillService {
   reopenTaskReview(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
+    // 类型分叉防御：生成任务没有审核环节（无字段决策），返回审核只会落入
+    // 生成入口不接受的状态；需要重做时走 startRerun 编辑态。
+    if (current.taskType === 'generate') {
+      throw taskError('TASK_TYPE_MISMATCH', '生成任务不支持返回审核，请使用重新执行', false)
+    }
     if (current.status !== 'completed') {
       throw taskError('TASK_STATE_MISMATCH', '只有已完成任务可以返回审核', false)
     }
@@ -1123,6 +1308,196 @@ export class EasyFillService {
       now
     )
     this.saveTaskState(next)
+    return this.loadTaskState(taskId)
+  }
+
+  /**
+   * 重新执行入口【阶段 4】：仅 completed/failed 任务可进入，进入后回到 draft 可编辑
+   * 态——文件全部回 pending、清空结果域（report/输出引用/Form Schema/容量/错误）、
+   * 步骤条按任务类型重置。分析版本号保持不变：新 Analysis Version 由后续输入变化
+   * （改文件集合或改提示词，applyFileCollectionChanged / applyPromptChanged）派生，
+   * 与文件集合编辑语义完全一致；旧版本行与旧产物由仓储不可变语义原样保留
+   * （loadAggregate 的 artifacts 列表跨版本全量读出）。
+   */
+  startRerun(taskId: string): FillTaskState {
+    this.assertSession()
+    const current = this.loadTaskState(taskId)
+    if (!['completed', 'failed'].includes(current.status)) {
+      throw taskError('TASK_NOT_RERUNNABLE', '只有已完成或失败的任务可以重新执行', false)
+    }
+    const now = nowIso()
+    const next: FillTaskState = {
+      ...current,
+      status: 'draft',
+      progress: 0,
+      steps: initialStepsForTaskType(current.taskType),
+      targetFile: current.targetFile
+        ? { ...current.targetFile, status: 'pending', error: undefined }
+        : undefined,
+      sourceFiles: (current.sourceFiles ?? []).map((file) => ({
+        ...file,
+        status: 'pending',
+        error: undefined
+      })),
+      decisions: [],
+      validationIssues: [],
+      updatedAt: now
+    }
+    delete next.contextBudget
+    delete next.formSchema
+    delete next.report
+    delete next.outputFileRef
+    delete next.reportRef
+    delete next.outputFileName
+    delete next.error
+    this.saveTaskState(next)
+    return this.loadTaskState(taskId)
+  }
+
+  /**
+   * 修改任务提示词【阶段 4】：入参走 updateTaskPromptInputSchema 语义（prompt 缺省
+   * = 清空，仅填表任务允许）。仅可编辑状态接受（与文件集合编辑同一门槛），提示词
+   * 参与输入指纹——实际变化时与文件集合变化走同一编辑语义：版本 +1、回 draft、
+   * 清空结果域；指纹一致（未变化）则不推进版本（对齐重复文件不递增版本）。
+   */
+  updateTaskPrompt(taskId: string, prompt?: string): FillTaskState {
+    this.assertSession()
+    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过更新契约（trim 与长度上限）。
+    const { taskId: id, prompt: normalized } = updateTaskPromptInputSchema.parse({
+      taskId,
+      prompt
+    })
+    const record = getTaskById(this.db, id)
+    this.assertFileCollectionEditable(record.status)
+    // 生成任务的提示词必填：清空（prompt 缺省）拒绝。
+    if (record.taskType === 'generate' && normalized === undefined) {
+      throw taskError('TASK_PROMPT_REQUIRED', '生成任务必须保留任务提示词，不能清空', false)
+    }
+    const current = this.loadTaskState(id)
+    if (computePromptHash(current.prompt) === computePromptHash(normalized)) {
+      return clone(current)
+    }
+    const now = nowIso()
+    // 先合入新提示词再推进版本：applyPromptChanged 的调用契约（引擎注释）即如此，
+    // 新版本行创建时随 state.prompt 落库（analysis_version.prompt 是唯一存储点）。
+    const merged: FillTaskState = { ...current }
+    if (normalized === undefined) {
+      delete merged.prompt
+    } else {
+      merged.prompt = normalized
+    }
+    const next = applyPromptChanged(merged, now)
+    this.saveTaskState(next)
+    return this.loadTaskState(id)
+  }
+
+  /**
+   * 生成任务执行路径【阶段 4】：容量通过后的"开始生成"（confirmTask 按 taskType
+   * 分叉进入）。链路 = 生成（引擎确定性 Markdown 夹具，如实标注 Mock）→ 写入任务
+   * 存储 → 登记 artifact_type='markdown' 产物（含 content_hash）→ completed。
+   * 不构建 Form Schema、不产出字段决策（生成任务不触碰五表，负向约束）；失败注入
+   * 沿用既有机制（全局场景或来源文件名标记，经 generationFailureForScenario 映射，
+   * 三类失败均定位 generate-output 步骤、retryable=true 允许同输入集重试）。
+   */
+  private async confirmGenerationTask(current: FillTaskState): Promise<FillTaskState> {
+    const taskId = current.taskId
+    if (current.status !== 'checking_context') {
+      throw taskError('TASK_STATE_MISMATCH', '生成任务需先完成文件准备与容量检查', false)
+    }
+    this.assertFilesReady(current)
+    if (current.contextBudget?.status !== 'fits') {
+      throw taskError('TASK_CONTEXT_NOT_READY', '上下文容量未通过，不能开始生成', false)
+    }
+    const now = nowIso()
+    const started: FillTaskState = {
+      ...current,
+      status: 'analyzing',
+      progress: 70,
+      steps: generationStepsAt('generate-output', 'running'),
+      error: undefined,
+      updatedAt: now
+    }
+    const failure = generationFailureForScenario(
+      this.scenario,
+      (current.sourceFiles ?? []).map((file) => file.fileName)
+    )
+    if (failure) {
+      // 场景失败先落库（失败状态可重试），再把原始错误抛给调用方（对齐填表 analyzeTask）。
+      this.saveTaskState({
+        ...started,
+        status: 'failed',
+        error: failure.error,
+        decisions: [],
+        steps: generationStepsAt(failure.stepId, 'failed'),
+        updatedAt: now
+      })
+      throw failure.error
+    }
+
+    // 产物版本 = 生成产物序列 + 1（对齐填表输出产物的计数口径：同版本重复生成产生
+    // 新序列号，天然满足 UNIQUE(task_id, artifact_type, artifact_version)；正常
+    // "改输入 → 新版本 → 生成"闭环中与 analysisVersion 同步递增）。
+    const storedArtifacts = listTaskArtifacts(this.db, taskId)
+    const artifactVersion =
+      storedArtifacts.filter((artifact) => artifact.artifactType === 'markdown').length + 1
+    const markdown = buildGenerationMarkdown(
+      current.sourceFiles ?? [],
+      current.prompt ?? '',
+      artifactVersion
+    )
+    const write = await this.writeTaskTextFile(taskId, markdown, '.md')
+    const artifactId = `${taskId}-markdown-${artifactVersion}`
+    const artifactDto = {
+      artifactId,
+      artifactType: 'markdown' as const,
+      version: artifactVersion,
+      fileName: generationArtifactFileName(artifactVersion),
+      createdAt: now
+    }
+    let next: FillTaskState = {
+      ...started,
+      status: 'completed',
+      progress: 100,
+      steps: completedGenerationSteps(),
+      artifacts: [...(current.artifacts ?? []), artifactDto],
+      updatedAt: now
+    }
+    delete next.error
+    next = appendActivity(
+      next,
+      'result_generated',
+      `已生成结果文件 v${artifactVersion}`,
+      undefined,
+      now
+    )
+    // 聚合保存失败时的孤儿补偿【审查 L5 收口】：产物文件已写盘但落库失败会留下
+    // "有文件无行"的孤儿；对齐 appendSourceFiles 的批次回收模式——尽力回收物理
+    // 文件（回收失败记 task_event 但不掩盖原始错误），再抛回原始错误。
+    try {
+      this.saveTaskState(next, new Map(), {
+        artifactFacts: [
+          {
+            artifactId,
+            pathRef: write.pathRef,
+            artifactType: 'markdown',
+            contentHash: write.contentHash
+          }
+        ]
+      })
+    } catch (saveError) {
+      try {
+        await this.store.removeFile(write.pathRef)
+      } catch (reclaimError) {
+        const message = reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
+        appendTaskEvent(this.db, {
+          taskId,
+          eventType: FILE_CLEANUP_FAILED_EVENT,
+          errorCode: 'TASK_FILE_CLEANUP_FAILED',
+          detail: { pathRef: write.pathRef, message }
+        })
+      }
+      throw saveError
+    }
     return this.loadTaskState(taskId)
   }
 
@@ -1170,6 +1545,40 @@ export class EasyFillService {
     }
     // 返回非本地路径引用：保存位置由系统对话框告知用户，Renderer 不接收路径。
     return `export://${artifactId}`
+  }
+
+  /**
+   * 读取产物正文文本【阶段 4】：仅允许 markdown 与 report 两类文本产物（xlsx 二进制
+   * 占位与 preview 不在可读范围），utf-8 读出，超过 1MB 按字节截断并置
+   * truncated=true（契约 taskArtifactContentSchema）。不设任务状态门槛——重执行后
+   * 任务回到 draft，旧版本产物仍必须可读（版本历史只读语义）。
+   */
+  async readArtifactContent(taskId: string, artifactId: string): Promise<TaskArtifactContent> {
+    this.assertSession()
+    // 任务不存在抛 TASK_NOT_FOUND（沿用仓储行级读取的统一语义）。
+    getTaskById(this.db, taskId)
+    const artifact = listTaskArtifacts(this.db, taskId).find(
+      (item) => item.artifactId === artifactId
+    )
+    if (!artifact) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    if (artifact.artifactType !== 'markdown' && artifact.artifactType !== 'report') {
+      throw taskError('TASK_ARTIFACT_NOT_READABLE', '仅支持读取 Markdown 与报告类产物的正文', false)
+    }
+    const pathRef = getArtifactPathRef(this.db, taskId, artifactId)
+    if (!pathRef) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    let text: string
+    try {
+      text = await readFile(this.store.resolve(pathRef), 'utf8')
+    } catch {
+      // 物理文件缺失/不可读：按可重试错误上报（外部移动或删除所致），
+      // 不让原始 Node 错误直达调用方。
+      throw taskError('TASK_ARTIFACT_READ_FAILED', '产物正文文件读取失败，可能已被移动或删除', true)
+    }
+    return truncateUtf8Text(text, ARTIFACT_CONTENT_MAX_BYTES)
   }
 
   async deleteTask(taskId: string): Promise<void> {
@@ -1274,8 +1683,88 @@ export class EasyFillService {
 
   private assembleTaskState(record: TaskRecord): FillTaskState {
     const state = loadAggregate(this.db, record.id)
-    if (state) return repairStateFidelity(state)
-    return deriveDraftTaskState(record, getTaskFiles(this.db, record.id))
+    if (state) return this.decorateResilientState(repairStateFidelity(state))
+    // 任务类型来自 fill_task 行的真实 task_type 列（002 起常驻），无版本行的
+    // 纯草稿（历史数据）同样由行数据 + 文件行 + 引擎默认值派生 draft 态。
+    return this.decorateResilientState(
+      deriveDraftTaskState(record, getTaskFiles(this.db, record.id))
+    )
+  }
+
+  /**
+   * 韧性装饰【阶段 4 步骤 5】：组装态统一追加两类只读事实，任何分支都不抛异常——
+   * 副本缺失只降级为文件级错误态，页面必须能正常打开：
+   * 1. 物理存在性：逐文件回查 path_ref 并 resolve + existsSync；缺失置
+   *    status='failed' + FILE_MISSING 文件级错误（retryable=false：需要用户移除
+   *    重选，自动重试无意义）。若此前装饰已被后续保存持久化且副本恢复，则治愈回
+   *    pending（只治愈本装饰写入的 FILE_MISSING，读取失败等其他错误交由重试流程）。
+   * 2. libraryOrigin 回链：见 decorateLibraryOrigins。
+   */
+  private decorateResilientState(state: FillTaskState): FillTaskState {
+    for (const file of collectTaskFiles(state)) {
+      const pathRef = getTaskFilePathRef(this.db, state.taskId, file.id)
+      const copyExists = pathRef !== null && this.physicalCopyExists(pathRef)
+      if (copyExists) {
+        if (file.status === 'failed' && file.error?.code === FILE_MISSING_ERROR_CODE) {
+          file.status = 'pending'
+          delete file.error
+        }
+      } else if (file.status !== 'failed' || !file.error) {
+        // 覆盖两分支：正常文件缺失置错误；防御性补齐"failed 却无错误"的契约违例形状。
+        file.status = 'failed'
+        file.error = taskError(
+          FILE_MISSING_ERROR_CODE,
+          '任务文件副本缺失，请移除后重新选择文件',
+          false
+        )
+      }
+    }
+    this.decorateLibraryOrigins(state)
+    return state
+  }
+
+  /** 物理副本存在性检查：pathRef 非法（穿越/空值等 resolve 异常）同样按缺失处理。 */
+  private physicalCopyExists(pathRef: string): boolean {
+    try {
+      return existsSync(this.store.resolve(pathRef))
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 计算来源文件的资料库回链【阶段 4】：加入资料库来源时落下的 linkage 事件按
+   * sourceId 关联条目——条目当前存在 → {deleted:false, entryName 取条目现名}；
+   * 已删除 → {deleted:true, entryName 用加入时的条目名快照}；无 linkage 事件
+   * （系统文件直接加入）→ 不携带 libraryOrigin。task_file 与 library_entry 零外键
+   * 是既定架构（database-design §2.12，副本语义），事件流是回链唯一事实源。
+   */
+  private decorateLibraryOrigins(state: FillTaskState): void {
+    const sources = state.sourceFiles ?? []
+    if (sources.length === 0) return
+    // 事件按时间序读取，同 sourceId 后写覆盖（正常流程一对一，移除后重新加入会追加新事件）。
+    const linkageBySourceId = new Map<string, { entryId: string; entryName: string }>()
+    for (const event of listTaskEvents(this.db, state.taskId)) {
+      if (event.eventType !== LIBRARY_SOURCE_LINKED_EVENT) continue
+      const detail = event.detail
+      if (!isLibraryLinkDetail(detail)) continue
+      linkageBySourceId.set(detail.sourceId, {
+        entryId: detail.entryId,
+        entryName: detail.entryName
+      })
+    }
+    if (linkageBySourceId.size === 0) return
+    // 性能：按 entryId 去重后一次批量查询（一次 IN 覆盖本任务全部来源，避免逐文件 N+1）。
+    const entryIds = [...new Set([...linkageBySourceId.values()].map((link) => link.entryId))]
+    const liveEntries = getLibraryEntriesByIds(this.db, state.userId, entryIds)
+    for (const file of sources) {
+      const linkage = file.sourceId ? linkageBySourceId.get(file.sourceId) : undefined
+      if (!linkage) continue
+      const live = liveEntries.get(linkage.entryId)
+      file.libraryOrigin = live
+        ? { entryId: linkage.entryId, entryName: live.name, deleted: false }
+        : { entryId: linkage.entryId, entryName: linkage.entryName, deleted: true }
+    }
   }
 
   /**
@@ -1341,6 +1830,16 @@ export class EasyFillService {
   }
 
   private assertFilesReady(state: FillTaskState): void {
+    // 生成任务无目标表：来源 ≥1 且全部就绪即可（缺失副本已在组装态置 failed，此处拦截）。
+    if (state.taskType === 'generate') {
+      if (
+        (state.sourceFiles?.length ?? 0) === 0 ||
+        (state.sourceFiles ?? []).some((file) => file.status !== 'ready')
+      ) {
+        throw taskError('TASK_FILES_NOT_READY', '全部来源文件必须读取成功后才能继续', false)
+      }
+      return
+    }
     const files = collectTaskFiles(state)
     if (
       !state.targetFile ||
@@ -1449,7 +1948,13 @@ export class EasyFillService {
         ...state,
         artifacts: [
           ...(state.artifacts ?? []),
-          { artifactId, version, fileName: state.targetFile.fileName, createdAt: now }
+          {
+            artifactId,
+            artifactType: 'original_excel' as const,
+            version,
+            fileName: state.targetFile.fileName,
+            createdAt: now
+          }
         ]
       },
       fact: {
@@ -1474,15 +1979,18 @@ export class EasyFillService {
   }
 
   /**
-   * 把报告写成任务目录内的 JSON 文本文件（reports/<uuid>.json）。
-   * 说明：task-file-store 本步骤仅允许追加 removeFile，报告写入由服务层直接
-   * 落盘——路径仍经 store.resolve 的安全校验与目录约定，不越出任务目录。
+   * 把文本产物写成任务目录内的文本文件（reports/<uuid><ext>）：
+   * 填表报告 JSON（.json）与生成任务 Markdown（.md）共用本写入路径。
+   * 说明：task-file-store 本步骤仅允许追加 removeFile，文本产物写入由服务层直接
+   * 落盘——路径仍经 store.resolve 的安全校验与目录约定，不越出任务目录；
+   * contentHash 按写入内容计算，供产物登记（artifactFacts）复用。
    */
-  private async writeReportFile(
+  private async writeTaskTextFile(
     taskId: string,
-    content: string
+    content: string,
+    extension: string
   ): Promise<{ pathRef: string; contentHash: string }> {
-    const pathRef = posix.join('tasks', taskId, 'reports', `${randomUUID()}.json`)
+    const pathRef = posix.join('tasks', taskId, 'reports', `${randomUUID()}${extension}`)
     const absolute = this.store.resolve(pathRef)
     await mkdir(dirname(absolute), { recursive: true })
     await writeFile(absolute, content, 'utf8')

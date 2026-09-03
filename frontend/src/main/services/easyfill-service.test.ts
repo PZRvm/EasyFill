@@ -28,6 +28,11 @@ import type { MockScenario } from './analysis-mock-engine'
 //    mock 时代行为等价；
 // 4. prepare → check → analyze → review → confirm 全链路落库后 load 断言；
 // 5. 未登录统一 AUTH_REQUIRED。
+//
+// 阶段 4 步骤 5 追加：生成任务闭环（类型分叉/markdown 产物/失败注入）、任务提示词
+// 版本化（updateTaskPrompt）、重新执行（startRerun 新版本完整重跑与旧产物可读）、
+// 产物正文读取（readArtifactContent 与 1MB 截断）、韧性三态（副本缺失 FILE_MISSING、
+// 资料库回链 libraryOrigin 在库/已删）。
 
 const validLogin: LoginInput = { account: 'demo@easyfill.local', password: 'password123' }
 
@@ -171,7 +176,7 @@ async function tryCallAsync(action: () => Promise<unknown>): Promise<unknown> {
 
 /** 建草稿并完成目标表与来源选择（默认版本推进到 3）。 */
 async function driveFiles(service: EasyFillService): Promise<string> {
-  const draft = service.createTaskDraft({ name: '链路任务' })
+  const draft = service.createTaskDraft({ taskType: 'form_fill', name: '链路任务' })
   await service.setTargetFile(draft.taskId)
   await service.addSourceFiles(draft.taskId)
   return draft.taskId
@@ -308,7 +313,7 @@ describe('EasyFillService 重启持久化', () => {
 describe('EasyFillService 文件选择取消', () => {
   it('取消目标表与来源选择都返回 FILE_SELECTION_CANCELLED 且不写任何文件行', async () => {
     const ws = await setup({ dialogs: cancelledDialogs })
-    const draft = ws.service.createTaskDraft({ name: '取消路径任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '取消路径任务' })
 
     let targetError: unknown
     try {
@@ -440,7 +445,7 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
 describe('EasyFillService 全链路与状态机', () => {
   it('prepare → check → analyze → review → confirm 逐步落库且状态通过公开 Schema', async () => {
     const ws = await setup()
-    const draft = ws.service.createTaskDraft({ name: '全链路任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '全链路任务' })
     expect(draft).toMatchObject({ status: 'draft', analysisVersion: 1 })
     expect(() => fillTaskStateSchema.parse(draft)).not.toThrow()
 
@@ -508,7 +513,7 @@ describe('EasyFillService 全链路与状态机', () => {
     ws.service.close()
     const service = ws.reopen(dialogs)
 
-    const draft = service.createTaskDraft({ name: '版本递进任务' })
+    const draft = service.createTaskDraft({ taskType: 'form_fill', name: '版本递进任务' })
     expect(draft.analysisVersion).toBe(1)
     await service.setTargetFile(draft.taskId)
     expect(service.getTask(draft.taskId).analysisVersion).toBe(2)
@@ -623,7 +628,7 @@ describe('EasyFillService 任务列表服务端分页', () => {
     const ws = await setup()
     // 7 条草稿：契约页大小闭集下限为 5，第 2 页应只剩最新两条中的后两条。
     for (let index = 0; index < 7; index += 1) {
-      ws.service.createTaskDraft({ name: `分页任务 ${index + 1}` })
+      ws.service.createTaskDraft({ taskType: 'form_fill', name: `分页任务 ${index + 1}` })
     }
 
     // 草稿（draft）属于 'pending' 筛选：第 2 页每页 5 条时仅剩最早的两条。
@@ -648,7 +653,7 @@ describe('EasyFillService 鉴权边界', () => {
     const invocations: Array<() => unknown> = [
       () => ws.service.listTasks(),
       () => ws.service.getTask('task-direct-1'),
-      () => ws.service.createTaskDraft({ name: '未登录' }),
+      () => ws.service.createTaskDraft({ taskType: 'form_fill', name: '未登录' }),
       () => ws.service.checkTaskCapacity('task-direct-1')
     ]
     for (const invoke of invocations) {
@@ -741,8 +746,8 @@ describe('EasyFillService 诊断与设置真实化', () => {
     const diagnostics = ws.service.getDiagnostics()
     expect(diagnostics.taskCount).toBe(1)
     expect(diagnostics.libraryEntryCount).toBe(1)
-    // schemaVersion 来自迁移链末位版本。
-    expect(diagnostics.schemaVersion).toBe('sqlite-v1')
+    // schemaVersion 来自迁移链末位版本（001+002 → v2）。
+    expect(diagnostics.schemaVersion).toBe('sqlite-v2')
     // 任务副本目录非空：storageBytes 必大于纯库文件大小。
     expect(diagnostics.databaseSizeBytes).toBeGreaterThan(0)
     expect(diagnostics.storageBytes).toBeGreaterThan(diagnostics.databaseSizeBytes)
@@ -831,7 +836,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       mimeType: 'application/pdf',
       content: 'award-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '资料库来源任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '资料库来源任务' })
 
     const sources = await ws.service.addSourceFilesFromLibrary(draft.taskId, [
       internshipId,
@@ -874,7 +879,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       content: 'existing-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '半写防护任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '半写防护任务' })
 
     let captured: unknown
     try {
@@ -902,7 +907,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       content: 'foreign-bytes',
       ownerLocalId: 'other-owner-999'
     })
-    const draft = ws.service.createTaskDraft({ name: '跨用户隔离任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '跨用户隔离任务' })
 
     let captured: unknown
     try {
@@ -960,7 +965,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       content: 'internship-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '互不影响-删条目' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '互不影响-删条目' })
     await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
 
     // 模拟资料库删除的净效果：行删除 + 物理副本删除（两表零外键零联动清理）。
@@ -992,7 +997,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       content: 'internship-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '互不影响-删任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '互不影响-删任务' })
     await ws.service.addSourceFilesFromLibrary(draft.taskId, [entryId])
 
     await ws.service.deleteTask(draft.taskId)
@@ -1040,7 +1045,7 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       mimeType: 'application/pdf',
       content: 'unassembled-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '装配缺失任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '装配缺失任务' })
 
     let captured: unknown
     try {
@@ -1066,7 +1071,7 @@ describe('EasyFillService 资料库来源审查修复', () => {
       mimeType: 'application/pdf',
       content: 'duplicate-id-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '重复条目任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '重复条目任务' })
 
     const sources = await ws.service.addSourceFilesFromLibrary(draft.taskId, [
       entryId,
@@ -1095,7 +1100,7 @@ describe('EasyFillService 资料库来源审查修复', () => {
       content: 'batch-second-bytes'
     })
     await rm(join(ws.libraryDir, '2026/09/batch-missing.pdf'))
-    const draft = ws.service.createTaskDraft({ name: '批次失败任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '批次失败任务' })
 
     // 物理副本缺失 → 复制阶段 ENOENT → 转译为 LIBRARY_ENTRY_NOT_FOUND（中文提示）。
     const thrown = await tryCallAsync(() =>
@@ -1120,7 +1125,7 @@ describe('EasyFillService 资料库来源审查修复', () => {
       mimeType: 'application/pdf',
       content: 'details-bytes'
     })
-    const draft = ws.service.createTaskDraft({ name: '失效条目任务' })
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '失效条目任务' })
 
     const thrown = await tryCallAsync(() =>
       ws.service.addSourceFilesFromLibrary(draft.taskId, [validEntry, 'entry-gone'])
@@ -1131,5 +1136,402 @@ describe('EasyFillService 资料库来源审查修复', () => {
       retryable: false,
       details: { entryIds: 'entry-gone' }
     })
+  })
+})
+
+// ===== 阶段 4 步骤 5：生成任务（taskType=generate）=====
+describe('EasyFillService 生成任务闭环', () => {
+  it('generate 缺 prompt 服务层再防御一次；generate 任务 setTargetFile 拒绝', async () => {
+    const ws = await setup()
+    // 契约 superRefine 已挡 IPC 入口；绕过契约类型直接调用时服务层以统一信封拒绝。
+    const missingPrompt = tryCall(() =>
+      ws.service.createTaskDraft({ taskType: 'generate', name: '缺提示词任务' })
+    )
+    expectError(missingPrompt)
+    expect(missingPrompt).toMatchObject({ code: 'TASK_PROMPT_REQUIRED', retryable: false })
+
+    const draft = ws.service.createTaskDraft({
+      taskType: 'generate',
+      name: '生成任务',
+      prompt: '请汇总两份材料生成个人小结'
+    })
+    const targetRejected = await tryCallAsync(() => ws.service.setTargetFile(draft.taskId))
+    expectError(targetRejected)
+    expect(targetRejected).toMatchObject({ code: 'TASK_TYPE_MISMATCH', retryable: false })
+  })
+
+  it('生成任务创建→准备→容量→生成完成：markdown 产物登记、四步序列、正文可读', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath, ws.resumePath]] }))
+
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '生成任务',
+      prompt: '请汇总两份材料生成个人小结'
+    })
+    // 草稿即落版本 1 行（prompt 唯一存储点），步骤条为生成四步序列。
+    expect(draft).toMatchObject({ taskType: 'generate', status: 'draft', analysisVersion: 1 })
+    expect(draft.prompt).toBe('请汇总两份材料生成个人小结')
+    expect(draft.steps.map((step) => step.id)).toEqual([
+      'adapt-inputs',
+      'check-capacity',
+      'generate-output',
+      'register-artifacts'
+    ])
+    expect(() => fillTaskStateSchema.parse(draft)).not.toThrow()
+
+    const sources = await service.addSourceFiles(draft.taskId)
+    expect(sources).toHaveLength(2)
+    expect(service.getTask(draft.taskId).analysisVersion).toBe(2)
+
+    // 准备：无目标表门槛（来源 ≥1 即可），不登记 original_excel 原件产物。
+    const prepared = await service.prepareTaskFiles(draft.taskId)
+    expect(prepared).toMatchObject({ status: 'checking_context', progress: 28 })
+    expect(prepared.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
+    expect(prepared.artifacts ?? []).toEqual([])
+
+    expect(service.checkTaskCapacity(draft.taskId)).toMatchObject({ status: 'fits' })
+
+    // 生成完成：completed + markdown 产物 + 全步骤完成；不产出 Form Schema 与决策。
+    const completed = await service.confirmTask(draft.taskId)
+    expect(completed).toMatchObject({ status: 'completed', progress: 100 })
+    expect(
+      completed.artifacts?.map((artifact) => [
+        artifact.artifactId,
+        artifact.artifactType,
+        artifact.fileName
+      ])
+    ).toEqual([[`${draft.taskId}-markdown-1`, 'markdown', '生成结果-v1.md']])
+    expect(completed.steps.every((step) => step.status === 'completed')).toBe(true)
+    expect(completed.decisions).toEqual([])
+    expect(completed.formSchema).toBeUndefined()
+    expect(() => fillTaskStateSchema.parse(completed)).not.toThrow()
+
+    // 正文读取：markdown 文本回显提示词与来源清单（引擎确定性夹具）。
+    const content = await service.readArtifactContent(draft.taskId, `${draft.taskId}-markdown-1`)
+    expect(content.truncated).toBe(false)
+    expect(content.text).toContain('请汇总两份材料生成个人小结')
+    expect(content.text).toContain('个人简历.docx')
+    // 物理文件真实落盘（reports/<uuid>.md）。
+    const reports = await readdir(join(ws.rootDir, 'tasks', draft.taskId, 'reports'))
+    expect(reports.some((name) => name.endsWith('.md'))).toBe(true)
+  })
+
+  it('生成失败注入（ai_timeout）：confirm 抛 PROVIDER_TIMEOUT 失败态持久；失败态可进入重执行并恢复', async () => {
+    const ws = await setup({ scenario: 'ai_timeout' })
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '生成失败任务',
+      prompt: '生成说明'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.prepareTaskFiles(draft.taskId)
+    service.checkTaskCapacity(draft.taskId)
+
+    const thrown = await tryCallAsync(() => service.confirmTask(draft.taskId))
+    expectError(thrown)
+    expect(thrown).toMatchObject({ code: 'PROVIDER_TIMEOUT', retryable: true })
+    const failed = service.getTask(draft.taskId)
+    expect(failed).toMatchObject({ status: 'failed' })
+    expect(failed.steps.find((step) => step.id === 'generate-output')).toMatchObject({
+      status: 'failed'
+    })
+
+    // 失败态可进入重执行编辑态（与 completed 同一入口门槛）。
+    const rerun = service.startRerun(draft.taskId)
+    expect(rerun).toMatchObject({ status: 'draft' })
+    // 换回 success 场景后完整重跑（同输入集，版本不变）。
+    const recovered = ws.reopen(scriptedDialogs({ open: [] }), 'success')
+    await recovered.prepareTaskFiles(draft.taskId)
+    recovered.checkTaskCapacity(draft.taskId)
+    const completed = await recovered.confirmTask(draft.taskId)
+    expect(completed).toMatchObject({ status: 'completed' })
+    expect(completed.artifacts?.map((artifact) => artifact.fileName)).toEqual(['生成结果-v1.md'])
+  })
+
+  it('填表链路不受影响：analyzeTask 对 generate 任务拒绝（TASK_TYPE_MISMATCH）', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '不进填表分析',
+      prompt: '生成说明'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.prepareTaskFiles(draft.taskId)
+    const thrown = tryCall(() => service.analyzeTask(draft.taskId))
+    expectError(thrown)
+    expect(thrown).toMatchObject({ code: 'TASK_TYPE_MISMATCH' })
+  })
+})
+
+// ===== 阶段 4 步骤 5：任务提示词版本化 =====
+describe('EasyFillService 任务提示词（updateTaskPrompt）', () => {
+  it('修改提示词派生新版本并回到 draft；未变化不推进版本；填表任务可清空', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath, ws.resumePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '提示词任务',
+      prompt: '第一版提示词'
+    })
+
+    // 指纹一致（未变化）：不推进版本（对齐重复文件不递增版本）。
+    const unchanged = service.updateTaskPrompt(draft.taskId, '第一版提示词')
+    expect(unchanged.analysisVersion).toBe(1)
+
+    // 实际变化：版本 +1、回 draft、新提示词读回（analysis_version.prompt 落库）。
+    const changed = service.updateTaskPrompt(draft.taskId, '第二版提示词')
+    expect(changed).toMatchObject({ status: 'draft', analysisVersion: 2, prompt: '第二版提示词' })
+    expect(service.getTask(draft.taskId).prompt).toBe('第二版提示词')
+
+    // 填表任务提示词选填：可清空（prompt 缺省 = 清空语义，读回省略键）。
+    const fill = service.createTaskDraft({
+      taskType: 'form_fill',
+      name: '填表选填',
+      prompt: '填写口径'
+    })
+    expect(fill.prompt).toBe('填写口径')
+    const cleared = service.updateTaskPrompt(fill.taskId, undefined)
+    expect(cleared.analysisVersion).toBe(2)
+    expect(cleared.prompt).toBeUndefined()
+  })
+
+  it('generate 清空提示词拒绝；文件集合锁定状态拒绝修改', async () => {
+    const ws = await setup()
+    // 脚本同时覆盖 generate 部分（无对话框消费）与填表链路（目标表 + 来源两批）。
+    const service = ws.reopen(
+      scriptedDialogs({ open: [[ws.targetPath], [ws.profilePath, ws.resumePath]] })
+    )
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '清空拒绝任务',
+      prompt: '必须保留的提示词'
+    })
+    const cleared = tryCall(() => service.updateTaskPrompt(draft.taskId, undefined))
+    expectError(cleared)
+    expect(cleared).toMatchObject({ code: 'TASK_PROMPT_REQUIRED', retryable: false })
+
+    // 审核中（awaiting_user_input）与文件集合编辑同一门槛：TASK_FILES_LOCKED。
+    const fillTaskId = await driveToReview(service)
+    const locked = tryCall(() => service.updateTaskPrompt(fillTaskId, '分析中修改'))
+    expectError(locked)
+    expect(locked).toMatchObject({ code: 'TASK_FILES_LOCKED', retryable: false })
+  })
+})
+
+// ===== 阶段 4 步骤 5：重新执行 =====
+describe('EasyFillService 重新执行（startRerun）', () => {
+  it('completed 生成任务重执行：编辑态保留旧产物；改提示词后完整重跑产生新版本且新旧产物可读', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath, ws.resumePath]] }))
+    const taskId = service.createTaskDraft({
+      taskType: 'generate',
+      name: '重执行任务',
+      prompt: 'v1 提示词'
+    }).taskId
+    await service.addSourceFiles(taskId)
+    await service.prepareTaskFiles(taskId)
+    service.checkTaskCapacity(taskId)
+    await service.confirmTask(taskId)
+    expect(service.getTask(taskId).status).toBe('completed')
+
+    // 进入编辑态：draft、文件回 pending、版本不变、旧版本产物仍在 artifacts 列表。
+    const rerun = service.startRerun(taskId)
+    expect(rerun).toMatchObject({ status: 'draft', analysisVersion: 2 })
+    expect(rerun.sourceFiles?.every((file) => file.status === 'pending')).toBe(true)
+    expect(rerun.artifacts?.map((artifact) => artifact.artifactId)).toEqual([
+      `${taskId}-markdown-1`
+    ])
+
+    // 改提示词 → 新版本（v3）→ 既有 prepare/confirm 链路完整重跑。
+    const edited = service.updateTaskPrompt(taskId, 'v2 提示词')
+    expect(edited.analysisVersion).toBe(3)
+    await service.prepareTaskFiles(taskId)
+    service.checkTaskCapacity(taskId)
+    const recompleted = await service.confirmTask(taskId)
+    expect(recompleted).toMatchObject({ status: 'completed', analysisVersion: 3 })
+    // 跨版本产物列表：新旧 markdown 并存。
+    expect(recompleted.artifacts?.map((artifact) => artifact.fileName)).toEqual([
+      '生成结果-v1.md',
+      '生成结果-v2.md'
+    ])
+    // 旧版本产物正文仍可读（内容为旧提示词版本），新产物反映新提示词。
+    const oldContent = await service.readArtifactContent(taskId, `${taskId}-markdown-1`)
+    expect(oldContent.text).toContain('v1 提示词')
+    const newContent = await service.readArtifactContent(taskId, `${taskId}-markdown-2`)
+    expect(newContent.text).toContain('v2 提示词')
+  })
+
+  it('非 completed/failed 状态拒绝重执行（draft 与分析中均不可）', async () => {
+    const ws = await setup()
+    const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '草稿不可重执行' })
+    const draftRejected = tryCall(() => ws.service.startRerun(draft.taskId))
+    expectError(draftRejected)
+    expect(draftRejected).toMatchObject({ code: 'TASK_NOT_RERUNNABLE', retryable: false })
+
+    const taskId = await driveFiles(ws.service)
+    await ws.service.prepareTaskFiles(taskId)
+    const inFlightRejected = tryCall(() => ws.service.startRerun(taskId))
+    expectError(inFlightRejected)
+    expect(inFlightRejected).toMatchObject({ code: 'TASK_NOT_RERUNNABLE' })
+  })
+
+  it('completed 填表任务同样支持重执行：回到 draft 后改文件触发新版本', async () => {
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+    await ws.service.confirmTask(taskId)
+
+    const rerun = ws.service.startRerun(taskId)
+    expect(rerun).toMatchObject({ status: 'draft' })
+    expect(rerun.targetFile).toMatchObject({ status: 'pending' })
+
+    // 移除一份来源（文件集合编辑）：版本 +1，旧版本产物保留在列表中。
+    const before = ws.service.getTask(taskId)
+    await ws.service.removeTaskFile(taskId, before.sourceFiles?.at(-1)?.id ?? '')
+    const changed = ws.service.getTask(taskId)
+    expect(changed.analysisVersion).toBe((before.analysisVersion ?? 0) + 1)
+    expect(changed.status).toBe('draft')
+    expect(changed.artifacts?.length).toBeGreaterThanOrEqual(3)
+  })
+})
+
+// ===== 阶段 4 步骤 5：产物正文读取 =====
+describe('EasyFillService 产物正文读取（readArtifactContent）', () => {
+  it('读取填表 report 正文；非文本产物类型拒绝；产物与任务不存在拒绝', async () => {
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+    await ws.service.confirmTask(taskId)
+
+    // report 正文可读且为合法 JSON 报告。
+    const report = await ws.service.readArtifactContent(taskId, `${taskId}-report-1`)
+    expect(report.truncated).toBe(false)
+    expect(JSON.parse(report.text)).toMatchObject({ taskId, recognized: 5 })
+
+    // original_excel（xlsx 字节占位）不属于可读正文类型。
+    const excelRejected = await tryCallAsync(() =>
+      ws.service.readArtifactContent(taskId, `${taskId}-original-v3`)
+    )
+    expectError(excelRejected)
+    expect(excelRejected).toMatchObject({ code: 'TASK_ARTIFACT_NOT_READABLE', retryable: false })
+
+    // 产物不存在 / 任务不存在。
+    const missingArtifact = await tryCallAsync(() =>
+      ws.service.readArtifactContent(taskId, 'no-such-artifact')
+    )
+    expect(missingArtifact).toMatchObject({ code: 'TASK_ARTIFACT_NOT_FOUND' })
+    const missingTask = await tryCallAsync(() =>
+      ws.service.readArtifactContent('task-direct-999', `${taskId}-report-1`)
+    )
+    expect(missingTask).toMatchObject({ code: 'TASK_NOT_FOUND' })
+  })
+
+  it('超过 1MB 的正文按字节截断并置 truncated=true（截断点落在字符边界）', async () => {
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+    await ws.service.confirmTask(taskId)
+
+    // 直接把 report 物理文件替换为超限文本（绕过产物生成的体量限制，验证读取端截断）。
+    const reportsDir = join(ws.rootDir, 'tasks', taskId, 'reports')
+    const reportFile = (await readdir(reportsDir)).find((name) => name.endsWith('.json'))
+    expect(reportFile).toBeDefined()
+    const bigText = '易'.repeat(600_000) // 每字 3 字节，共 1.8MB > 1MB 上限
+    await writeFile(join(reportsDir, reportFile as string), bigText, 'utf8')
+
+    const content = await ws.service.readArtifactContent(taskId, `${taskId}-report-1`)
+    expect(content.truncated).toBe(true)
+    expect(Buffer.byteLength(content.text, 'utf8')).toBeLessThanOrEqual(1024 * 1024)
+    // 截断按字符边界：结果仍是完整的多字节字符（不断在字节中段）。
+    expect(content.text.endsWith('易')).toBe(true)
+  })
+})
+
+// ===== 阶段 4 步骤 5：韧性（副本缺失 + 资料库回链）=====
+describe('EasyFillService 韧性：副本缺失与资料库回链', () => {
+  it('物理副本缺失：组装态置 failed + FILE_MISSING 不抛异常，prepare 被拦截，移除文件可恢复编辑', async () => {
+    const ws = await setup()
+    const taskId = await driveFiles(ws.service)
+
+    // 模拟副本被外部删除：清空任务副本目录（目标表与来源全部缺失）。
+    await rm(join(ws.rootDir, 'tasks', taskId, 'files'), { recursive: true, force: true })
+
+    // 读取不崩溃：任务级状态不受影响，缺失文件置 failed + FILE_MISSING 文件级错误。
+    const decorated = ws.service.getTask(taskId)
+    expect(decorated.status).toBe('draft')
+    expect(decorated.targetFile).toMatchObject({ status: 'failed' })
+    expect(decorated.targetFile?.error).toMatchObject({
+      code: 'FILE_MISSING',
+      retryable: false
+    })
+    expect(decorated.sourceFiles?.every((file) => file.status === 'failed')).toBe(true)
+    // 装饰后的文件形状仍通过公开契约（页面可正常打开）。
+    for (const file of [decorated.targetFile, ...(decorated.sourceFiles ?? [])]) {
+      expect(() => taskFileSchema.parse(file)).not.toThrow()
+    }
+    // 列表组装路径（listTasks）同样不崩溃且带错误态。
+    expect(ws.service.listTasks().items[0].targetFile?.error?.code).toBe('FILE_MISSING')
+
+    // 韧性门禁：副本缺失不能进入准备。
+    const prepareRejected = await tryCallAsync(() => ws.service.prepareTaskFiles(taskId))
+    expectError(prepareRejected)
+    expect(prepareRejected).toMatchObject({ code: 'TASK_FILES_NOT_READY' })
+
+    // 引导恢复：移除缺失文件不被装饰阻塞（行删除 + 版本推进正常）。
+    const missing = decorated.sourceFiles?.[0]
+    await ws.service.removeTaskFile(taskId, missing?.id ?? '')
+    const afterRemove = ws.service.getTask(taskId)
+    expect(afterRemove.sourceFiles?.length).toBe(1)
+    expect(afterRemove.analysisVersion).toBe((decorated.analysisVersion ?? 0) + 1)
+  })
+
+  it('libraryOrigin 三态：在库回链 / 已删（条目名快照 + deleted）/ 系统来源不携带', async () => {
+    const ws = await setup()
+    const entryId = await seedLibraryEntry(ws, {
+      storageKey: '2026/09/origin-link.docx',
+      fileName: '回链条目.docx',
+      extension: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: 'origin-link-bytes'
+    })
+    // 对话框脚本：第一轮系统来源（source-1），资料库来源不经对话框（source-2）。
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '回链任务',
+      prompt: '生成说明'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.addSourceFilesFromLibrary(draft.taskId, [entryId])
+
+    // 在库：回链徽标数据（entryId + 条目现名 + deleted=false）。
+    const linked = service.getTask(draft.taskId)
+    const [systemFile, libraryFile] = linked.sourceFiles ?? []
+    expect(systemFile?.libraryOrigin).toBeUndefined()
+    expect(libraryFile?.libraryOrigin).toEqual({
+      entryId,
+      entryName: '回链条目.docx',
+      deleted: false
+    })
+
+    // 删除条目行（副本语义：不触碰任务侧）：deleted=true，entryName 用加入时快照。
+    const db = openDatabase(join(ws.rootDir, 'easyfill.db'))
+    try {
+      expect(deleteLibraryEntry(db, 'user-mock-001', entryId)).not.toBeNull()
+    } finally {
+      closeDatabase(db)
+    }
+    const afterDelete = service.getTask(draft.taskId)
+    expect(afterDelete.sourceFiles?.[1]?.libraryOrigin).toEqual({
+      entryId,
+      entryName: '回链条目.docx',
+      deleted: true
+    })
+    // 任务文件与副本不受条目删除影响（零联动）。
+    expect(afterDelete.sourceFiles?.[1]?.fileName).toBe('回链条目.docx')
+    expect(afterDelete.sourceFiles?.[1]?.status).toBe('pending')
   })
 })

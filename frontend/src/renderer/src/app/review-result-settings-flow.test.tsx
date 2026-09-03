@@ -60,6 +60,7 @@ const reviewTask: FillTaskState = {
   taskId: 'task-review',
   userId: 'user-1',
   name: '奖学金申请',
+  taskType: 'form_fill',
   status: 'awaiting_user_input',
   providerBinding: {
     providerId: 'mock',
@@ -191,6 +192,7 @@ describe('审核、结果与设置流程', () => {
       artifacts: [
         {
           artifactId: 'task-review-artifact-1',
+          artifactType: 'output_excel',
           version: 1,
           fileName: '奖学金申请_已填写.xlsx',
           createdAt: '2026-08-17T00:00:00.000Z'

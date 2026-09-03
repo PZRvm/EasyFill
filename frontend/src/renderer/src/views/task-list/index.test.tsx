@@ -58,6 +58,7 @@ function createTask(status: TaskStatus, id = `task-${status}`): FillTaskState {
     taskId: id,
     userId: 'user-1',
     name: `${status} 任务`,
+    taskType: 'form_fill',
     status,
     providerBinding: {
       providerId: 'mock',

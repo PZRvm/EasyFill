@@ -2,7 +2,7 @@
 
 > 原 `docs/database/er-diagram.md`（全字段 ER 图 + 表职责 + 两库边界）已于 2026-09-03 合并进本文档（§2.1 / §3.1 / §8），该文件与 `docs/database/` 目录随之删除；本文档是数据库结构的唯一权威来源。
 
-> 版本：3.3（2026-09-03 补齐任务类型与提示词的库表覆盖：`fill_task.task_type` 正式入 §2.2；服务端 `remote_task` 增加 `task_type`/`prompt_hash` 并新增 §3.9 演进登记；prompt 口径：生成必填、填表选填【3.8 修订】）
+> 版本：3.5（2026-09-03 双库 v2 迁移随阶段 4 落地：§2.1/§3.1 ER 图补画 `task_type`/`prompt`/`markdown`/`prompt_hash` 五处，§2.13/§3.9 演进登记转为已落地；同日早前：v2 迁移实施阶段前移至阶段 4，阶段 5—9 零数据库结构变更【3.9 重排】）
 >
 > 更新日期：2026-09-03
 
@@ -51,6 +51,7 @@ erDiagram
         text owner_local_id "本地用户空间隔离键"
         text remote_task_id "可空，逻辑关联服务端 remote_task.id"
         text name "任务名称"
+        text task_type "form_fill/generate，CHECK，默认 form_fill"
         text status "draft…cancelled 共 11 态"
         integer active_analysis_version "可空，当前分析版本号"
         integer created_at "Unix 毫秒（北京时间读出）"
@@ -95,6 +96,7 @@ erDiagram
         integer safety_margin "安全余量"
         text budget_status "checking/fits/exceeded/unknown"
         text budget_context_json "仅 { checkedAt, blockingReasons }"
+        text prompt "可空，任务提示词（生成必填/填表选填）"
         text output_schema_version "模型输出 Schema 版本"
         text request_id "可空，Provider 请求 ID"
         integer started_at "可空，执行开始（Unix 毫秒）"
@@ -183,7 +185,7 @@ erDiagram
         text id PK
         text task_id FK "ON DELETE CASCADE"
         text analysis_version_id FK "ON DELETE CASCADE"
-        text artifact_type "original_excel/output_excel/report/preview"
+        text artifact_type "original_excel/output_excel/report/preview/markdown"
         integer artifact_version "UNIQUE(task_id, type, version)"
         text file_name "产物文件名"
         text path_ref "本地相对引用"
@@ -253,7 +255,7 @@ erDiagram
 - `user_action`、`validation_issue` 另带可空 `analysis_version_id` 外键（以列标注，不另画边），
   用于版本级追溯；`task_artifact.analysis_version_id` 为非空外键，单独画 `versions` 边。
 - 每任务单目标表与 `source_id` 任务内唯一由部分唯一索引在数据库层强制（见迁移 DDL）。
-- 演进登记【3.5 追加，3.6/3.8 修订】（PRD 3.5/3.6/3.8，迁移 v2 待实施，详见 §2.13）：`fill_task.task_type`（已正式入 §2.2 字段表）、`analysis_version.prompt`（已正式入 §2.4 字段表；生成任务必填 / 填表任务选填）、`task_artifact.artifact_type` 扩 `markdown`；落地前图中不画这三处，避免与现行 DDL 漂移。
+- 演进登记【3.5 追加，3.6/3.8 修订】（PRD 3.5/3.6/3.8，已随阶段 4 客户端 v2 迁移落地，详见 §2.13）：`fill_task.task_type`（已正式入 §2.2 字段表）、`analysis_version.prompt`（已正式入 §2.4 字段表；生成任务必填 / 填表任务选填）、`task_artifact.artifact_type` 扩 `markdown`。
 
 ### 2.2 `fill_task`
 
@@ -265,7 +267,7 @@ erDiagram
 | `owner_local_id` | 本地用户空间隔离键 |
 | `remote_task_id` | 可空，Flask 远程任务 ID |
 | `name` | 任务名称 |
-| `task_type` | **任务类型**：`form_fill`（填表）/ `generate`（生成），CHECK 约束，默认 `form_fill` 兼容既有数据；创建后不可更改，决定后续工作流分叉（生成任务无目标表/Form Schema/字段决策）【3.5 追加，v2 迁移待实施】 |
+| `task_type` | **任务类型**：`form_fill`（填表）/ `generate`（生成），CHECK 约束，默认 `form_fill` 兼容既有数据；创建后不可更改，决定后续工作流分叉（生成任务无目标表/Form Schema/字段决策）【3.5 追加，已随阶段 4 v2 迁移落地】 |
 | `status` | 当前任务状态 |
 | `active_analysis_version` | 当前分析版本号 |
 | `created_at` / `updated_at` | Unix 毫秒时间戳（DTO 读出为北京时间） |
@@ -331,7 +333,7 @@ cancelled
 | `safety_margin` | 安全余量 |
 | `budget_status` | checking/fits/exceeded/unknown |
 | `budget_context_json` | 可空，容量检查表现快照 `{ checkedAt, blockingReasons }`（阶段 2 落地；与容量数值列配套，禁止存放其他字段） |
-| `prompt` | **任务提示词（生成任务必填、填表任务选填【3.8 修订】）**：生成任务的生成指令/问题、填表任务的填写口径与特殊约定；本质是提供给 AI 的提示词，填写后随版本进入模型上下文；修改即新版本【3.6/3.7 追加，v2 迁移待实施】 |
+| `prompt` | **任务提示词（生成任务必填、填表任务选填【3.8 修订】）**：生成任务的生成指令/问题、填表任务的填写口径与特殊约定；本质是提供给 AI 的提示词，填写后随版本进入模型上下文；修改即新版本【3.6/3.7 追加，已随阶段 4 v2 迁移落地】 |
 | `output_schema_version` | 模型输出 Schema 版本 |
 | `request_id` | 可空，Provider 请求 ID |
 | `started_at` / `finished_at` | 执行时间 |
@@ -512,13 +514,13 @@ cancelled
 - 删除条目时在同一事务中删除关联 `library_entry_tag` 行；物理副本删除成功后才提交事务，失败回滚并保持条目（`LIBRARY_FILE_CLEANUP_FAILED`）。
 - 不建立资料库全文索引、FTS 虚表或向量表。
 
-### 2.13 演进登记：生成任务结构（PRD 3.5，迁移 v2 待实施）【3.5 追加】
+### 2.13 演进登记：生成任务结构（PRD 3.5，已随阶段 4 v2 迁移落地）【3.5 追加】
 
-生成任务（PRD §5.14）复用现有 15 表，不新增、不删除任何表；计划以 v2 迁移落地三处结构演进（实施随阶段 4.5，落地后本节字段表与 ER 图同步更新）：
+生成任务（PRD §5.14）复用现有 15 表，不新增、不删除任何表；三处结构演进已随阶段 4 客户端 v2 迁移（`002-task-type-prompt`，含迁移器外键窗口）落地【3.9 重排，自阶段 6 前移】，§2.1 ER 图已同步补画三处：
 
-- `fill_task.task_type`：已正式登记于 §2.2 字段表【3.5 追加】——任务类型 `form_fill` / `generate`（CHECK 约束，默认 `form_fill` 兼容既有数据，创建后不可更改）；v2 迁移待实施；
-- `analysis_version.prompt`：已正式登记于 §2.4 字段表【3.7/3.8 修订】——任务提示词，生成任务必填、填表任务选填（可空列），随版本进入模型上下文；v2 迁移待实施；
-- `task_artifact.artifact_type` 的 CHECK 扩展 `markdown` 枚举值。
+- `fill_task.task_type`：已正式登记于 §2.2 字段表【3.5 追加】——任务类型 `form_fill` / `generate`（CHECK 约束，默认 `form_fill` 兼容既有数据，创建后不可更改）；已落地；
+- `analysis_version.prompt`：已正式登记于 §2.4 字段表【3.7/3.8 修订】——任务提示词，生成任务必填、填表任务选填（可空列），随版本进入模型上下文；已落地；
+- `task_artifact.artifact_type` 的 CHECK 扩展 `markdown` 枚举值：已落地。
 
 生成任务不使用 `form_schema`、`form_field`、`field_decision`、`field_candidate`、`source_reference` 五表（表结构不变，生成任务行不落这五表）；`task_file` 对生成任务只出现 `source` 角色文件（每任务单目标表的部分唯一索引不受影响——零个目标表合法）。
 
@@ -567,6 +569,8 @@ erDiagram
         text client_task_id "客户端 fill_task.id，仅逻辑关联；复合索引非唯一"
         text status "默认 created，枚举随阶段 4 定稿"
         integer analysis_version "默认 1"
+        text task_type "form_fill/generate，默认 form_fill"
+        text prompt_hash "可空，任务提示词 SHA-256 指纹"
         text provider_id "Provider Binding，创建后不可变"
         text model_id "Provider Binding，创建后不可变"
         text adapter_version "适配器版本"
@@ -642,7 +646,7 @@ erDiagram
 - `provider_activation_audit` 为追加型审计表：只插入不更新，经 `provider_id` 与
   `provider_config` 逻辑关联，不建外键。
 - `provider_user_grant` 属校级 API 阶段预留：MVP 不建表、不生成迁移（图中仅以注释标注）。
-- 演进登记【3.5/3.6 追加】（PRD 3.5/3.6/3.8，v2 迁移待实施，详见 §3.9）：`remote_task.task_type` 与 `remote_task.prompt_hash`（已正式入 §3.4 字段表）；落地前图中不画这两处，避免与现行 DDL 漂移。
+- 演进登记【3.5/3.6 追加】（PRD 3.5/3.6/3.8，已随阶段 4 服务端 v2 迁移落地，详见 §3.9）：`remote_task.task_type` 与 `remote_task.prompt_hash`（已正式入 §3.4 字段表）。
 
 ### 3.2 `user_account`
 
@@ -688,8 +692,8 @@ erDiagram
 | `client_task_id` | String(36) | 非空；客户端任务 ID，与客户端库仅逻辑关联；复合索引 `(user_id, client_task_id)`（非唯一，允许客户端任务重建远程绑定） |
 | `status` | String(40) | 非空，默认 `created`；工作流状态枚举随阶段 4 定稿 |
 | `analysis_version` | Integer | 非空，默认 1 |
-| `task_type` | String(20) | 非空，默认 `form_fill`；值域 `form_fill`/`generate`——服务端工作流分叉依据（生成任务不走 Form Schema 构建、字段决策与人工审核暂停节点）【3.5 追加，v2 迁移待实施】 |
-| `prompt_hash` | String(64) | 可空；任务提示词 SHA-256 指纹（生成任务必填、填表任务有提示词则记录）——用于"重试输入集合不变"的幂等校验：仅修改提示词也会改变该指纹，防止旧提示词重放绕过版本一致性检查【3.6/3.8 追加，v2 迁移待实施】 |
+| `task_type` | String(20) | 非空，默认 `form_fill`；值域 `form_fill`/`generate`——服务端工作流分叉依据（生成任务不走 Form Schema 构建、字段决策与人工审核暂停节点）【3.5 追加，已随阶段 4 v2 迁移落地】 |
+| `prompt_hash` | String(64) | 可空；任务提示词 SHA-256 指纹（生成任务必填、填表任务有提示词则记录）——用于"重试输入集合不变"的幂等校验：仅修改提示词也会改变该指纹，防止旧提示词重放绕过版本一致性检查【3.6/3.8 追加，已随阶段 4 v2 迁移落地】 |
 | `provider_id` / `model_id` / `adapter_version` / `capability_version` | String(64) | 非空；Provider Binding，任务创建后不可变更 |
 | `file_set_hash` | String(64) | 非空；文件集合 SHA-256 摘要 |
 | `error_code` | String(64) | 可空；脱敏错误码，不保存错误正文 |
@@ -768,9 +772,9 @@ Provider 临时文件表：登记上传到 Provider 的每个临时对象（任�
 
 仅在学校 API 需要用户委托时保存加密令牌引用、过期时间、授权范围和撤销时间。不得保存校园密码。MVP 只预留迁移：阶段 3 不建表、不生成迁移（集成测试断言其不存在）。
 
-### 3.9 演进登记：生成任务的服务端结构（PRD 3.5/3.6/3.8，v2 迁移待实施）【3.5/3.6 追加】
+### 3.9 演进登记：生成任务的服务端结构（PRD 3.5/3.6/3.8，已随阶段 4 v2 迁移落地）【3.5/3.6 追加】
 
-生成任务与任务提示词落地的服务端结构演进（已正式登记于 §3.4 字段表，落地随生成任务阶段，实施后 §3.1 ER 图同步补画）：
+生成任务与任务提示词落地的服务端结构演进（已正式登记于 §3.4 字段表；已随阶段 4 Alembic v2 迁移 `0002_remote_task_generation` 落地【3.9 重排，自阶段 6 前移】，§3.1 ER 图已同步补画；两列的写入方随阶段 5/6 鉴权与任务 API 落地）：
 
 - `remote_task.task_type`：任务类型 `form_fill`/`generate`（默认 `form_fill` 兼容既有数据）——LangGraph 工作流按其分叉：生成任务跳过 Form Schema 构建节点、字段决策与人工审核暂停，直接进入"适配 → 容量 → 单次生成 → Markdown 产物校验"；
 - `remote_task.prompt_hash`：任务提示词的 SHA-256 指纹（生成任务必填、填表任务有提示词则记录），与 `file_set_hash` 共同构成 Analysis Version 的输入指纹对，用于重试幂等与版本一致性校验。
