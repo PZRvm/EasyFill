@@ -1,24 +1,28 @@
-"""provider 模块路由层：GET /api/provider/status 占位端点。
+"""provider 模块路由层：GET /api/provider/status。
 
-分层约束：router 只做路由与 DTO 校验并调用本模块 service；
-返回体为 spec §4.12 ProviderDescriptor 最小子集的"未配置"骨架
-（providerId=unconfigured / health=unknown），经统一信封输出；
-真实 Provider Registry 与探针编排由阶段 4 落地。
+分层约束：router 只做路由与 DTO 校验并调用本模块 service；载荷为 spec §4.12
+ProviderDescriptor 的脱敏子集——无激活配置时保持阶段 3 冻结的最小四字段
+骨架（unconfigured/unknown），有激活配置时增量输出版本/模型/能力子集，
+经 ProviderStatusData 校验后走统一信封输出。
 """
 
-from flask import Blueprint, g, jsonify
+from flask import Blueprint, current_app, g, jsonify
 
 from src.api.provider.schema import ProviderStatusData
-from src.api.provider.service import get_provider_status_placeholder
+from src.api.provider.service import get_provider_status
 from src.schemas.responses import build_success_envelope
 
 provider_blueprint = Blueprint("provider", __name__)
 
 
 @provider_blueprint.get("/api/provider/status")
-def get_provider_status():
-    """Provider 状态占位：统一信封 + unconfigured 标记，不读任何真实配置。"""
-    data = get_provider_status_placeholder()
-    # 用最小子集模型校验载荷形状（含取值域），保证信封 data 字段稳定可测
+def get_provider_status_route():
+    """Provider 状态：读 Registry 真实状态（经模块 service），统一信封输出。
+
+    数据库路径以应用配置为唯一事实来源（TestConfig 强制临时库等语义）；
+    激活配置行的 provider_id 决定载荷走骨架还是真实子集，见 service。
+    """
+    data = get_provider_status(current_app.config.get("DATABASE_PATH"))
+    # 用脱敏子集模型校验载荷形状（含取值域），保证信封 data 字段稳定可测
     ProviderStatusData.model_validate(data)
     return jsonify(build_success_envelope(data, g.request_id)), 200

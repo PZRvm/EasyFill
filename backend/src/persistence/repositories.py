@@ -315,10 +315,14 @@ class ProviderTemporaryFileRepository(_Repository):
 
 
 class ProviderConfigRepository(_Repository):
-    """provider_config 读面：读取激活配置行。
+    """provider_config 读写面：激活配置读取 + Registry 激活切换写路径。
 
-    本阶段只读；配置写入与激活切换随阶段 4 Provider Registry 落地
-    （历史行保留、Secret 只存引用的约束由模型承载）。
+    写路径约束（阶段 5 步骤 7 增量，供 Provider Registry 消费）：
+    - ``save`` 只插入历史行（is_active=False），激活位由 set_active/set_inactive
+      显式流转，保证"当前 + 上一个可用配置"历史行语义；
+    - Secret 只存引用（secret_ref 环境变量名），绝不存值（模型层约束）；
+    - 跨 Provider 单激活（全局至多一行 is_active=True）由 Registry 事务保证，
+      唯一索引仅在 Provider 维度收紧（模型层部分索引）。
     """
 
     def find_active(
@@ -332,6 +336,75 @@ class ProviderConfigRepository(_Repository):
                     ProviderConfig.is_active.is_(True),
                 )
             )
+
+    def list_active(self, *, session: Session | None = None) -> list[ProviderConfig]:
+        """读取全部激活配置行（跨 Provider；正常至多一行），按创建时间升序。"""
+        with self._session_scope(session, write=False) as active_session:
+            return list(
+                active_session.scalars(
+                    select(ProviderConfig)
+                    .where(ProviderConfig.is_active.is_(True))
+                    .order_by(ProviderConfig.created_at, ProviderConfig.id)
+                )
+            )
+
+    def save(
+        self,
+        *,
+        provider_id: str,
+        adapter_version: str,
+        capability_version: str,
+        model_id: str,
+        service_config_json: dict[str, Any] | None = None,
+        secret_ref: str | None = None,
+        capability_snapshot_json: dict[str, Any] | None = None,
+        session: Session | None = None,
+    ) -> ProviderConfig:
+        """插入一条历史配置行（is_active=False）；激活由 set_active 显式流转。"""
+        record = ProviderConfig(
+            provider_id=provider_id,
+            adapter_version=adapter_version,
+            capability_version=capability_version,
+            model_id=model_id,
+            service_config_json=service_config_json,
+            secret_ref=secret_ref,
+            capability_snapshot_json=capability_snapshot_json,
+            health_status="unknown",
+            auth_status="unknown",
+            is_active=False,
+        )
+        with self._session_scope(session, write=True) as active_session:
+            active_session.add(record)
+            active_session.flush()
+        return record
+
+    def set_active(
+        self,
+        record_id: str,
+        *,
+        health_status: str,
+        auth_status: str,
+        session: Session | None = None,
+    ) -> bool:
+        """激活配置行并写入最近探针状态与检查时间；记录不存在返回 False。"""
+        with self._session_scope(session, write=True) as active_session:
+            record = active_session.get(ProviderConfig, record_id)
+            if record is None:
+                return False
+            record.is_active = True
+            record.health_status = health_status
+            record.auth_status = auth_status
+            record.checked_at = beijing_now()
+        return True
+
+    def set_inactive(self, record_id: str, *, session: Session | None = None) -> bool:
+        """停用配置行（保留为历史/上一可用配置）；记录不存在返回 False。"""
+        with self._session_scope(session, write=True) as active_session:
+            record = active_session.get(ProviderConfig, record_id)
+            if record is None:
+                return False
+            record.is_active = False
+        return True
 
 
 class ProviderActivationAuditRepository(_Repository):

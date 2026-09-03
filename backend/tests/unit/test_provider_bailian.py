@@ -1,0 +1,325 @@
+"""百炼 Provider 单元测试：全部经 httpx.MockTransport 注入，绝不外呼真实百炼。
+
+覆盖（阶段 5 步骤 7 验收口径）：
+- chat completions 成功路径：JSON 模式与 Markdown 原文模式均通过 response_schema
+  校验返回（同输入同断言，与 Mock Provider 共享生成语义契约）；
+- 错误归一：超时/网络不可达/429/5xx → PROVIDER_TIMEOUT（retryable）；
+  401/403 → PROVIDER_TASK_BINDING_UNAVAILABLE；其余 4xx 与解析失败 →
+  PROVIDER_INVALID_OUTPUT；
+- 检查链：validate_config（无网络）、health/auth（/models 探针）、
+  structured_output（最小 JSON 探针）；
+- 安全断言：API Key 只出现在请求头，任何错误对象与文案中不出现 Key 原值；
+  base_url 可配置。
+"""
+
+import json
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from src.agent.providers.auth.api_key import ApiKeyMaterial
+from src.agent.providers.bailian import BailianProvider
+from src.errors import (
+    CODE_PROVIDER_INVALID_OUTPUT,
+    CODE_PROVIDER_TASK_BINDING_UNAVAILABLE,
+    CODE_PROVIDER_TIMEOUT,
+    EasyFillError,
+)
+
+# 测试用哨兵 Key：仅用于断言"Key 不泄露"，不是任何真实凭据
+SENTINEL_KEY = "sk-test-sentinel-not-a-real-key-000000"
+
+CHAT_COMPLETIONS_URL_PATH = "/chat/completions"
+MODELS_URL_PATH = "/models"
+
+
+class Answer(BaseModel):
+    """JSON 模式最小输出模型。"""
+
+    answer: int
+
+
+class GenerationOutput(BaseModel):
+    """Markdown 原文模式输出模型（与 Mock Provider 测试同契约）。"""
+
+    markdown: str
+    analysis_version: int
+
+
+def _chat_response(content: str) -> httpx.Response:
+    """构造 OpenAI 兼容 chat completions 应答。"""
+
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"role": "assistant", "content": content}}]},
+    )
+
+
+def _provider(handler, **overrides) -> BailianProvider:
+    """用 MockTransport 构造 Provider；overrides 覆盖构造参数。"""
+    transport = httpx.MockTransport(handler)
+    values = {"transport": transport}
+    values.update(overrides)
+    return BailianProvider(ApiKeyMaterial(SENTINEL_KEY), **values)
+
+
+class TestStructuredGenerate:
+    def test_json_mode_returns_validated_model(self):
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _chat_response(json.dumps({"answer": 42}))
+
+        provider = _provider(handler)
+        result = provider.structured_generate(
+            operation="extract",
+            payload={"task_id": "t1", "prompt": "计算", "sources": []},
+            response_schema=Answer,
+        )
+        assert isinstance(result, Answer)
+        assert result.answer == 42
+        # 请求形状：POST /chat/completions + Bearer 头 + json_object 模式 + 模型名
+        request = captured[0]
+        assert request.method == "POST"
+        # base_url 自带路径前缀（/compatible-mode/v1），端点以后缀断言
+        assert request.url.path.endswith(CHAT_COMPLETIONS_URL_PATH)
+        assert request.headers["Authorization"] == f"Bearer {SENTINEL_KEY}"
+        body = json.loads(request.content)
+        assert body["model"] == "qwen-plus"
+        assert body["response_format"] == {"type": "json_object"}
+        assert body["messages"][0]["role"] == "system"
+
+    def test_markdown_mode_returns_raw_content(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            # 原文模式：应答即 Markdown，不要求 JSON
+            return _chat_response("# 生成结果\n\n正文内容")
+
+        provider = _provider(handler)
+        result = provider.structured_generate(
+            operation="generate_output",
+            payload={"task_id": "t1", "analysis_version": 2, "prompt": "p", "sources": []},
+            response_schema=GenerationOutput,
+        )
+        assert isinstance(result, GenerationOutput)
+        assert result.markdown.startswith("# 生成结果")
+        assert result.analysis_version == 2
+
+    def test_base_url_is_configurable(self):
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _chat_response(json.dumps({"answer": 1}))
+
+        provider = _provider(handler, base_url="https://example.test/v2")
+        provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert str(captured[0].url) == "https://example.test/v2/chat/completions"
+
+    def test_timeout_maps_to_provider_timeout_retryable(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("模拟上游超时")
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+        assert excinfo.value.status_code == 504
+        # 安全断言：错误信息不携带 Key 原值
+        assert SENTINEL_KEY not in excinfo.value.message
+
+    def test_transport_error_maps_to_provider_timeout(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("模拟网络不可达")
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_failure_maps_to_binding_unavailable(self, status):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"error": {"message": "bad key"}})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_TASK_BINDING_UNAVAILABLE
+        assert excinfo.value.retryable is False
+        assert excinfo.value.status_code == 503
+        # 厂商错误文本不透出
+        assert "bad key" not in excinfo.value.message
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    def test_upstream_unavailable_maps_to_provider_timeout(self, status):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"error": "unavailable"})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        # 限流/5xx 与超时同为"上游暂不可用、可重试同一输入"语义
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+
+    def test_other_client_error_maps_to_invalid_output(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"error": "bad request"})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT
+
+    @pytest.mark.parametrize(
+        "content",
+        ["这不是 JSON", '["数组不是对象"]', '{"answer": "非整数"}'],
+    )
+    def test_unparsable_content_maps_to_invalid_output(self, content):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return _chat_response(content)
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT
+        assert excinfo.value.status_code == 502
+
+    def test_malformed_response_shape_maps_to_invalid_output(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            # 缺失 choices 结构：应答形状异常
+            return httpx.Response(200, json={"unexpected": True})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.structured_generate(operation="op", payload={}, response_schema=Answer)
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT
+
+
+class TestCheckChain:
+    def test_validate_config_without_network(self):
+        # 空 Key → 配置无效（无任何网络请求）
+        provider = BailianProvider(ApiKeyMaterial(""))
+        result = provider.validate_config()
+        assert result.config_valid is False
+        assert result.error is not None
+        # 已配置 Key → 配置有效
+        configured = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        assert configured.validate_config().config_valid is True
+
+    def test_health_check_200_is_healthy(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith(MODELS_URL_PATH)
+            return httpx.Response(200, json={"data": []})
+
+        result = _provider(handler).health_check()
+        assert result.health == "healthy"
+        assert result.error is None
+
+    def test_health_check_auth_failure_is_degraded(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={})
+
+        result = _provider(handler).health_check()
+        assert result.health == "degraded"
+
+    def test_health_check_unreachable_is_unavailable(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("模拟不可达")
+
+        result = _provider(handler).health_check()
+        assert result.health == "unavailable"
+
+    def test_auth_check_statuses(self):
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+        def denied_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, json={})
+
+        def unreachable_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("模拟超时")
+
+        assert _provider(ok_handler).auth_check().auth_status == "valid"
+        assert _provider(denied_handler).auth_check().auth_status == "invalid"
+        assert _provider(unreachable_handler).auth_check().auth_status == "unknown"
+
+    def test_structured_output_check_round_trip(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            # 探针走 JSON 模式：返回可解析 JSON 即通过
+            return _chat_response(json.dumps({"ok": True}))
+
+        result = _provider(handler).structured_output_check()
+        assert result.structured_output_valid is True
+
+    def test_structured_output_check_failure(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return _chat_response("not-json")
+
+        result = _provider(handler).structured_output_check()
+        assert result.structured_output_valid is False
+        assert result.error is not None
+
+    def test_direct_context_check_is_local_consistency(self):
+        # 直接上下文自检不发起网络请求
+        provider = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        result = provider.direct_context_check()
+        assert result.direct_context_valid is True
+
+
+class TestFileCapabilities:
+    def test_prepare_file_rejects_native_transport(self):
+        from src.agent.providers.base import WholeFileInput
+
+        provider = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        native = WholeFileInput.model_validate(
+            {
+                "task_file_id": "tf-1",
+                "file_name": "a.xlsx",
+                "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "content_transport": "native_file",
+                "content_ref": "ref-1",
+                "content_hash": "c" * 64,
+            }
+        )
+        with pytest.raises(EasyFillError) as excinfo:
+            provider.prepare_file(native)
+        assert excinfo.value.code == "FILE_UNSUPPORTED"
+
+    def test_prepare_file_accepts_full_text_inline(self):
+        from src.agent.providers.base import WholeFileInput
+
+        provider = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        text_input = WholeFileInput.model_validate(
+            {
+                "task_file_id": "tf-1",
+                "file_name": "a.txt",
+                "mime_type": "text/plain",
+                "content_transport": "full_text",
+                "content_ref": "ref-1",
+                "content_hash": "c" * 64,
+            }
+        )
+        ref = provider.prepare_file(text_input)
+        assert ref.provider_file_id.startswith("bailian-inline-")
+        assert ref.expires_at is None  # 文本通道无远端对象，无过期时间
+
+    def test_cancel_not_supported(self):
+        provider = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        with pytest.raises(NotImplementedError):
+            provider.cancel("req-1")
+
+    def test_delete_temporary_file_is_noop(self):
+        provider = BailianProvider(ApiKeyMaterial(SENTINEL_KEY))
+        provider.delete_temporary_file("any")  # 幂等成功，不抛错
+
+    def test_descriptor_declares_no_native_file_no_cancel(self):
+        capabilities = BailianProvider(ApiKeyMaterial(SENTINEL_KEY)).descriptor().capabilities
+        assert capabilities.native_file_input is False
+        assert capabilities.supports_cancellation is False
+        assert capabilities.supports_temporary_file_delete is False
+        assert capabilities.auth_modes == ["api_key"]

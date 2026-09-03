@@ -60,6 +60,11 @@ class BaseConfig:
     SECRET_KEY_ENV = "EASYFILL_SECRET_KEY"
     DATABASE_PATH_ENV = "EASYFILL_DATABASE_PATH"
     LOG_LEVEL_ENV = "EASYFILL_LOG_LEVEL"
+    # 阶段 5（波次 1 契约冻结）新增读取位：百炼 API Key（仅服务端，空=未配置，
+    # Registry 以 Mock Provider 兜底）与 JWT 有效期（分钟，默认 1440=24h）
+    BAILIAN_API_KEY_ENV = "EASYFILL_BAILIAN_API_KEY"
+    JWT_TTL_MINUTES_ENV = "EASYFILL_JWT_TTL_MINUTES"
+    DEFAULT_JWT_TTL_MINUTES = 1440
 
     def __init__(self, env: Mapping[str, str] | None = None) -> None:
         # env 形参是测试注入缝：默认绑定 os.environ（生产只认进程环境 + backend/.env）
@@ -71,6 +76,18 @@ class BaseConfig:
         self.SECRET_KEY = source.get(self.SECRET_KEY_ENV, "").strip()
         self.DATABASE_PATH = self._read_database_path(source)
         self.LOG_LEVEL = self._read_log_level(source)
+        # 百炼 Key 原值只存在于内存与 .env，禁止进入日志/响应/数据库明文列
+        self.BAILIAN_API_KEY = source.get(self.BAILIAN_API_KEY_ENV, "").strip()
+        self.JWT_TTL_MINUTES = self._read_jwt_ttl_minutes(source)
+
+    def _read_jwt_ttl_minutes(self, source: Mapping[str, str]) -> int:
+        """读取 JWT 有效期（分钟）：非法或未设置回退默认值，钳制到 [5, 43200]。"""
+        raw = source.get(self.JWT_TTL_MINUTES_ENV, "").strip()
+        try:
+            value = int(raw) if raw else self.DEFAULT_JWT_TTL_MINUTES
+        except ValueError:
+            value = self.DEFAULT_JWT_TTL_MINUTES
+        return max(5, min(43_200, value))
 
     def _read_database_path(self, source: Mapping[str, str]) -> str:
         """读取数据库路径：环境留空或未设置时回退默认位置；相对路径按启动目录解析。"""

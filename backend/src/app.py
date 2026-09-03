@@ -15,6 +15,7 @@ import time
 from flask import Flask, g, has_request_context, jsonify, request
 from werkzeug.exceptions import HTTPException
 
+from src.api.auth import auth_blueprint
 from src.api.health.router import health_blueprint
 from src.api.provider.router import provider_blueprint
 from src.commands.provider import provider_cli
@@ -70,6 +71,7 @@ def _configure_logging(app: Flask) -> None:
 
 def _register_blueprints(app: Flask) -> None:
     """注册 API 蓝图：health 与 provider 均为占位实现（步骤 5/7 落地真实逻辑）。"""
+    app.register_blueprint(auth_blueprint)
     app.register_blueprint(health_blueprint)
     app.register_blueprint(provider_blueprint)
 

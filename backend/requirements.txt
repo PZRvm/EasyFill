@@ -64,3 +64,22 @@ websockets==16.1.1
 Werkzeug==3.1.8
 xxhash==4.0.1
 zstandard==0.25.0
+# 2026-09-03 阶段 5 步骤 5 追加（按字母序）：
+# markitdown[pdf,docx,xlsx] 的格式转换依赖（pdfminer/pdfplumber/mammoth/lxml/openpyxl/pandas 及传递依赖）
+# + Golden Files 夹具生成库（python-docx/reportlab/pillow；openpyxl 与转换依赖复用）
+cffi==2.1.1
+cobble==0.1.4
+cryptography==50.0.1
+et-xmlfile==2.0.0
+lxml==6.1.3
+mammoth==1.11.0
+openpyxl==3.1.5
+pandas==3.0.5
+pdfminer.six==20260107
+pdfplumber==0.11.10
+pillow==12.3.0
+pycparser==3.0
+pypdfium2==5.13.0
+python-dateutil==2.9.0.post0
+python-docx==1.2.0
+reportlab==5.0.1
