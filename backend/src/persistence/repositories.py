@@ -146,10 +146,19 @@ class AuthSessionRepository(_Repository):
 
 
 class RemoteTaskRepository(_Repository):
-    """remote_task 读写面：任务创建与按用户查询。
+    """remote_task 读写面：任务创建、按用户/按 id 查询与状态流转。
 
     Provider Binding 四元组在创建时写入后即固定（模型注释约定），
     仓储刻意不提供绑定变更方法。
+
+    阶段 5 步骤 4 增量（零结构变更，消费 0002 迁移既有列）：
+    - ``create`` 增加 task_type / prompt_hash 参数（默认值向后兼容既有调用）；
+    - ``find_by_id`` / ``find_by_client_task`` 支撑按 id 读取与创建幂等判定——
+      所有权过滤（他人任务 FORBIDDEN / 不存在 NOT_FOUND）由服务层守卫，
+      仓储保持通用读面；
+    - ``update_status`` / ``restart_version`` 支撑状态机流转与"同一客户端任务
+      指纹变化 → 新 Analysis Version"的重跑语义；状态方向合法性由服务层
+      状态机（纯函数转移表）校验，仓储只负责写入。
     """
 
     def create(
@@ -164,14 +173,22 @@ class RemoteTaskRepository(_Repository):
         file_set_hash: str,
         analysis_version: int = 1,
         status: str = "created",
+        task_type: str = "form_fill",
+        prompt_hash: str | None = None,
         session: Session | None = None,
     ) -> RemoteTask:
-        """创建远程任务；user_id 不存在时被外键约束拒绝。"""
+        """创建远程任务；user_id 不存在时被外键约束拒绝。
+
+        task_type / prompt_hash 消费 0002 迁移既有列；prompt_hash 只允许
+        SHA-256 指纹（提示词原文绝不入库，由服务层保证）。
+        """
         task = RemoteTask(
             user_id=user_id,
             client_task_id=client_task_id,
             status=status,
             analysis_version=analysis_version,
+            task_type=task_type,
+            prompt_hash=prompt_hash,
             provider_id=provider_id,
             model_id=model_id,
             adapter_version=adapter_version,
@@ -184,7 +201,7 @@ class RemoteTaskRepository(_Repository):
         return task
 
     def list_by_user(self, user_id: str, *, session: Session | None = None) -> list[RemoteTask]:
-        """按用户查询全部任务，按创建时间升序返回。"""
+        """按用户查询全部任务（所有权过滤的查询面），按创建时间升序返回。"""
         with self._session_scope(session, write=False) as active_session:
             return list(
                 active_session.scalars(
@@ -193,6 +210,94 @@ class RemoteTaskRepository(_Repository):
                     .order_by(RemoteTask.created_at, RemoteTask.id)
                 )
             )
+
+    def find_by_id(self, task_id: str, *, session: Session | None = None) -> RemoteTask | None:
+        """按主键读取任务；不存在返回 None。
+
+        不过滤 user_id——"他人任务 → FORBIDDEN / 不存在 → NOT_FOUND"的区分
+        判定由服务层执行（两步：先查存在性、再比对 user_id）。
+        """
+        with self._session_scope(session, write=False) as active_session:
+            return active_session.get(RemoteTask, task_id)
+
+    def find_by_client_task(
+        self,
+        user_id: str,
+        client_task_id: str,
+        *,
+        session: Session | None = None,
+    ) -> RemoteTask | None:
+        """按（用户，客户端任务）定位最近一条远程任务（幂等判定输入）。
+
+        (user_id, client_task_id) 索引非唯一（模型注释约定允许重新绑定），
+        这里取创建时间最新的一条作为幂等/重跑基准。
+        """
+        with self._session_scope(session, write=False) as active_session:
+            return active_session.scalar(
+                select(RemoteTask)
+                .where(
+                    RemoteTask.user_id == user_id,
+                    RemoteTask.client_task_id == client_task_id,
+                )
+                .order_by(RemoteTask.created_at.desc(), RemoteTask.id.desc())
+                .limit(1)
+            )
+
+    def update_status(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        error_code: str | None = None,
+        session: Session | None = None,
+    ) -> RemoteTask | None:
+        """写入状态流转结果，并整体覆盖 error_code（None 即清除）。
+
+        状态方向合法性由服务层状态机先行校验，本方法不做值域判断；
+        任务不存在返回 None（调用方按 NOT_FOUND 归一）。
+        """
+        with self._session_scope(session, write=True) as active_session:
+            task = active_session.get(RemoteTask, task_id)
+            if task is None:
+                return None
+            task.status = status
+            task.error_code = error_code
+        return task
+
+    def restart_version(
+        self,
+        task_id: str,
+        *,
+        file_set_hash: str,
+        prompt_hash: str | None,
+        analysis_version: int,
+        provider_id: str,
+        model_id: str,
+        adapter_version: str,
+        capability_version: str,
+        session: Session | None = None,
+    ) -> RemoteTask | None:
+        """同一客户端任务的新 Analysis Version 起点（"重新提问"重跑语义）。
+
+        输入指纹对（file_set_hash / prompt_hash）整体重写、状态回 created、
+        error_code 清空；Provider Binding 按当前激活状态重新固定（新版本
+        允许换绑到最新可用 Provider）。旧版本产物由客户端 task_artifact
+        保留，服务端无版本历史行（零结构变更纪律）。
+        """
+        with self._session_scope(session, write=True) as active_session:
+            task = active_session.get(RemoteTask, task_id)
+            if task is None:
+                return None
+            task.file_set_hash = file_set_hash
+            task.prompt_hash = prompt_hash
+            task.analysis_version = analysis_version
+            task.provider_id = provider_id
+            task.model_id = model_id
+            task.adapter_version = adapter_version
+            task.capability_version = capability_version
+            task.status = "created"
+            task.error_code = None
+        return task
 
 
 class WorkflowCheckpointRepository(_Repository):

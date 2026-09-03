@@ -18,6 +18,7 @@ from werkzeug.exceptions import HTTPException
 from src.api.auth import auth_blueprint
 from src.api.health.router import health_blueprint
 from src.api.provider.router import provider_blueprint
+from src.api.tasks import tasks_blueprint
 from src.commands.provider import provider_cli
 from src.config import BaseConfig, DevConfig
 from src.errors import EasyFillError, http_status_error, internal_error
@@ -74,6 +75,8 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(auth_blueprint)
     app.register_blueprint(health_blueprint)
     app.register_blueprint(provider_blueprint)
+    # 阶段 5 步骤 4：任务模块六端点（创建/上传/容量/生成/状态/取消，全挂 require_auth）
+    app.register_blueprint(tasks_blueprint)
 
 
 def _register_request_lifecycle(app: Flask) -> None:
