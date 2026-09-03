@@ -10,6 +10,16 @@ const apiMocks = vi.hoisted(() => ({
   handleApiError: vi.fn((error: unknown) => error),
   tasks: {
     get: vi.fn()
+  },
+  // 阶段 5 步骤 10：进度页读取一次设置（连接模式）供填表 Mock 分析提示；
+  // 缺省 mock 模式，测试内可按需覆盖返回值。
+  settings: {
+    get: vi.fn().mockResolvedValue({
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'mock',
+      localDataPath: '/mock/EasyFill',
+      autoCheckUpdates: true
+    })
   }
 }))
 
@@ -128,6 +138,48 @@ describe('阶段 1 直接分析进度', () => {
     expect(container.textContent).not.toContain('旧分析标签')
     expect(container.textContent).not.toContain(`${'检'}${'索'}`)
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '56')
+  })
+})
+
+// ===== 阶段 5 步骤 10：real 模式填表 Mock 分析提示 =====
+describe('real 模式填表分析提示', () => {
+  afterEach(() => cleanup())
+
+  it('real 模式填表任务显式提示仍为 Mock 分析，阶段 6 接入真实分析', () => {
+    render(
+      <StyleProvider>
+        <AnalysisProgressPanel
+          task={directTask}
+          backendConnection="real"
+          onContinue={() => undefined}
+        />
+      </StyleProvider>
+    )
+    expect(
+      screen.getByText(
+        '当前为真实后端模式：本填表任务的分析结果仍由本地 Mock 引擎生成，真实填表分析将在阶段 6 接入。'
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('mock 模式与生成任务不出现该提示', () => {
+    const { container } = render(
+      <StyleProvider>
+        <AnalysisProgressPanel task={directTask} onContinue={() => undefined} />
+      </StyleProvider>
+    )
+    expect(container.textContent).not.toContain('阶段 6')
+
+    const generationRender = render(
+      <StyleProvider>
+        <AnalysisProgressPanel
+          task={generationTask}
+          backendConnection="real"
+          onContinue={() => undefined}
+        />
+      </StyleProvider>
+    )
+    expect(generationRender.container.textContent).not.toContain('阶段 6')
   })
 })
 

@@ -234,6 +234,22 @@ export function TaskProgressView(): React.JSX.Element {
   const [taskAction, setTaskAction] = useState<TaskAction>(null)
   const [pollKey, setPollKey] = useState(0)
   const [pollingPaused, setPollingPaused] = useState(false)
+  // 后端连接模式【阶段 5 步骤 10】：仅消费一次设置读取（失败静默按 mock 不提示），
+  // 供进度面板对 real 模式填表任务显式标注"仍为 Mock 分析"。
+  const [backendConnection, setBackendConnection] = useState<'mock' | 'real'>('mock')
+
+  useEffect(() => {
+    let active = true
+    void easyfillApi.settings
+      .get()
+      .then((settings) => {
+        if (active) setBackendConnection(settings.backendConnection)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -401,6 +417,7 @@ export function TaskProgressView(): React.JSX.Element {
 
       <AnalysisProgressPanel
         task={task}
+        backendConnection={backendConnection}
         onContinue={() => navigate(getTaskRoute(task.taskId, task.status))}
       />
 

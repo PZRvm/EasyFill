@@ -108,6 +108,37 @@ def runtime(tmp_path: Path) -> ProviderRuntime:
     return svc.resolve_provider_runtime(tmp_path / "empty-no-tables.db")
 
 
+def test_resolve_runtime_with_active_provider_row(tmp_path: Path) -> None:
+    """回归（波次 5 检查点修复）：存在激活 Provider 行时解析不得抛 AttributeError。
+
+    E2E 真实链路曾因在 ProviderCapabilities 上误调用 Descriptor 专属方法
+    is_capability_finalized() 而 500——空库路径测不到该分支，本用例先经
+    Registry 真实激活 Mock 再走 resolve_provider_runtime 全链。
+    """
+    from sqlalchemy.orm import Session as _Session
+
+    from src.agent.providers.mock import MockProvider
+    from src.agent.providers.registry import ProviderRegistry, build_default_providers
+    from src.config import DevConfig
+    from src.persistence.db import create_database_engine
+    from src.persistence.models import ModelBase
+
+    db_path = tmp_path / "active-provider.db"
+    engine = create_database_engine(str(db_path))
+    ModelBase.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=_Session, expire_on_commit=False)
+
+    config = DevConfig()
+    registry = ProviderRegistry(factory, config=config, providers=build_default_providers(config))
+    registry.activate(str(MockProvider().descriptor().provider_id), operator="regression")
+
+    resolved = svc.resolve_provider_runtime(db_path)
+    assert resolved.binding.provider_id == "mock"
+    assert resolved.capabilities.max_context > 0
+    assert resolved.capabilities.max_output > 0
+    engine.dispose()
+
+
 @pytest.fixture
 def service(
     session_factory: sessionmaker[Session],

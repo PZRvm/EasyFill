@@ -95,9 +95,12 @@ class TestGitIgnoreDeliverables:
     @pytest.mark.skipif(shutil.which("git") is None, reason="环境中无 git，无法验证忽略规则")
     def test_data_dir_and_env_file_are_ignored(self):
         # 步骤 8 交付物清点：运行时数据目录与本地环境文件必须被 git 忽略
-        # （backend/.gitignore 的 data/ 与 .env 规则，check-ignore 语义级验证）
+        # （backend/.gitignore 的 data/ 与 .env 规则，check-ignore 语义级验证）。
+        # data 以尾斜杠按"目录"语义验证：目录型规则（data/）对不存在的裸路径
+        # 不匹配（波次 5 检查点曾因开发机上 data/ 目录被清而误报），尾斜杠
+        # 使判定不依赖运行时目录是否恰好存在。
         completed = subprocess.run(
-            ["git", "check-ignore", "backend/data", "backend/.env"],
+            ["git", "check-ignore", "backend/data/", "backend/.env"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -107,4 +110,4 @@ class TestGitIgnoreDeliverables:
         assert completed.returncode == 0, f"git check-ignore 执行失败: {completed.stderr}"
         ignored = {line.strip() for line in completed.stdout.splitlines() if line.strip()}
         # 两个路径必须全部命中忽略规则（check-ignore 只输出被忽略的路径）
-        assert ignored == {"backend/data", "backend/.env"}
+        assert ignored == {"backend/data/", "backend/.env"}

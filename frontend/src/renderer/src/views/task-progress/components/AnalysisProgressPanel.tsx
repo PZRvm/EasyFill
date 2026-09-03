@@ -1,11 +1,17 @@
 import { ArrowRight, Check, Circle, LoaderCircle, ShieldCheck, X } from 'lucide-react'
 import styled from 'styled-components'
+import type { BackendConnection } from '@shared/contracts/settings'
 import type { AnalysisStep, FillTaskState, TaskStatus } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
 
 interface AnalysisProgressPanelProps {
   task: FillTaskState
   onContinue: () => void
+  /**
+   * 后端连接模式【阶段 5 步骤 10】：real 模式下填表任务仍走本地 Mock 分析
+   * （真实填表分析属阶段 6），进度页必须显式提示、不谎称真实；缺省按 mock 不提示。
+   */
+  backendConnection?: BackendConnection
 }
 
 interface DirectAnalysisStep {
@@ -322,7 +328,8 @@ function getContinueCopy(task: FillTaskState): { title: string; copy: string; ac
 // 两者都只消费 Main 的权威快照，不自行推进任务。
 export function AnalysisProgressPanel({
   task,
-  onContinue
+  onContinue,
+  backendConnection = 'mock'
 }: AnalysisProgressPanelProps): React.JSX.Element {
   const isGeneration = task.taskType === 'generate'
   const progressSteps = isGeneration ? generationProgressSteps : directAnalysisSteps
@@ -396,6 +403,14 @@ export function AnalysisProgressPanel({
               ? '全部来源材料与任务提示词会在容量通过后进入同一次生成请求；结果只登记为新的 Markdown 产物，不修改任何原始文件。'
               : '目标表、Form Schema 与全部来源材料会在容量通过后进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。'}
           </p>
+          {/* real 模式填表诚实提示【阶段 5 步骤 10】：填表分析仍为本地 Mock，
+              真实填表分析在阶段 6 接入——不谎称真实，也不静默混用。 */}
+          {backendConnection === 'real' && !isGeneration ? (
+            <p className="analysis-panel__notice-copy">
+              当前为真实后端模式：本填表任务的分析结果仍由本地 Mock 引擎生成，真实填表分析将在阶段 6
+              接入。
+            </p>
+          ) : null}
         </div>
       </aside>
     </Wrapper>

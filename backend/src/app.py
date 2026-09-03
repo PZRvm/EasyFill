@@ -15,6 +15,7 @@ import time
 from flask import Flask, g, has_request_context, jsonify, request
 from werkzeug.exceptions import HTTPException
 
+from src.agent.workflows import build_langgraph_generation_runner
 from src.api.auth import auth_blueprint
 from src.api.health.router import health_blueprint
 from src.api.provider.router import provider_blueprint
@@ -44,6 +45,9 @@ def create_app(config_object: BaseConfig | None = None) -> Flask:
     config.validate_secret_key()
     app = Flask(__name__)
     app.config.from_object(config)
+    # 阶段 5 步骤 8：生成执行器注入 LangGraph 工作流实现（router 注入缝不变，
+    # 测试仍可经同键覆盖；执行器惰性建连，应用工厂期无任何连接副作用）
+    app.config["TASKS_GENERATION_RUNNER"] = build_langgraph_generation_runner(config)
     _configure_logging(app)
     _register_blueprints(app)
     # CLI 注册：provider 占位命令组（flask provider list/status，真实实现阶段 4 落地）

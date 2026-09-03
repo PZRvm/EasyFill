@@ -28,7 +28,9 @@ import {
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
+import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
+import { createTaskApi, mapRemoteTaskError } from '../apis/task-api'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
@@ -45,7 +47,8 @@ import {
   listTasksByOwner,
   listTasksByOwnerPage,
   loadAggregate,
-  saveAggregate
+  saveAggregate,
+  updateTaskCore
 } from '../database/repositories/task-repository'
 import type {
   ArtifactStorageFact,
@@ -91,6 +94,11 @@ import type { MockScenario } from './analysis-mock-engine'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
 import { BackendClient } from './backend-client/client'
+import {
+  createCredentialStore,
+  type CredentialStore,
+  type SafeStorageAdapter
+} from './backend-client/credential-store'
 import {
   SOURCE_FILE_WHITELIST,
   TARGET_WORKBOOK_WHITELIST,
@@ -152,6 +160,11 @@ export interface EasyFillServiceOptions {
    * 生产缺省 Node 内置 fetch；单测注入桩以验证 mock|real 模式分派（mock 不发请求）。
    */
   fetch?: typeof globalThis.fetch
+  /**
+   * safeStorage 适配器注入位【阶段 5 步骤 10】：real 模式 Token 加密落盘用；
+   * 生产缺省延迟加载 Electron safeStorage，单测注入确定性桩避免依赖原生模块。
+   */
+  safeStorage?: SafeStorageAdapter
 }
 
 /** 一次性文件读取失败注入的 task_event 标记（替代 mock 时代的内存去重集合）。 */
@@ -355,6 +368,8 @@ export class EasyFillService {
   private readonly libraryRootDir: string | undefined
   /** real 模式 HTTP 传输实现（生产缺省 Node 内置 fetch；单测注入桩）。 */
   private readonly injectedFetch?: typeof globalThis.fetch
+  /** 会话 Token 安全存储（real 模式鉴权链路消费；mock 模式不触碰）。 */
+  private readonly credentialStore: CredentialStore
   // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
   private session: Session | null = null
   // 设置内存态只保留三项可编辑值（含阶段 5 的连接模式）；localDataPath 由 Main 从
@@ -376,6 +391,28 @@ export class EasyFillService {
     this.dataRootDir = dirname(options.dbPath)
     this.tasksRootDir = options.tasksRootDir
     this.libraryRootDir = options.libraryRootDir
+    // real 模式 Token 存储落在数据根（与库文件同目录），safeStorage 适配器可注入
+    this.credentialStore = createCredentialStore({
+      dataRootDir: this.dataRootDir,
+      safeStorage: options.safeStorage
+    })
+    // E2E / 本地联调注入位【阶段 5 步骤 10】：环境变量覆盖初始连接设置（backendConnection
+    // 与 flaskBaseUrl）。选择环境变量而非设置持久化，是现有代码侵入最小的方案——
+    // E2E 的 electron.launch 可直接注入 env，Main 装配（index.ts）零改动；生产环境
+    // 不设置这两个变量，行为与默认夹具完全一致。非法 URL 直接抛错（fail-fast，
+    // 不静默吞掉显式配置错误）；连接模式只接受 'real'|'mock'，其余值回落默认。
+    const envConnection = process.env['EASYFILL_BACKEND_CONNECTION']
+    const envBaseUrl = process.env['EASYFILL_FLASK_BASE_URL']
+    if (envConnection !== undefined || envBaseUrl !== undefined) {
+      this.settings = appSettingsUpdateInputSchema.parse({
+        flaskBaseUrl: envBaseUrl ?? mockSettings.flaskBaseUrl,
+        backendConnection:
+          envConnection === 'real' || envConnection === 'mock'
+            ? envConnection
+            : mockSettings.backendConnection,
+        autoCheckUpdates: mockSettings.autoCheckUpdates
+      })
+    }
     // 服务自己打开数据库并执行迁移；close() 统一关闭连接。
     // 重启持久化测试依赖"同一路径先后构造两次服务"验证跨实例可见性。
     this.db = openDatabase(options.dbPath)
@@ -502,8 +539,17 @@ export class EasyFillService {
     )
   }
 
-  register(input: RegisterInput): Session {
+  /**
+   * 注册【阶段 5 步骤 10 真实化】：按连接模式分派——real 经 auth-api 调后端并把
+   * Token 存 credential-store（safeStorage 加密），成功才建立本地会话；mock 保持
+   * 既有内存夹具行为。返回类型为联合：IPC Handler 本就 await action，Renderer 零
+   * 感知；mock 分支同步返回保证既有单测调用形态不变。
+   */
+  register(input: RegisterInput): Session | Promise<Session> {
     this.assertOpen()
+    if (this.settings.backendConnection === 'real') {
+      return this.registerRemote(input)
+    }
     this.session = {
       ...clone(mockSession),
       user: { ...clone(mockSession.user), account: input.account, displayName: input.displayName }
@@ -511,8 +557,21 @@ export class EasyFillService {
     return clone(this.session)
   }
 
-  login(input: LoginInput): Session {
+  /** real 模式注册：后端失败原样抛出（本地会话保持未建立），成功写入会话并返回。 */
+  private async registerRemote(input: RegisterInput): Promise<Session> {
+    const session = await createAuthApi({
+      client: this.backendClient(),
+      credentialStore: this.credentialStore
+    }).register(input)
+    this.session = clone(session)
+    return clone(session)
+  }
+
+  login(input: LoginInput): Session | Promise<Session> {
     this.assertOpen()
+    if (this.settings.backendConnection === 'real') {
+      return this.loginRemote(input)
+    }
     if (this.scenario === 'auth_service_unavailable') {
       throw taskError('AUTH_SERVICE_UNAVAILABLE', '登录服务暂时不可用，请检查连接后重试', true)
     }
@@ -526,8 +585,40 @@ export class EasyFillService {
     return clone(this.session)
   }
 
-  logout(): void {
+  /** real 模式登录：经 auth-api 换取 Token 并保存，Session 由映射层构造（见 auth-api 注释）。 */
+  private async loginRemote(input: LoginInput): Promise<Session> {
+    const session = await createAuthApi({
+      client: this.backendClient(),
+      credentialStore: this.credentialStore
+    }).login(input)
+    this.session = clone(session)
+    return clone(session)
+  }
+
+  /**
+   * 退出登录【阶段 5 步骤 10 真实化】：real 模式先请求后端撤销（logout 端点携带
+   * Bearer Token），后端确认后本地 Token 由 auth-api 清除；后端不可达时本地退出
+   * 仍必须完成（用户视角退出不该被远端故障卡死）——此时强制清理本地 Token，
+   * 服务端会话由 TTL 自然过期兜底。mock 模式维持仅清内存会话的既有行为。
+   */
+  logout(): void | Promise<void> {
     this.assertOpen()
+    if (this.settings.backendConnection === 'real') {
+      return this.logoutRemote()
+    }
+    this.session = null
+  }
+
+  private async logoutRemote(): Promise<void> {
+    try {
+      await createAuthApi({
+        client: this.backendClient(),
+        credentialStore: this.credentialStore
+      }).logout()
+    } catch {
+      // 后端撤销失败：仍强制完成本地退出（清会话 + 清 Token），不把远端故障直达用户
+      await this.credentialStore.clearToken().catch(() => undefined)
+    }
     this.session = null
   }
 
@@ -953,7 +1044,10 @@ export class EasyFillService {
 
     // 一次性读取失败注入：以 task_event 为持久标记（mock 时代是内存集合），
     // 重启与 retry 后都不会重复注入，下一次 prepare 确定性恢复。
+    // real 模式生成任务走真实后端（失败注入来自服务端 FILE_* 错误），跳过本地注入。
+    const remoteGenerate = this.isRealBackend && current.taskType === 'generate'
     if (
+      !remoteGenerate &&
       this.scenario === 'file_read_failed' &&
       !listTaskEvents(this.db, taskId).some((event) => event.eventType === FILE_READ_FAILURE_EVENT)
     ) {
@@ -1000,11 +1094,98 @@ export class EasyFillService {
           : stepsAt('check-capacity', 'running'),
       updatedAt: now
     }
+    // real 模式生成任务：创建/幂等同步远程任务 → 整批上传 → 服务端容量精算，
+    // 三步远程编排与失败落库见 prepareRemoteGenerationTask（映射层在 main/apis）。
+    if (remoteGenerate) {
+      return this.prepareRemoteGenerationTask(current, prepared, now)
+    }
     // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过；
     // 生成任务无目标表，登记自然跳过）。
     const { state, fact } = await this.registerOriginalArtifact(prepared, now)
     this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
     return this.loadTaskState(taskId)
+  }
+
+  /**
+   * real 模式生成任务的准备编排【阶段 5 步骤 10】：一次 IPC 内完成远程三步——
+   * 1. createTask：client_task_id=本地任务 ID、task_type、file_set_hash=当前文件集
+   *    指纹、prompt 原文；相同指纹幂等命中，指纹变化（重新执行改提示词/文件集）
+   *    由服务端 restart_version 派生新 Analysis Version——与客户端"新版本完整重跑、
+   *    旧版本保留"的聚合语义一一对应。返回 task_id 写入 fill_task.remote_task_id
+   *    （该列由 updateTaskCore 维护，聚合更新路径不触碰）。
+   * 2. uploadTaskFiles：从 task_file 的 path_ref 解析受控副本绝对路径（只在 Main 内）
+   *    读取字节整批上传；服务端允许 created/files_received/capacity_checked 重传，
+   *    同输入重试天然幂等。
+   * 3. checkCapacity：服务端基于适配后内容精算，snake_case 预算在 main/apis 映射为
+   *    客户端 ContextBudget（fits/exceeded 均为既有展示语义）；绑定四元组经
+   *    getTaskStatus 取得（预算展示需要 providerId/modelId/capabilityVersion）。
+   * 产出状态与 mock 口径对齐：fits → progress 42、check-capacity completed；
+   * exceeded → progress 32、超限预算 + 阻断原因（不视为任务错误，沿用容量失败态）。
+   * 任一远程步骤失败：任务落 failed（错误码经 mapRemoteTaskError 归一、按阶段定位
+   * 步骤条），错误原样抛给调用方。
+   */
+  private async prepareRemoteGenerationTask(
+    current: FillTaskState,
+    checking: FillTaskState,
+    now: string
+  ): Promise<FillTaskState> {
+    const taskId = current.taskId
+    const sourceFiles = current.sourceFiles ?? []
+    const api = createTaskApi({ client: this.backendClient() })
+    // 远程阶段标记：失败时据此定位步骤条（适配上传=首步，容量精算=第二步）
+    let phase: 'adapt-inputs' | 'check-capacity' = 'adapt-inputs'
+    try {
+      const created = await api.createTask({
+        clientTaskId: taskId,
+        taskType: 'generate',
+        fileSetHash: computeFileSetHash(collectTaskFiles(current)),
+        prompt: current.prompt ?? ''
+      })
+      updateTaskCore(this.db, taskId, { remoteTaskId: created.taskId })
+      const uploads = sourceFiles.map((file) => {
+        const pathRef = getTaskFilePathRef(this.db, taskId, file.id)
+        if (!pathRef) {
+          throw taskError('TASK_FILES_NOT_READY', `找不到来源文件副本：${file.fileName}`, false)
+        }
+        return {
+          fileName: file.fileName,
+          mimeType: file.mimeType,
+          absolutePath: this.store.resolve(pathRef)
+        }
+      })
+      await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
+      phase = 'check-capacity'
+      const remoteStatus = await api.getTaskStatus(created.taskId)
+      const budget = await api.checkCapacity({
+        taskId: created.taskId,
+        binding: remoteStatus.providerBinding
+      })
+      const prepared: FillTaskState = {
+        ...checking,
+        contextBudget: budget,
+        progress: budget.status === 'fits' ? 42 : 32,
+        steps: generationStepsAt('check-capacity', 'completed'),
+        updatedAt: now
+      }
+      this.saveTaskState(prepared)
+      return this.loadTaskState(taskId)
+    } catch (error) {
+      // 失败先落库（failed 可重试：重试会重新走 prepare → 幂等 createTask → 整批重传）。
+      // 文件级错误同步标记（对齐 mock 读取失败口径）：retryTask 走"文件回 pending、
+      // 回 draft"分支重新准备，避免落入"checking_context 无预算"的不可推进态。
+      const mapped = mapRemoteTaskError(error)
+      this.saveTaskState({
+        ...checking,
+        status: 'failed',
+        progress: 18,
+        decisions: [],
+        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'failed', error: mapped })),
+        steps: generationStepsAt(phase, 'failed'),
+        error: mapped,
+        updatedAt: nowIso()
+      })
+      throw mapped
+    }
   }
 
   checkTaskCapacity(taskId: string): ContextBudget {
@@ -1014,6 +1195,19 @@ export class EasyFillService {
       throw taskError('TASK_STATE_MISMATCH', '只有等待容量复核的任务可以检查容量', false)
     }
     this.assertFilesReady(current)
+    // real 模式生成任务：预算由 prepare 阶段的服务端精算结果随聚合落库（含版本行
+    // 容量事实列，重启后可恢复），此处只读回——不得用本地 estimatedInputUnits 粗估
+    // 重算（那只是上传前的展示口径），也不得编造预算数字。
+    if (this.isRealBackend && current.taskType === 'generate') {
+      if (!current.contextBudget) {
+        throw taskError(
+          'TASK_CONTEXT_NOT_READY',
+          '尚未取得服务端容量精算结果，请重新准备文件并检查容量',
+          false
+        )
+      }
+      return clone(current.contextBudget)
+    }
     const now = nowIso()
     const outcome = computeCapacityOutcome(this.scenario, current.sourceFiles?.length ?? 0, now)
     const next: FillTaskState = {
@@ -1451,6 +1645,12 @@ export class EasyFillService {
       throw taskError('TASK_CONTEXT_NOT_READY', '上下文容量未通过，不能开始生成', false)
     }
     const now = nowIso()
+    // real 模式分派【阶段 5 步骤 10】：生成经后端 POST /generate（prompt 原文重提交，
+    // 服务端按创建时指纹比对一致性），同步取回 Markdown 后复用既有产物登记路径；
+    // 失败注入由服务端负责（Mock Provider 文件名标记同语义），跳过本地场景注入。
+    if (this.isRealBackend) {
+      return this.confirmRemoteGenerationTask(current, now)
+    }
     const started: FillTaskState = {
       ...current,
       status: 'analyzing',
@@ -1541,6 +1741,119 @@ export class EasyFillService {
       throw saveError
     }
     return this.loadTaskState(taskId)
+  }
+
+  /**
+   * real 模式生成执行路径【阶段 5 步骤 10】：POST /api/tasks/{remote_task_id}/generate
+   * （prompt 原文重提交）→ 同步取回 Markdown → 复用既有 writeTaskTextFile + 产物登记
+   * （artifact_type=markdown，版本=存量+1）→ completed。产物正文按服务端 artifact_meta
+   * 指纹对账，不一致按生成产物无效失败（不登记半可信产物）。失败映射与落库口径同
+   * mock：failed 定位 generate-output 步骤、错误码经 mapRemoteTaskError 归一后抛出。
+   */
+  private async confirmRemoteGenerationTask(
+    current: FillTaskState,
+    now: string
+  ): Promise<FillTaskState> {
+    const taskId = current.taskId
+    const record = getTaskById(this.db, taskId)
+    const remoteTaskId = record.remoteTaskId
+    if (!remoteTaskId) {
+      throw taskError(
+        'TASK_STATE_MISMATCH',
+        '任务尚未在真实后端登记，请重新准备文件后再生成',
+        false
+      )
+    }
+    const started: FillTaskState = {
+      ...current,
+      status: 'analyzing',
+      progress: 70,
+      steps: generationStepsAt('generate-output', 'running'),
+      error: undefined,
+      updatedAt: now
+    }
+    // 产物版本 = 生成产物序列 + 1（与 mock 同口径：UNIQUE(task_id, artifact_type, version)）
+    const artifactVersion =
+      listTaskArtifacts(this.db, taskId).filter((artifact) => artifact.artifactType === 'markdown')
+        .length + 1
+    try {
+      const result = await createTaskApi({ client: this.backendClient() }).generate({
+        taskId: remoteTaskId,
+        prompt: current.prompt ?? ''
+      })
+      const write = await this.writeTaskTextFile(taskId, result.markdown, '.md')
+      const artifactId = `${taskId}-markdown-${artifactVersion}`
+      const artifactDto = {
+        artifactId,
+        artifactType: 'markdown' as const,
+        version: artifactVersion,
+        fileName: generationArtifactFileName(artifactVersion),
+        createdAt: now
+      }
+      let next: FillTaskState = {
+        ...started,
+        status: 'completed',
+        progress: 100,
+        steps: completedGenerationSteps(),
+        artifacts: [...(current.artifacts ?? []), artifactDto],
+        updatedAt: now
+      }
+      delete next.error
+      next = appendActivity(
+        next,
+        'result_generated',
+        `已生成结果文件 v${artifactVersion}`,
+        undefined,
+        now
+      )
+      // 孤儿补偿对齐 mock 路径：产物文件已写盘但登记失败时回收物理文件再抛回原错误
+      try {
+        // 服务端产物指纹对账（防御性复核，服务端已自校验）：不一致不登记
+        if (write.contentHash !== result.artifactMeta.contentHash) {
+          throw taskError(
+            'GENERATION_OUTPUT_INVALID',
+            '生成产物与服务端指纹不一致，已放弃登记',
+            true
+          )
+        }
+        this.saveTaskState(next, new Map(), {
+          artifactFacts: [
+            {
+              artifactId,
+              pathRef: write.pathRef,
+              artifactType: 'markdown',
+              contentHash: write.contentHash
+            }
+          ]
+        })
+      } catch (saveOrVerifyError) {
+        try {
+          await this.store.removeFile(write.pathRef)
+        } catch (reclaimError) {
+          const message =
+            reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
+          appendTaskEvent(this.db, {
+            taskId,
+            eventType: FILE_CLEANUP_FAILED_EVENT,
+            errorCode: 'TASK_FILE_CLEANUP_FAILED',
+            detail: { pathRef: write.pathRef, message }
+          })
+        }
+        throw saveOrVerifyError
+      }
+      return this.loadTaskState(taskId)
+    } catch (error) {
+      const mapped = mapRemoteTaskError(error)
+      this.saveTaskState({
+        ...started,
+        status: 'failed',
+        error: mapped,
+        decisions: [],
+        steps: generationStepsAt('generate-output', 'failed'),
+        updatedAt: nowIso()
+      })
+      throw mapped
+    }
   }
 
   async exportTask(taskId: string, artifactId: string): Promise<string> {
@@ -1722,15 +2035,21 @@ export class EasyFillService {
     return provider
   }
 
+  /** 当前是否为真实后端连接模式（real）：各域分派点统一消费该谓词。 */
+  private get isRealBackend(): boolean {
+    return this.settings.backendConnection === 'real'
+  }
+
   /**
-   * 构造后端 HTTP 客户端【阶段 5 步骤 9】：每次 real 模式调用按当前 settings 现建——
-   * 设置页修改 flaskBaseUrl 或切换连接模式后立即生效，无需重启应用。
-   * 本步 real 消费方仅 provider 域（状态/健康探测）；任务与鉴权链路接入属步骤 10。
+   * 构造后端 HTTP 客户端【阶段 5 步骤 9 建立 / 步骤 10 接入鉴权头】：每次 real 模式
+   * 调用按当前 settings 现建——设置页修改 flaskBaseUrl 或切换连接模式后立即生效，
+   * 无需重启应用。鉴权头来源为 credential-store（register/login 成功后写入的 Token）。
    */
   private backendClient(): BackendClient {
     return new BackendClient({
       baseUrl: this.settings.flaskBaseUrl,
-      fetch: this.injectedFetch
+      fetch: this.injectedFetch,
+      getToken: () => this.credentialStore.loadToken()
     })
   }
 

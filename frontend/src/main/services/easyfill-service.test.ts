@@ -881,8 +881,32 @@ describe('EasyFillService 连接模式分派（backendConnection）', () => {
   })
 
   it('real 模式：getProviderStatus 拉取远端 Descriptor；失败原样抛结构化错误（不回落 Mock 夹具）', async () => {
-    const remoteDescriptor = { ...structuredClone(mockProvider), providerId: 'remote-provider-1' }
-    const fetchStub = vi.fn().mockResolvedValue(okResponse(remoteDescriptor))
+    // 步骤 10 起服务端 status 为脱敏子集形状（capabilities 布尔组、无 authModes），
+    // 桩须按服务端契约构造；客户端 Descriptor 由 provider-api 映射补齐（authModes 空数组）。
+    const remoteServerStatus = {
+      providerId: 'remote-provider-1',
+      displayName: '远端演示 Provider',
+      adapterVersion: '1.0.0',
+      capabilityVersion: 'direct-context-v1',
+      modelId: 'remote-model-v1',
+      health: 'healthy',
+      authStatus: 'valid',
+      checkedAt: '2026-09-04T00:00:00',
+      capabilities: {
+        structuredOutput: true,
+        textInput: true,
+        imageInput: false,
+        nativeFileInput: true,
+        supportedMimeTypes: ['application/pdf', 'text/plain'],
+        maxFilesPerRequest: 8,
+        maxFileBytes: 10_485_760,
+        maxContext: 32_000,
+        maxOutput: 4_000,
+        supportsCancellation: true,
+        supportsTemporaryFileDelete: true
+      }
+    }
+    const fetchStub = vi.fn().mockResolvedValue(okResponse(remoteServerStatus))
     const ws = await setup({ fetch: asFetch(fetchStub) })
     ws.service.updateSettings({
       flaskBaseUrl: 'http://127.0.0.1:5999',

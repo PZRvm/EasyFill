@@ -231,7 +231,15 @@ def resolve_provider_runtime(database_path: str | Path | None) -> ProviderRuntim
     同一描述符，保证创建时固定的四元组与校验/精算能力一致。
     """
     status = load_active_status(database_path)
-    if status is not None and status.capabilities.is_capability_finalized():
+    # 能力定稿判定与 ProviderDescriptor.is_capability_finalized（providers/base.py）
+    # 同语义：max_context/max_output 均为正数；ActiveProviderStatus.capabilities 是
+    # ProviderCapabilities 载荷（无该方法），此处内联判定，勿再调用不存在的方法
+    # （E2E 真实链路波次 5 检查点修复：激活行存在时曾触发 AttributeError 500）。
+    if (
+        status is not None
+        and status.capabilities.max_context > 0
+        and status.capabilities.max_output > 0
+    ):
         capabilities = status.capabilities
         binding = ProviderBinding(
             provider_id=status.provider_id,

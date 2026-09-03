@@ -19,6 +19,17 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 // - LIBRARY_ENTRY_NOT_FOUND（阶段 2.5）：资料库条目不存在或已失效（含"从资料库加入来源材料"时），
 //   不可重试；跨 owner 与不存在同口径返回，不泄露条目存在性。
 
+// 阶段 5 步骤 10 登记（real 模式服务端错误码映射，映射实现收敛在 main/apis/task-api.ts
+// 的 mapRemoteTaskError，本注释是唯一登记处；未列出的服务端码原样直传）：
+// - PROVIDER_INVALID_OUTPUT → GENERATION_OUTPUT_INVALID（retryable，生成产物无效既有码）；
+// - FILE_UNSUPPORTED / FILE_UNREADABLE / CONTEXT_CHECK_FAILED → TASK_FILE_READ_FAILED
+//   （retryable，来源文件读取/适配失败既有码；重试语义=重新准备并整批重传）；
+// - CONTEXT_CAPACITY_EXCEEDED（容量阶段之外意外出现）→ PROVIDER_CONTEXT_REJECTED
+//   （retryable；容量阶段的超限不走错误码，而是映射为超限 ContextBudget 既有展示语义）；
+// - TOKEN_EXPIRED → AUTH_TOKEN_EXPIRED（客户端会话过期历史码，retryable=false）；
+// - PROVIDER_TIMEOUT / AUTH_REQUIRED / TASK_INVALID_STATE / TASK_NOT_FOUND / FORBIDDEN /
+//   INVALID_REQUEST / REQUEST_FAILED / INTERNAL_ERROR 与传输层 BACKEND_* 直传不映射。
+
 // 创建可结构化克隆的纯错误对象，禁止把 Error 实例或供应商原始响应跨 IPC 返回。
 export function createEasyFillError(
   code: string,
