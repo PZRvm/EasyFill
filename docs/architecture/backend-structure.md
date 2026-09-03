@@ -1,8 +1,8 @@
 # 后端项目骨架说明
 
-> 版本：2.4（2026-09-02 工程裁决：src 直挂模块、AI 目录收拢 agent/、venv + requirements.txt、api 按模块纵向切分）
+> 版本：2.5（2026-09-03 新增 §12 Apifox 接口文档与测试同步约定，原"测试与验收门禁"顺延为 §13）
 >
-> 更新日期：2026-09-02
+> 更新日期：2026-09-03
 >
 > 范围基准：[PRD 3.3](../PRD.md) 与 [MVP 功能清单 3.3](../MVP功能清单.md)
 
@@ -335,7 +335,17 @@ PROVIDER_TASK_BINDING_UNAVAILABLE
 
 Renderer 不得解析供应商错误文本。
 
-## 12. 测试与验收门禁
+## 12. Apifox 接口文档与测试同步
+
+后端接口的线上契约与人工测试入口是 Apifox 项目 **EasyFill**（用户个人项目，project ID `8789115`，主分支 `main`，未开启保护）。仓库内 `docs/api/` 仍是契约文档的第一来源，两者内容必须保持一致；任何新增或变更的后端接口（含 Mock 接口）落地时，必须经 `apifox-cli` 同步到该项目。
+
+- **同步范围**：接口定义（OpenAPI 导入或逐个更新）与对应接口测试（测试用例、场景测试）都要同步，目的是让用户能直接在 Apifox 中人工测试，同时验证 apifox-cli 与该项目的连通性。
+- **凭据与本地状态**：CLI 登录 token 只保存在 `~/.apifox/config.toml`，禁止写入仓库、文档、日志、截图或 `VITE_` 变量；仓库根 `.apifox/` 目录是 CLI 私有缓存（AI 分支记录等），已整体 gitignore，不入库。
+- **写入流程**：遵循全局 `apifox-cli` 技能——`create`/`update` 前先 `cli-schema get` 取 schema、`cli-schema validate` 校验通过再执行；AI 写入受权限限制时优先走 AI 分支或请用户在客户端开启直接编辑权限，AI 分支改动合并回 `main` 必须经用户确认。
+- **与验收流程的衔接**：执行计划时每个后端波次的手动验收按 `subagent-execute-plan` 技能落盘到 `notes/accept/`——先用 apifox-cli 在本项目创建覆盖该波次接口的场景测试（场景自身须在 Apifox 中填写用途说明），验收文档再对场景测试的名称、步骤、入口与预期结果进行说明。
+- **连通基线**：2026-09-03 已验证 CLI 2.2.9 登录正常，对项目 8789115 的读取（`project get`、`endpoint list`）成功，项目内已有 `/health`、`/provider/status` 两个接口；后续写入若遇分支守卫（guard error），按 CLI 提示显式指定目标分支。
+
+## 13. 测试与验收门禁
 
 - 未登录、越权和过期 Token 请求被拒绝。
 - 五类 Golden Files 经逐文件 MarkItDown 适配后全部预期内容进入 Provider 输入表示【3.3 变更】。

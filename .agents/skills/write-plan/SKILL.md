@@ -1,6 +1,6 @@
 ---
 name: write-plan
-description: 为 EasyFill 仓库编写阶段开发计划文档，写入 notes/plans/ 目录，文件名为 [YYYYMMDDHHMMSS]-[计划名称].md。当用户要求"写计划"、"制定开发计划"、"规划某阶段"、"拆解下一阶段任务"、"输出 plan"，或提到 notes/plans、为阶段 N 做准备时，必须使用本技能。生成的计划包含：当前基线、范围边界、契约核对、建议目标目录、分步实施、可并行步骤分析、建议询问 Agent 的方式与次数、推荐实施批次、阶段退出清单、主要风险与控制、阶段完成定义，以及文档最底部的 Todo List 持续跟踪区。
+description: 为 EasyFill 仓库编写阶段开发计划文档，写入 notes/plans/ 目录，文件名为 [YYYYMMDDHHMMSS]-[计划名称].md。当用户要求"写计划"、"制定开发计划"、"规划某阶段"、"拆解下一阶段任务"、"输出 plan"，或提到 notes/plans、为阶段 N 做准备时，必须使用本技能。生成的计划包含：当前基线、范围边界、契约核对、建议目标目录、分步实施、可并行步骤分析、建议询问 Agent 的方式与次数、推荐实施批次、阶段退出清单、主要风险与控制、阶段完成定义，以及文档最底部的 Todo List 持续跟踪区。计划涉及后端代码时，还必须包含把 API 文档与 API 测试经 apifox-cli 同步到 Apifox 的步骤（便于用户在 Apifox 中直接测试并验证 apifox-cli 连通性）；项目文档未写明对应 Apifox 项目时，定稿前必须先向用户确认。
 ---
 
 # write-plan：编写 EasyFill 阶段开发计划
@@ -25,6 +25,16 @@ notes/plans/[YYYYMMDDHHMMSS]-[计划名称].md
 2. 读 `docs/architecture/` 相关骨架文档（前端看 `frontend-structure.md`，数据库看 `database-design.md`）。计划不得与骨架文档冲突；若实现确实需要偏离，必须在"开始编码前的契约核对"一节显式声明并写明需要同步更新的文档。
 3. 用实际文件核实代码现状：哪些目录已存在、哪些是占位空文件、当前依赖里有什么。"当前基线"里每一条都要能对应到真实文件或真实行为。
 4. 主动找契约差异：对比 steps 文档、骨架文档与 `frontend/src/shared/contracts/` 中的枚举和 DTO（阶段 2 计划就发现了 parseStatus 两套枚举不一致）。这类差异正是"契约核对"一节的核心素材。
+5. 计划涉及 `backend/` 代码时，确认 Apifox 对应项目：先查 `docs/architecture/backend-structure.md` §12（已登记默认目标项目 EasyFill / project ID 8789115），其次查 `.apifox/settings.json` 的默认 `projectId` 与其他项目文档（`AGENTS.md`、`notes/`）中的记载；没有任何明确说明时，必须在计划定稿前向用户确认目标 Apifox 项目（项目 ID 或名称，可用 `apifox project list` 列出候选辅助确认）。确认结果写入计划，不得猜测，不得沿用历史项目硬编码。
+
+## 涉及后端代码时的 Apifox 同步要求
+
+判定：计划任一步骤会新增或修改 `backend/` 的路由、DTO/Schema 或接口行为（含 Mock 接口），即视为涉及后端代码，以下要求全部生效；纯前端或纯文档阶段可整体跳过。
+
+1. **Apifox 项目必须先确认**：按上节调研结论使用已确认的项目；项目文档没有明确说明时，先向用户确认再定稿计划。确认结果（项目 ID + 名称）写入第 3 节"契约核对"，后续执行不得更换项目。
+2. **API 文档同步任务**：分步实施必须包含"把本阶段新增/变更接口同步到 Apifox"的任务（推荐用 apifox-cli 导入 OpenAPI 或逐个更新接口定义），同步后 Apifox 中的接口定义与代码保持一致。该任务的"验收："必须可观察：apifox-cli 命令成功返回，且用户能在 Apifox 项目中看到对应接口。
+3. **API 测试同步任务**：分步实施必须包含"用 apifox-cli 把对应接口测试同步到 Apifox"的任务，目的是让用户能直接在 Apifox 中测试，同时验证 apifox-cli 能否成功连接。CLI 登录、写入前 `cli-schema validate` 校验、AI 分支/写入权限等操作细节遵循全局 `apifox-cli` 技能。
+4. **不虚构同步结果**：用户尚未确认项目或 CLI 尚未登录连通时，相关任务标注"待确认后执行"并如实写明原因，不预设同步成功。
 
 ## 文档结构（章节固定，不得增删重排）
 
@@ -100,3 +110,4 @@ notes/plans/[YYYYMMDDHHMMSS]-[计划名称].md
 - 每个分步实施步骤都有"验收："；第 9 节是可勾选的退出清单。
 - "当前基线"与真实代码一致，无编造；与骨架文档的冲突全部进入"契约核对"。
 - "需求来源"指向真实存在的 `notes/steps/` 文档。
+- 涉及后端代码的计划：已包含 Apifox API 文档同步与 apifox-cli 测试同步任务，验收标准可观察；Apifox 项目已确认并写入"契约核对"，或明确标注"待用户确认"及原因。
