@@ -538,7 +538,7 @@ cancelled
 | `provider_config` | Provider 配置：当前 + 上一个可用配置，Secret 只存引用 |
 | `provider_activation_audit` | Provider 校验/激活/回滚审计（只追加） |
 
-> 阶段 3 实现细化（2026-09-02；引擎口径随 2026-09-04 裁决修订）：下表补齐字段类型/长度、应用层默认值与索引约定，实现位于 `backend/src/persistence/models.py` 与 `backend/src/persistence/migrations/versions/0001_initial.py`。通用约定：主键为 36 位 UUID 字符串（MySQL 落 `CHAR(36)`）；时间列统一中国标准时间（Asia/Shanghai，UTC+8；MySQL `DATETIME` naive 存北京墙钟，口径与原 SQLite 一致）；默认值均为应用层默认（DDL 不设 server default，`0002` 的 `task_type` 既有 server default 保留兼容）；任何表不得出现保存客户端绝对路径的列。**服务端引擎（2026-09-04 裁决，实现批次待执行）**：MySQL 8.x（InnoDB、utf8mb4、PyMySQL 驱动），连接经 `EASYFILL_DATABASE_URL`（DSN）注入，测试与开发/生产同引擎；JSON 列使用 MySQL 原生 `JSON` 类型；客户端库不受影响（仍 better-sqlite3）。
+> 阶段 3 实现细化（2026-09-02；引擎口径随 2026-09-04 裁决修订）：下表补齐字段类型/长度、应用层默认值与索引约定，实现位于 `backend/src/persistence/models.py` 与 `backend/src/persistence/migrations/versions/0001_initial.py`。通用约定：主键为 36 位 UUID 字符串（MySQL 落 `VARCHAR(36)`——SQLAlchemy `String(36)` 原生映射，避免定长补空白语义）；时间列统一中国标准时间（Asia/Shanghai，UTC+8；MySQL `DATETIME` naive 存北京墙钟，口径与原 SQLite 一致）；默认值均为应用层默认（DDL 不设 server default，`0002` 的 `task_type` 既有 server default 保留兼容）；任何表不得出现保存客户端绝对路径的列。**服务端引擎（2026-09-04 裁决，实现批次待执行）**：MySQL 8.x（InnoDB、utf8mb4、PyMySQL 驱动），连接经 `EASYFILL_DATABASE_URL`（DSN）注入，测试与开发/生产同引擎；JSON 列使用 MySQL 原生 `JSON` 类型；客户端库不受影响（仍 better-sqlite3）。
 
 ### 3.1 ER 图（全字段）
 
