@@ -10,9 +10,9 @@
 6. 无鉴权头：401 + AUTH_REQUIRED（含非 Bearer scheme）；
 7. 频控触发：同登录名+IP 第 11 次登录尝试 → 429 + REQUEST_FAILED（retryable）。
 
-契约断言使用 Flask test client（TestConfig 强制临时库 + 固定测试密钥），
-信封形状经共享 ApiResponse 模型复验；表结构直接 create_all（迁移一致性由
-tests/integration 锁定）。全局 conftest 只读，本模块自建夹具。
+契约断言使用 Flask test client（TestConfig 指向每用例独立 MySQL schema +
+固定测试密钥），信封形状经共享 ApiResponse 模型复验；表结构直接 create_all
+（迁移一致性由 tests/integration 锁定）。
 """
 
 import time
@@ -22,7 +22,6 @@ import pytest
 from flask import Flask, Response
 from flask.testing import FlaskClient
 
-from src import config as src_config
 from src.api.auth import service as auth_service
 from src.app import create_app
 from src.config import TEST_SECRET_KEY
@@ -44,13 +43,13 @@ def _reset_process_state():
 
 
 @pytest.fixture
-def auth_app() -> Flask:
-    """auth 专用应用：TestConfig（临时 SQLite + 固定测试密钥）+ 关闭异常传播。"""
-    application = create_app(src_config.TestConfig())
+def auth_app(mysql_test_config) -> Flask:
+    """auth 专用应用：TestConfig（当用例 MySQL schema + 固定测试密钥）+ 关闭异常传播。"""
+    application = create_app(mysql_test_config)
     application.config["PROPAGATE_EXCEPTIONS"] = False
     # 契约测试不经 Alembic 子进程：直接 create_all 建表后立即释放连接，
     # 请求路径由 service 的会话工厂缓存另行打开连接
-    engine = create_database_engine(application.config["DATABASE_PATH"])
+    engine = create_database_engine(application.config["DATABASE_URL"])
     ModelBase.metadata.create_all(engine)
     engine.dispose()
     return application

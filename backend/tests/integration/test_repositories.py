@@ -1,7 +1,8 @@
 """仓储层集成测试：7 表最小读写面与事务边界。
 
 覆盖步骤 4 验收点：
-- 各表仓储方法在独立临时库上的读写行为与约束拒绝路径；
+- 各表仓储方法在独立 MySQL schema（mysql_schema + 真实迁移链）上的读写行为
+  与约束拒绝路径；
 - 仓储异常触发回滚：共享事务内半写不落库（异常后相关表内零行）；
 - 并发唯一约束冲突：同一登录名并发创建只允许一个赢家；
 - provider_activation_audit 只追加：仓储不存在 update/delete 方法；
@@ -44,7 +45,7 @@ MISSING_UUID = "00000000-0000-0000-0000-000000000000"
 
 @pytest.fixture
 def session_factory(migrated_engine) -> sessionmaker[Session]:
-    """基于已迁移临时库的会话工厂（每用例独立数据库文件）。"""
+    """基于已迁移 MySQL schema（integration/conftest：mysql_schema + alembic head）的会话工厂。"""
     return create_session_factory(migrated_engine)
 
 
@@ -249,6 +250,9 @@ def test_provider_config_find_active(session_factory, repos):
     """只返回 is_active 行；未激活或未知 Provider 返回 None。
 
     本阶段 provider_config 只有读面，配置行用原始会话播种。
+    is_active 三值语义（2026-09-04 MySQL 基线冻结）：激活=True、失活/历史
+    行=None（非激活不写 False——(provider_id, is_active) 唯一索引忽略 NULL，
+    同一 Provider 可积累多条 NULL 历史行）。
     """
     with session_factory() as session, with_transaction(session):
         session.add(
@@ -266,7 +270,7 @@ def test_provider_config_find_active(session_factory, repos):
                 adapter_version="md-0",
                 capability_version="cap-0",
                 model_id="qwen-max",
-                is_active=False,
+                is_active=None,
             )
         )
         session.add(
@@ -275,7 +279,7 @@ def test_provider_config_find_active(session_factory, repos):
                 adapter_version="md-1",
                 capability_version="cap-1",
                 model_id="school-v1",
-                is_active=False,
+                is_active=None,
             )
         )
 

@@ -1,13 +1,14 @@
 """auth service 单元测试：密码哈希、JWT 签发/校验、会话撤销、频控与请求模型。
 
 不依赖 Flask 应用上下文：service 的请求态（密钥/TTL/IP）全部显式注入；
-数据库用每用例独立的临时 SQLite（直接 metadata.create_all 建表，迁移一致性
-由 tests/integration 锁定，这里只测服务行为）。
+数据库用每用例独立的 MySQL schema（mysql_schema fixture，直接
+metadata.create_all 建表，迁移一致性由 tests/integration 锁定，这里只测服务行为）。
 
 安全断言约定：Token 与密码明文不出现在任何断言输出文案中（断言只比对
 前缀/结构/哈希属性，不回显值）。
 """
 
+from collections.abc import Iterator
 from datetime import datetime
 
 import jwt as pyjwt
@@ -40,9 +41,12 @@ def _reset_process_state():
 
 
 @pytest.fixture
-def session_factory(tmp_path) -> sessionmaker[Session]:
-    """每用例独立临时 SQLite（create_all 建全部 MVP 表），用例结束释放连接池。"""
-    engine = create_database_engine(tmp_path / "auth-unit.db")
+def session_factory(mysql_schema: str) -> Iterator[sessionmaker[Session]]:
+    """每用例独立 MySQL schema（create_all 建全部 MVP 表），用例结束释放连接池。
+
+    库由顶层 mysql_schema fixture 建删；此处先 dispose 再由 fixture DROP SCHEMA。
+    """
+    engine = create_database_engine(mysql_schema)
     ModelBase.metadata.create_all(engine)
     factory = create_session_factory(engine)
     yield factory

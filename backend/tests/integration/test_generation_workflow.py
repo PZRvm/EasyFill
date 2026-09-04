@@ -22,14 +22,13 @@
 import hashlib
 import io
 import json
-import sqlite3
 import threading
-from pathlib import Path
 from typing import Any
 
 import pytest
 from flask import Flask
 from flask.testing import FlaskClient
+from sqlalchemy import text
 
 from src import config as src_config
 from src.agent.adaptation.markitdown_adapter import adapt_source_file
@@ -89,15 +88,16 @@ def _reset_process_state(tmp_path):
 
 
 @pytest.fixture
-def workflow_app() -> Flask:
-    """工作流专用应用：TestConfig + create_all + 默认 LangGraph runner 注入。
+def workflow_app(mysql_test_config) -> Flask:
+    """工作流专用应用：TestConfig（当用例 MySQL schema）+ create_all + 默认 LangGraph runner 注入。
 
-    app.py 工厂已注入 LangGraphGenerationRunner（本步骤接线）；本夹具在
-    teardown 释放其惰性 engine，避免残留连接锁住临时库文件。
+    app.py 工厂已注入 LangGraphGenerationRunner（本步骤接线，构造期捕获
+    config.DATABASE_URL 即当用例 schema）；本夹具在 teardown 释放其惰性
+    engine，避免残留连接指向已被 DROP 的 schema。
     """
-    application = create_app(src_config.TestConfig())
+    application = create_app(mysql_test_config)
     application.config["PROPAGATE_EXCEPTIONS"] = False
-    engine = create_database_engine(application.config["DATABASE_PATH"])
+    engine = create_database_engine(application.config["DATABASE_URL"])
     ModelBase.metadata.create_all(engine)
     engine.dispose()
     yield application
@@ -209,36 +209,49 @@ def _declared_files_from_store(task_id: str) -> list:
     ]
 
 
-def _checkpoint_rows(database_path: str | Path) -> list[dict[str, Any]]:
-    """直连 SQLite 读取全部检查点行（绕过 ORM，断言真实落库内容）。"""
-    connection = sqlite3.connect(database_path)
+def _checkpoint_rows(database_url: str) -> list[dict[str, Any]]:
+    """直连 MySQL 读取全部检查点行（绕过 ORM，断言真实落库内容）。
+
+    原直连 sqlite3，引擎切换后按 DSN 经 SQLAlchemy 裸 SQL 读取；每次独立
+    建/释 engine，避免连接跨用例指向已被 DROP 的 schema。
+    显式 ORDER BY version：InnoDB 无插入顺序保证（SQLite 时代恰好按序返回），
+    与仓储 list_by_task_version 的升序口径一致。
+    """
+    engine = create_database_engine(database_url)
     try:
-        rows = connection.execute(
-            "SELECT remote_task_id, analysis_version, version, workflow_state, "
-            "field_decisions_json, user_input_json, provider_binding_json, request_summary_json "
-            "FROM workflow_checkpoint"
-        ).fetchall()
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT remote_task_id, analysis_version, version, workflow_state, "
+                    "field_decisions_json, user_input_json, provider_binding_json, "
+                    "request_summary_json FROM workflow_checkpoint "
+                    "ORDER BY version ASC"
+                )
+            ).all()
     finally:
-        connection.close()
+        engine.dispose()
     return [dict(zip(_CHECKPOINT_COLUMNS, row, strict=True)) for row in rows]
 
 
-def _raw_checkpoint_text(database_path: str | Path) -> str:
+def _raw_checkpoint_text(database_url: str) -> str:
     """全部检查点行的原文拼接（负向断言的扫描语料）。"""
-    return json.dumps(_checkpoint_rows(database_path), ensure_ascii=False, default=str)
+    return json.dumps(_checkpoint_rows(database_url), ensure_ascii=False, default=str)
 
 
-def _temporary_file_count(database_path: str | Path, task_id: str) -> int:
+def _temporary_file_count(database_url: str, task_id: str) -> int:
     """统计任务的 Provider 临时文件登记行数（Mock 语义应为 0）。"""
-    connection = sqlite3.connect(database_path)
+    engine = create_database_engine(database_url)
     try:
-        (count,) = connection.execute(
-            "SELECT COUNT(*) FROM provider_temporary_file WHERE remote_task_id = ?",
-            (task_id,),
-        ).fetchone()
-        return int(count)
+        with engine.connect() as connection:
+            (count,) = connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM provider_temporary_file WHERE remote_task_id = :task_id"
+                ),
+                {"task_id": task_id},
+            ).one()
+            return int(count)
     finally:
-        connection.close()
+        engine.dispose()
 
 
 # ============================================================================
@@ -274,7 +287,7 @@ class TestFullChainThroughLangGraph:
         ]
         assert status["status"] == "completed"
         assert status["error_code"] is None
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert len(rows) == 1
         row = rows[0]
         assert row["remote_task_id"] == created["task_id"]
@@ -312,13 +325,13 @@ class TestFullChainThroughLangGraph:
         assert response.status_code == 200
         markdown = response.get_json()["data"]["markdown"]
 
-        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_PATH"])
+        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_URL"])
         assert PROMPT not in raw
         assert markdown[:40] not in raw
         assert "材料.txt" not in raw
         # 生成分支无字段决策与人工输入，两个 JSON 列必须是 JSON null
         # （SQLAlchemy JSON 序列化 None 为字面量 'null' 字符串，解析后判定）
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         for row in rows:
             for column in ("field_decisions_json", "user_input_json"):
                 value = row[column]
@@ -357,12 +370,12 @@ class TestFailureInjections:
         assert error.status_code == 400
         assert error.details == {"file_name": "bad.pdf"}
         # 阻断节点锁定：检查点 workflow_state 指向 adapt 节点
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["workflow_state"] for row in rows] == ["failed@adapt_source_files"]
         # 同一版本重跑：检查点 version 递增（恢复点按序重放依据）
         with pytest.raises(EasyFillError):
             runner.run(_runner_context(created, "req_it_adapt_0002"), declared)
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["version"] for row in rows] == [1, 2]
         # 任务状态不被 runner 改写（runner 契约：只抛错，流转归服务层）
         status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
@@ -411,7 +424,7 @@ class TestFailureInjections:
         status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
         assert status["status"] == "failed"
         assert status["error_code"] == "CONTEXT_CAPACITY_EXCEEDED"
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["workflow_state"] for row in rows] == ["failed@verify_context_budget"]
         assert json.loads(rows[0]["request_summary_json"])["error_code"] == (
             "CONTEXT_CAPACITY_EXCEEDED"
@@ -436,7 +449,7 @@ class TestFailureInjections:
         ]
         assert status["status"] == "failed"
         assert status["error_code"] == "PROVIDER_TIMEOUT"
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["workflow_state"] for row in rows] == ["failed@generate_output"]
         assert json.loads(rows[0]["request_summary_json"])["error_code"] == "PROVIDER_TIMEOUT"
 
@@ -462,7 +475,7 @@ class TestFailureInjections:
 
         inject_runner(
             LangGraphGenerationRunner(
-                database_path=workflow_app.config["DATABASE_PATH"],
+                database_url=workflow_app.config["DATABASE_URL"],
                 config=src_config.TestConfig(),
                 providers={"mock": InvalidOutputMockProvider()},
             )
@@ -484,10 +497,10 @@ class TestFailureInjections:
         ]
         assert status["status"] == "failed"
         assert status["error_code"] == "PROVIDER_INVALID_OUTPUT"
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["workflow_state"] for row in rows] == ["failed@validate_model_output"]
         # 失败注入场景同样满足负向断言：无原文无正文
-        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_PATH"])
+        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_URL"])
         assert PROMPT not in raw
 
 
@@ -525,7 +538,7 @@ class TestCollaborativeCancellation:
         provider = BlockingMockProvider()
         inject_runner(
             LangGraphGenerationRunner(
-                database_path=workflow_app.config["DATABASE_PATH"],
+                database_url=workflow_app.config["DATABASE_URL"],
                 config=src_config.TestConfig(),
                 providers={"mock": provider},
             )
@@ -565,9 +578,9 @@ class TestCollaborativeCancellation:
         assert status["status"] == "cancelled"
         assert status["error_code"] is None
         # 2) Provider 取消登记的 request_id 与检查点摘要一致
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_PATH"])
+        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
         assert [row["workflow_state"] for row in rows] == ["cancelled@validate_model_output"]
         summary = json.loads(rows[0]["request_summary_json"])
         assert provider.cancelled_request_ids == {summary["request_id"]}
         # 4) Mock 登记空集：生成任务不产生 provider_temporary_file 行
-        assert _temporary_file_count(workflow_app.config["DATABASE_PATH"], task_id) == 0
+        assert _temporary_file_count(workflow_app.config["DATABASE_URL"], task_id) == 0

@@ -104,11 +104,11 @@ class TestProviderStatusRoute:
 def active_client(app: Flask) -> FlaskClient:
     """在应用测试库中种下 mock 的激活配置行，返回绑定该应用的客户端。
 
-    阶段 5 步骤 7 增量：用真实仓储在 app.config["DATABASE_PATH"] 指向的
-    临时库建表并激活 mock（create_all 与迁移链同构）；用例结束释放种子
-    engine 并清空 Registry 进程级缓存，避免临时库文件被缓存连接锁住。
+    阶段 5 步骤 7 增量：用真实仓储在 app.config["DATABASE_URL"] 指向的
+    当用例 MySQL schema 建表并激活 mock（create_all 与迁移链同构）；用例
+    结束释放种子 engine 并清空 Registry 进程级缓存，避免残留连接锁住库。
     """
-    engine = create_database_engine(app.config["DATABASE_PATH"])
+    engine = create_database_engine(app.config["DATABASE_URL"])
     ModelBase.metadata.create_all(engine)
     factory: sessionmaker = create_session_factory(engine)
     configs = ProviderConfigRepository(factory)

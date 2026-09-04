@@ -22,7 +22,6 @@ from flask import Flask
 from flask.testing import FlaskClient
 from sqlalchemy import select
 
-from src import config as src_config
 from src.api.auth import service as auth_service
 from src.api.tasks.service import task_service as task_service_module
 from src.api.tasks.service.task_service import (
@@ -82,13 +81,13 @@ def runner() -> FakeGenerationRunner:
 
 
 @pytest.fixture
-def tasks_app(runner: FakeGenerationRunner) -> Flask:
-    """tasks 专用应用：TestConfig + create_all + Fake 执行器注入缝。"""
-    application = create_app(src_config.TestConfig())
+def tasks_app(runner: FakeGenerationRunner, mysql_test_config) -> Flask:
+    """tasks 专用应用：TestConfig（当用例 MySQL schema）+ create_all + Fake 执行器注入缝。"""
+    application = create_app(mysql_test_config)
     application.config["PROPAGATE_EXCEPTIONS"] = False
     application.config["TASKS_GENERATION_RUNNER"] = runner
     # 契约测试不经 Alembic 子进程：直接 create_all 建表后释放连接
-    engine = create_database_engine(application.config["DATABASE_PATH"])
+    engine = create_database_engine(application.config["DATABASE_URL"])
     ModelBase.metadata.create_all(engine)
     engine.dispose()
     return application
@@ -592,7 +591,7 @@ class TestPromptNeverPersisted:
         assert generated.status_code == 200
 
         # 1) 表行级负向断言：全部 MVP 表行序列化后不含提示词原文
-        engine = create_database_engine(tasks_app.config["DATABASE_PATH"])
+        engine = create_database_engine(tasks_app.config["DATABASE_URL"])
         try:
             with engine.connect() as connection:
                 for table in ModelBase.metadata.sorted_tables:
@@ -608,7 +607,7 @@ class TestPromptNeverPersisted:
         assert PROMPT not in caplog.text
 
         # 3) 落库行确实只有指纹：remote_task.prompt_hash 为 64 位 hex
-        engine = create_database_engine(tasks_app.config["DATABASE_PATH"])
+        engine = create_database_engine(tasks_app.config["DATABASE_URL"])
         try:
             from sqlalchemy.orm import sessionmaker
 

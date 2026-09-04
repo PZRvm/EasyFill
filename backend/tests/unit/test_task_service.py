@@ -1,8 +1,8 @@
 """task_service 单元测试：创建幂等、文件暂存、容量流转、生成编排与守卫。
 
-不依赖 Flask 应用上下文：service 依赖全部显式注入（临时 SQLite 会话工厂、
-TaskFileStore 指向 tmp_path、FakeGenerationRunner）；ProviderRuntime 走
-真实解析链（空库无激活行 → Mock 兜底口径）。
+不依赖 Flask 应用上下文：service 依赖全部显式注入（每用例独立 MySQL schema
+的会话工厂、TaskFileStore 指向 tmp_path、FakeGenerationRunner）；ProviderRuntime
+走真实解析链（空 schema 无激活行 → Mock 兜底口径）。
 
 安全断言约定（计划步骤 4 验收）：
 - 提示词原文不出现在任何表行（remote_task 全列扫描负向断言）；
@@ -12,6 +12,7 @@ TaskFileStore 指向 tmp_path、FakeGenerationRunner）；ProviderRuntime 走
 
 import hashlib
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -87,9 +88,9 @@ def _txt(name: str, text: str) -> tuple[str, str, bytes]:
 
 
 @pytest.fixture
-def session_factory(tmp_path: Path) -> sessionmaker[Session]:
-    """每用例独立临时 SQLite（create_all 建全部 MVP 表），用例结束释放连接池。"""
-    engine = create_database_engine(tmp_path / "tasks-unit.db")
+def session_factory(mysql_schema: str) -> Iterator[sessionmaker[Session]]:
+    """每用例独立 MySQL schema（create_all 建全部 MVP 表），用例结束释放连接池。"""
+    engine = create_database_engine(mysql_schema)
     ModelBase.metadata.create_all(engine)
     factory = create_session_factory(engine)
     yield factory
@@ -103,36 +104,36 @@ def file_store(tmp_path: Path) -> TaskFileStore:
 
 
 @pytest.fixture
-def runtime(tmp_path: Path) -> ProviderRuntime:
-    """真实解析链的 Mock 兜底口径：空库（未建表）无激活行 → Mock Provider。"""
-    return svc.resolve_provider_runtime(tmp_path / "empty-no-tables.db")
+def runtime(mysql_schema: str) -> ProviderRuntime:
+    """真实解析链的 Mock 兜底口径：空 schema（未建表）无激活行 → Mock Provider。
+
+    未建表时 Registry 读取按 SQLAlchemyError 归一为"未配置"，与部署空库的
+    兜底语义一致（原 SQLite 时代指向不存在的库文件路径，MySQL 版指向空 schema）。
+    """
+    return svc.resolve_provider_runtime(mysql_schema)
 
 
-def test_resolve_runtime_with_active_provider_row(tmp_path: Path) -> None:
+def test_resolve_runtime_with_active_provider_row(mysql_schema: str) -> None:
     """回归（波次 5 检查点修复）：存在激活 Provider 行时解析不得抛 AttributeError。
 
     E2E 真实链路曾因在 ProviderCapabilities 上误调用 Descriptor 专属方法
     is_capability_finalized() 而 500——空库路径测不到该分支，本用例先经
     Registry 真实激活 Mock 再走 resolve_provider_runtime 全链。
     """
-    from sqlalchemy.orm import Session as _Session
-
     from src.agent.providers.mock import MockProvider
     from src.agent.providers.registry import ProviderRegistry, build_default_providers
     from src.config import DevConfig
-    from src.persistence.db import create_database_engine
-    from src.persistence.models import ModelBase
 
-    db_path = tmp_path / "active-provider.db"
-    engine = create_database_engine(str(db_path))
+    engine = create_database_engine(mysql_schema)
     ModelBase.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, class_=_Session, expire_on_commit=False)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
 
     config = DevConfig()
     registry = ProviderRegistry(factory, config=config, providers=build_default_providers(config))
     registry.activate(str(MockProvider().descriptor().provider_id), operator="regression")
 
-    resolved = svc.resolve_provider_runtime(db_path)
+    # resolve 走 provider.service 的进程级缓存工厂（按 DSN 键控），与生产路径同源
+    resolved = svc.resolve_provider_runtime(mysql_schema)
     assert resolved.binding.provider_id == "mock"
     assert resolved.capabilities.max_context > 0
     assert resolved.capabilities.max_output > 0

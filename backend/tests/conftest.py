@@ -30,6 +30,7 @@ from sqlalchemy import text  # noqa: E402
 from sqlalchemy.engine import Engine, make_url  # noqa: E402
 
 from src.api.health.service import reset_probe_cache  # noqa: E402
+from src.api.provider.service import reset_provider_registry_cache  # noqa: E402
 from src.app import create_app  # noqa: E402
 from src.config import TestConfig  # noqa: E402
 from src.persistence.db import create_database_engine  # noqa: E402
@@ -128,23 +129,41 @@ def mysql_alembic() -> Callable[..., subprocess.CompletedProcess]:
 
 @pytest.fixture(autouse=True)
 def _isolate_probe_engine_cache():
-    """每用例后清空 health 探针的进程级 engine 缓存并释放底层连接。
+    """每用例后清空 health 探针与 Provider Registry 的进程级引擎缓存并释放连接。
 
-    每个 app 夹具都会生成新的临时库路径，探针按路径缓存 engine；不清理会
-    残留连接（Windows 下锁住临时库文件、阻止临时目录删除）且缓存只增不减。
+    两处缓存均按 DSN 键控、只增不减：每用例的独立 schema DSN 各不相同，
+    不清理会让连接池跨用例累积（逼近 MySQL max_connections）且缓存指向
+    已被 DROP 的 schema，因此统一 dispose 并清空。即使个别连接在
+    mysql_schema 的 DROP SCHEMA 之后才释放也无害——MySQL 允许带着
+    残留连接 DROP SCHEMA，失效连接在 dispose 时被直接关闭。
     """
     yield
     reset_probe_cache()
+    reset_provider_registry_cache()
 
 
 @pytest.fixture()
-def app() -> Flask:
-    """契约测试用应用：TestConfig 强制临时 SQLite；关闭异常传播以断言统一 500 信封。
+def mysql_test_config(mysql_schema: str) -> TestConfig:
+    """TestConfig 实例，DATABASE_URL 覆写为当用例独立 MySQL schema 的 DSN。
+
+    TestConfig 构造期刻意忽略环境的 DSN（固定占位形状），测试基建在构造后
+    显式覆写——app.config["DATABASE_URL"] 与 create_app 注入的 LangGraph
+    runner 因此同源指向当用例 schema；各测试模块自建 app 夹具时复用本夹具，
+    避免"配置形状"在多个文件各写一份。
+    """
+    config = TestConfig()
+    config.DATABASE_URL = mysql_schema
+    return config
+
+
+@pytest.fixture()
+def app(mysql_test_config: TestConfig) -> Flask:
+    """契约测试用应用：TestConfig 指向当用例独立 MySQL schema；关闭异常传播以断言统一 500 信封。
 
     Flask 在 TESTING 模式默认向测试层抛出未捕获异常（PROPAGATE_EXCEPTIONS），
     本步骤的契约要求 500 也走信封，因此在夹具内显式关闭传播。
     """
-    application = create_app(TestConfig())
+    application = create_app(mysql_test_config)
     application.config["PROPAGATE_EXCEPTIONS"] = False
     return application
 

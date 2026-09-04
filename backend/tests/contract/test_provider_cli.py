@@ -92,7 +92,7 @@ class TestProviderStatusCommand:
 def app_with_active_provider(app: Flask) -> Flask:
     """在应用测试库中种下 mock 的激活配置行（与路由侧增量夹具同一构造方式）。
 
-    用例结束释放种子 engine 并清空 Registry 进程级缓存，避免临时库被锁。
+    用例结束释放种子 engine 并清空 Registry 进程级缓存，避免残留连接锁住库。
     """
     from sqlalchemy.orm import sessionmaker
 
@@ -101,7 +101,7 @@ def app_with_active_provider(app: Flask) -> Flask:
     from src.persistence.models import ModelBase
     from src.persistence.repositories import ProviderConfigRepository
 
-    engine = create_database_engine(app.config["DATABASE_PATH"])
+    engine = create_database_engine(app.config["DATABASE_URL"])
     ModelBase.metadata.create_all(engine)
     factory: sessionmaker = create_session_factory(engine)
     configs = ProviderConfigRepository(factory)
