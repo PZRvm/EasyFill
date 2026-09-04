@@ -165,3 +165,7 @@ class TestConfig(BaseConfig):
         # fail-fast 安全基线（步骤 8）：测试配置显式注入固定测试密钥并覆盖环境值，
         # 保证测试既不依赖外部 .env、也绝不以空密钥静默通过启动校验
         self.SECRET_KEY = TEST_SECRET_KEY
+        # 测试隔离（MySQL 迁移批次补）：百炼 Key 同样不读环境/.env——开发者在本机
+        # .env 填入真实 Key 时，"无 Key 拒绝激活"等用例不得被污染；需要 Key 的
+        # 测试一律显式注入（如 ApiKeyMaterial("easyfill-test-only-key")）
+        self.BAILIAN_API_KEY = ""

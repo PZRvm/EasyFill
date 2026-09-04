@@ -19,6 +19,8 @@ import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
@@ -40,20 +42,32 @@ TEST_MYSQL_URL_ENV = "EASYFILL_TEST_MYSQL_URL"
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """收集期校验 EASYFILL_TEST_MYSQL_URL：缺失即整个会话 fail 并打印配置指引。
+    """收集期解析 EASYFILL_TEST_MYSQL_URL：缺失时先从 backend/.env 兜底，仍缺才 fail。
+
+    读取优先级（与 Flask 应用装载 .env 的口径一致）：已导出的 shell 环境变量 >
+    backend/.env（gitignore，本地开发凭据的合法存放处）> 失败并打印配置指引。
 
     诚实性原则：全部后端测试跑 MySQL（与开发/生产同引擎同路径），不保留
-    SQLite 测试捷径，因此变量缺失时不允许静默降级或 skip。
+    SQLite 测试捷径，因此两处均缺失时不允许静默降级或 skip。
     """
+    # shell 未导出时装载 backend/.env（不覆盖已导出值），让裸 `pytest` 开箱即用
+    if not os.environ.get(TEST_MYSQL_URL_ENV, "").strip():
+        dotenv_path = BACKEND_ROOT / ".env"
+        if dotenv_path.exists():
+            load_dotenv(dotenv_path, override=False)
+
     dsn = os.environ.get(TEST_MYSQL_URL_ENV, "").strip()
     if not dsn:
         raise pytest.UsageError(
             f"环境变量 {TEST_MYSQL_URL_ENV} 未配置：后端测试需连接本机 MySQL。\n"
-            "请在运行 pytest 前导出服务器级 DSN（不选库），形如：\n"
-            "  export EASYFILL_TEST_MYSQL_URL='mysql+pymysql://<用户>:<密码>"
+            "两种配置方式（服务器级 DSN，不选库）：\n"
+            "  1) 写入 backend/.env（gitignore，推荐本地开发）：\n"
+            f"     {TEST_MYSQL_URL_ENV}=mysql+pymysql://<用户>:<密码>@127.0.0.1:3306/?charset=utf8mb4\n"
+            "  2) 运行前临时导出：\n"
+            f"     export {TEST_MYSQL_URL_ENV}='mysql+pymysql://<用户>:<密码>"
             "@127.0.0.1:3306/?charset=utf8mb4'\n"
-            "真实凭据只放 shell 环境，不得写入任何入库文件；测试库由 fixture "
-            "按用例自动建删（easyfill_test_<uuid8>）。"
+            "真实凭据只放 shell 环境或 backend/.env，不得写入任何入库文件；"
+            "测试库由 fixture 按用例自动建删（easyfill_test_<uuid8>）。"
         )
 
 

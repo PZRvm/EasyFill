@@ -22,7 +22,6 @@ from src.agent.providers.base import (
 )
 from src.agent.providers.mock import MockProvider
 from src.agent.providers.school import SchoolProvider
-from src.config import TestConfig as _TestConfig
 
 
 def _capabilities(**overrides: object) -> ProviderCapabilities:
@@ -189,7 +188,9 @@ class TestProtocolConformance:
         assert isinstance(MockProvider(), LLMProvider)
 
     def test_bailian_satisfies_protocol(self):
-        provider = BailianProvider(ApiKeyMaterial.from_config(_TestConfig()))
+        # 显式注入测试 Key：TestConfig 自迁移批次起隔离 BAILIAN_API_KEY（恒空），
+        # from_config 不再适用于构造"已配置"形态
+        provider = BailianProvider(ApiKeyMaterial("easyfill-test-only-key"))
         assert isinstance(provider, LLMProvider)
 
     def test_school_satisfies_protocol(self):
