@@ -3,7 +3,8 @@
 职责（骨架 §5"Analyze Direct Context 是唯一主模型分析节点"）：
 - 整个生成分支只有本节点接触 Provider 模型调用；调用经注册表按任务
   Binding 解析出的 Provider 实例（节点 1 已缓存到运行上下文）；
-- 载荷契约（冻结）：``{task_id, analysis_version, prompt, sources:[...]}``。
+- 载荷契约（冻结，2026-09-04 终验修订）：``{task_id, analysis_version, prompt,
+sources:[{file_name, content}]}``——content 为适配后完整正文。
   提示词原文只随本载荷进入 Provider 请求栈——Mock 为进程内实现、百炼为
   HTTPS 请求体，均不落任何服务端持久层；
 - 响应 Schema 只声明 ``markdown`` 字段（原文模式：Provider 直接返回完整
@@ -45,13 +46,18 @@ def build_generate_output_node(ctx: WorkflowRunContext):
                 retryable=False,
                 details={"node": NODE_GENERATE_OUTPUT},
             )
-        # 冻结载荷：来源清单只携带文件名（不含适配正文，正文已在上下文预算内）
+        # 冻结载荷：来源逐文件携带适配后完整正文（content）——"完整或不提交"是
+        # 产品第一原则，真实 Provider 必须收到材料内容才能生成（终验曾发现仅传
+        # 文件名导致百炼输出与材料无关，Mock 确定性回显掩盖了该缺陷）。
         payload: dict[str, Any] = {
             "task_id": ctx.context.task_id,
             "analysis_version": ctx.context.analysis_version,
-            # 原文只进入 Provider 请求栈，出栈即回收（不写日志/检查点）
+            # 提示词与来源正文只进入 Provider 请求栈，出栈即回收（不写日志/检查点）
             "prompt": ctx.context.prompt,
-            "sources": [{"file_name": item.file_name} for item in state.get("adapted_files", [])],
+            "sources": [
+                {"file_name": item.file_name, "content": item.text}
+                for item in state.get("adapted_files", [])
+            ],
         }
         result = provider.structured_generate(
             operation="generate",

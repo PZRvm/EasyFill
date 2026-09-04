@@ -847,7 +847,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 
 ## 5. 迁移与一致性
 
-- 服务端引擎与连接（2026-09-04 裁决，已随迁移批次落地）：MySQL 8.x（InnoDB、utf8mb4、PyMySQL 2.2.8），连接经 `EASYFILL_DATABASE_URL` DSN 注入（本地开发实际库名 `easyfill_rebuild`——用户 MySQL 实例中既存的 `easyfill` 库为原版项目遗留，含旧数据且 schema 不同，本仓库不读写不删除）；开发/测试/生产同引擎（pytest 经 `EASYFILL_TEST_MYSQL_URL` 服务器级 DSN 每用例建/删 `easyfill_test_<uuid>` 独立 schema；E2E 用 `easyfill_e2e_<ts>` 一次性库）；迁移基线已重置（0001 按 MySQL 口径首次发布，含 downgrade 的 DROP TABLE 连带回收索引——MySQL 1553 陷阱）；存量 SQLite 开发库不做数据迁移（无生产数据）。
+- 服务端引擎与连接（2026-09-04 裁决，已随迁移批次落地）：MySQL 8.x（InnoDB、utf8mb4、PyMySQL 1.2.0），连接经 `EASYFILL_DATABASE_URL` DSN 注入（本地开发实际库名 `easyfill_rebuild`——用户 MySQL 实例中既存的 `easyfill` 库为原版项目遗留，含旧数据且 schema 不同，本仓库不读写不删除）；开发/测试/生产同引擎（pytest 经 `EASYFILL_TEST_MYSQL_URL` 服务器级 DSN 每用例建/删 `easyfill_test_<uuid>` 独立 schema；E2E 用 `easyfill_e2e_<ts>` 一次性库）；迁移基线已重置（0001 按 MySQL 口径首次发布，含 downgrade 的 DROP TABLE 连带回收索引——MySQL 1553 陷阱）；存量 SQLite 开发库不做数据迁移（无生产数据）。
 - 客户端和后端数据库分别维护 Schema Version。
 - 应用启动前备份并执行可回滚迁移。
 - 外键开启，任务版本和产物写入使用事务。
