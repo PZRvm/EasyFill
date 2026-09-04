@@ -2,9 +2,9 @@
 
 > 原 `docs/database/er-diagram.md`（全字段 ER 图 + 表职责 + 两库边界）已于 2026-09-03 合并进本文档（§2.1 / §3.1 / §8），该文件与 `docs/database/` 目录随之删除；本文档是数据库结构的唯一权威来源。
 
-> 版本：3.5（2026-09-03 双库 v2 迁移随阶段 4 落地：§2.1/§3.1 ER 图补画 `task_type`/`prompt`/`markdown`/`prompt_hash` 五处，§2.13/§3.9 演进登记转为已落地；同日早前：v2 迁移实施阶段前移至阶段 4，阶段 5—9 零数据库结构变更【3.9 重排】）
+> 版本：3.6（2026-09-04 服务端引擎裁决：后端数据库由 SQLite 切换 MySQL 8——SQLite 整库单写锁无法支撑多客户端并发插入；§3/§5/§8 已按 MySQL 口径改写并标注实现批次待执行）
 >
-> 更新日期：2026-09-03
+> 更新日期：2026-09-04
 
 ## 1. 数据存储原则
 
@@ -538,7 +538,7 @@ cancelled
 | `provider_config` | Provider 配置：当前 + 上一个可用配置，Secret 只存引用 |
 | `provider_activation_audit` | Provider 校验/激活/回滚审计（只追加） |
 
-> 阶段 3 实现细化（2026-09-02）：下表补齐字段类型/长度、应用层默认值与索引约定，实现位于 `backend/src/persistence/models.py` 与 `backend/src/persistence/migrations/versions/0001_initial.py`。通用约定：主键为 36 位 UUID 字符串；时间列统一中国标准时间（Asia/Shanghai，UTC+8；SQLite naive 存储北京墙钟）；默认值均为应用层默认（DDL 不设 server default）；任何表不得出现保存客户端绝对路径的列。
+> 阶段 3 实现细化（2026-09-02；引擎口径随 2026-09-04 裁决修订）：下表补齐字段类型/长度、应用层默认值与索引约定，实现位于 `backend/src/persistence/models.py` 与 `backend/src/persistence/migrations/versions/0001_initial.py`。通用约定：主键为 36 位 UUID 字符串（MySQL 落 `CHAR(36)`）；时间列统一中国标准时间（Asia/Shanghai，UTC+8；MySQL `DATETIME` naive 存北京墙钟，口径与原 SQLite 一致）；默认值均为应用层默认（DDL 不设 server default，`0002` 的 `task_type` 既有 server default 保留兼容）；任何表不得出现保存客户端绝对路径的列。**服务端引擎（2026-09-04 裁决，实现批次待执行）**：MySQL 8.x（InnoDB、utf8mb4、PyMySQL 驱动），连接经 `EASYFILL_DATABASE_URL`（DSN）注入，测试与开发/生产同引擎；JSON 列使用 MySQL 原生 `JSON` 类型；客户端库不受影响（仍 better-sqlite3）。
 
 ### 3.1 ER 图（全字段）
 
@@ -746,13 +746,13 @@ Provider 临时文件表：登记上传到 Provider 的每个临时对象（任�
 | 字段 | 类型 | 约束与默认值 |
 |---|---|---|
 | `id` | String(36) | 主键，UUID |
-| `provider_id` | String(64) | 非空；索引；部分唯一索引 `UNIQUE(provider_id) WHERE is_active`（同一 Provider 至多一个激活配置） |
+| `provider_id` | String(64) | 非空；索引；同一 Provider 至多一个激活配置——MySQL 无部分索引，以**唯一索引 `(provider_id, is_active)` + 非激活行 `is_active` 置 NULL**实现（MySQL 唯一索引忽略 NULL；`is_active` 语义改为"激活为 1、非激活为 NULL"，读取方以 `IS NOT NULL` 判定；替代原 SQLite 部分唯一索引 `WHERE is_active`）【2026-09-04 裁决，实现批次待执行】 |
 | `adapter_version` / `capability_version` / `model_id` | String(64) | 非空 |
 | `service_config_json` | JSON | 可空；非敏感服务配置（基地址、超时等） |
 | `secret_ref` | String(255) | 可空；Secret 引用（环境变量名/密钥库键名），绝不保存 Secret 值 |
 | `capability_snapshot_json` | JSON | 可空；能力快照（上下文上限、MIME、文件数限制等） |
 | `health_status` / `auth_status` | String(20) | 非空，默认 `unknown`；值域随 Provider Registry 定稿 |
-| `is_active` | Boolean | 非空，默认 false |
+| `is_active` | Boolean | 可空（MySQL 口径【2026-09-04 裁决】：激活行=1，非激活行=NULL，配合 `(provider_id, is_active)` 唯一索引实现"至多一个激活"；默认应用层给 NULL） |
 | `checked_at` | DateTime | 可空，北京时间（CST）；最近检查时间 |
 | `created_at` / `updated_at` | DateTime | 非空，北京时间（CST） |
 
@@ -847,6 +847,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 
 ## 5. 迁移与一致性
 
+- 服务端引擎与连接（2026-09-04 裁决，实现批次待执行）：MySQL 8.x（InnoDB、utf8mb4、PyMySQL），连接经 `EASYFILL_DATABASE_URL` DSN 注入（如 `mysql+pymysql://user:pass@host:3306/easyfill?charset=utf8mb4`），开发/测试/生产同引擎（测试用独立可丢弃测试库，沿用"测试与验收同一套路径"原则）；既有 Alembic 迁移 0001/0002 对 MySQL 全新库直接执行（`batch_alter_table` 在 MySQL 方言退化为原生 ALTER，写法兼容）；存量 SQLite 开发库不做数据迁移（阶段 5 尚无生产数据，MySQL 从零建库）。
 - 客户端和后端数据库分别维护 Schema Version。
 - 应用启动前备份并执行可回滚迁移。
 - 外键开启，任务版本和产物写入使用事务。
@@ -883,7 +884,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 ## 8. 两库边界与关联约定（原 er-diagram 并入）
 
 - **职责分离**：客户端 SQLite（`userData/easyfill.db`）承载本地任务历史、恢复与产物版本；
-  服务端 SQLite（`backend/data/easyfill-server.db`）只承载鉴权、远程任务绑定、工作流检查点、
+  服务端 MySQL 8（外部实例，`EASYFILL_DATABASE_URL` 注入；2026-09-04 裁决，原 `backend/data/easyfill-server.db` SQLite 随实现批次退役）只承载鉴权、远程任务绑定、工作流检查点、
   Provider 临时文件登记与审计。
 - **零共享表、零跨库外键**：两库表名交集为空（15 张客户端表 ∩ 7 张服务端表 = ∅，以测试常量断言），
   任何一库的表结构中不存在指向对方库表的外键定义。

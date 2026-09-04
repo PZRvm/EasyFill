@@ -1,6 +1,6 @@
 # 后端项目骨架说明
 
-> 版本：2.5（2026-09-03 新增 §12 Apifox 接口文档与测试同步约定，原"测试与验收门禁"顺延为 §13）
+> 版本：2.6（2026-09-04 服务端引擎裁决：后端数据库 SQLite→MySQL 8，理由并发写；详见 database-design §5 与 process.md 裁决登记；实现批次待执行）
 >
 > 更新日期：2026-09-03
 >
@@ -40,7 +40,8 @@ LLM Provider（百炼，后续可替换学校服务）
 - Pydantic：请求、响应和模型输出校验
 - MarkItDown：来源文件完整内容适配（任务执行时逐文件调用，覆盖 PDF/DOCX/XLSX/TXT/图片）【3.3 变更】
 - LangGraph：任务状态、有限重试和 Human-in-the-loop
-- SQLAlchemy 2.x + Alembic：用户、远程任务、检查点和 Provider 配置建模与迁移（SQLite 变更走 batch 模式，迁移连接显式关闭外键后再由业务连接校验完整性）
+- SQLAlchemy 2.x + Alembic：用户、远程任务、检查点和 Provider 配置建模与迁移【2026-09-04 裁决，实现批次待执行】服务端数据库为 **MySQL 8.x**（InnoDB、utf8mb4、PyMySQL 驱动，连接经 `EASYFILL_DATABASE_URL` DSN 注入；测试同引擎独立测试库）——SQLite 整库单写锁无法支撑多客户端并发插入，故弃用；既有迁移的 `batch_alter_table` 写法在 MySQL 方言退化为原生 ALTER，兼容保留
+- MySQL 8.x（PyMySQL）：服务端唯一数据库引擎；主键 `CHAR(36)`、时间列 `DATETIME` naive 北京墙钟、JSON 列用原生 `JSON` 类型；客户端仍为 better-sqlite3（Electron 本地单用户库，无并发写问题），两库边界见 database-design §8
 - JWT：EasyFill 会话鉴权（PyJWT，HS256；claims 含 sub/token_id/iat/exp）【阶段 5 落地】
 - Provider SDK 或受控 HTTP Client：百炼及后续学校服务（阶段 5 裁决：httpx + OpenAI 兼容端点，不引入 dashscope SDK）
 - markitdown：来源文件逐文件内容适配（PDF/DOCX/XLSX/TXT/图片 extras）【阶段 5 落地】
@@ -61,7 +62,7 @@ backend/
 ├── ruff.toml                      # lint 与格式化配置（行宽 100）
 ├── .env.example                   # 环境变量样例（无真实 Secret）
 ├── alembic.ini
-├── data/                          # 运行时 SQLite（gitignore）
+├── data/                          # 任务文件磁盘兜底 tmp/（gitignore）；服务端数据库自 2026-09-04 裁决起为外部 MySQL，不再落本地库文件
 ├── src/                           # 单一项目，模块直挂 src/，不建 easyfill 包名层【2026-09-02 裁决】
 │   ├── app.py
 │   ├── config.py
