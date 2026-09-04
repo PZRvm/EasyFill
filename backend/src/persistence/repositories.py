@@ -423,11 +423,15 @@ class ProviderConfigRepository(_Repository):
     """provider_config 读写面：激活配置读取 + Registry 激活切换写路径。
 
     写路径约束（阶段 5 步骤 7 增量，供 Provider Registry 消费）：
-    - ``save`` 只插入历史行（is_active=False），激活位由 set_active/set_inactive
+    - ``save`` 只插入历史行（is_active=None），激活位由 set_active/set_inactive
       显式流转，保证"当前 + 上一个可用配置"历史行语义；
+    - is_active 三值语义（2026-09-04 MySQL 基线冻结）：激活=True、历史/停用
+      =NULL（永不写 False）。理由：(provider_id, is_active) 唯一索引在 MySQL
+      下忽略 NULL，历史行可无限共存而激活行至多一条；
+    - 读取端以 IS TRUE 语义判定（``is_(True)`` 天然排除 NULL 历史行，
+      不能用与 None 等值的条件改写）；
     - Secret 只存引用（secret_ref 环境变量名），绝不存值（模型层约束）；
-    - 跨 Provider 单激活（全局至多一行 is_active=True）由 Registry 事务保证，
-      唯一索引仅在 Provider 维度收紧（模型层部分索引）。
+    - 跨 Provider 单激活（全局至多一行 is_active=True）由 Registry 事务保证。
     """
 
     def find_active(
@@ -465,7 +469,11 @@ class ProviderConfigRepository(_Repository):
         capability_snapshot_json: dict[str, Any] | None = None,
         session: Session | None = None,
     ) -> ProviderConfig:
-        """插入一条历史配置行（is_active=False）；激活由 set_active 显式流转。"""
+        """插入一条历史配置行（is_active=NULL）；激活由 set_active 显式流转。
+
+        NULL 而非 False：MySQL 唯一索引 (provider_id, is_active) 忽略 NULL，
+        同一 Provider 的历史行可多条共存，不影响激活行唯一性。
+        """
         record = ProviderConfig(
             provider_id=provider_id,
             adapter_version=adapter_version,
@@ -476,7 +484,7 @@ class ProviderConfigRepository(_Repository):
             capability_snapshot_json=capability_snapshot_json,
             health_status="unknown",
             auth_status="unknown",
-            is_active=False,
+            is_active=None,
         )
         with self._session_scope(session, write=True) as active_session:
             active_session.add(record)
@@ -503,12 +511,17 @@ class ProviderConfigRepository(_Repository):
         return True
 
     def set_inactive(self, record_id: str, *, session: Session | None = None) -> bool:
-        """停用配置行（保留为历史/上一可用配置）；记录不存在返回 False。"""
+        """停用配置行（置 is_active=NULL 保留为历史/上一可用配置）。
+
+        刻意写 NULL 而非 False：False 行会占用 (provider_id, is_active) 唯一
+        索引的取值位，第二条 False 历史行即违反唯一约束；NULL 行被 MySQL
+        唯一索引忽略，历史行可无限累积。记录不存在返回 False。
+        """
         with self._session_scope(session, write=True) as active_session:
             record = active_session.get(ProviderConfig, record_id)
             if record is None:
                 return False
-            record.is_active = False
+            record.is_active = None
         return True
 
 

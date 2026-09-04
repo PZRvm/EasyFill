@@ -8,7 +8,9 @@
    （前一步失败即短路），检查结果统一为 ProviderCheckResult；
 3. 激活流程（spec §4.12）：检查链全过 → 单事务切换 provider_config 激活行
    （跨 Provider 全局至多一行激活，由 Registry 事务保证；旧激活行保留为
-   "上一个可用配置"，is_active=False）；激活后复核失败时回滚到上一激活行
+   "上一个可用配置"，is_active=NULL——MySQL 唯一索引 (provider_id, is_active)
+   忽略 NULL，历史行可多条共存而激活行至多一条，故失活永不写 False）；
+   激活后复核失败时回滚到上一激活行
    并追加 rollback 审计——失败永不覆盖上一个可用配置；
 4. 为任务固定 Provider Binding 四元组（provider/model/adapter/capability），
    解绑校验失败统一 PROVIDER_TASK_BINDING_UNAVAILABLE；

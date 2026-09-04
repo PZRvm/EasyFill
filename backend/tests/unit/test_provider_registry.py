@@ -7,12 +7,16 @@
   激活后复核失败回滚到上一激活行 + rollback 审计（上一个可用配置永不覆盖）；
 - 任务 Binding 四元组固定与 resolve 校验（漂移 → PROVIDER_TASK_BINDING_UNAVAILABLE）；
 - 临时文件状态机：pending → deleted / failed(可重试) → deleted、终态不可回退；
-- School 占位 Provider 无法通过检查链（NotImplemented 短路）。
+- School 占位 Provider 无法通过检查链（NotImplemented 短路）；
+- is_active 三值语义（2026-09-04 MySQL 基线冻结）：激活=True、失活/历史=NULL，
+  (provider_id, is_active) 唯一索引忽略 NULL——activate→停用→再 activate
+  全周期不违反唯一约束。
 
-测试环境：每用例独立临时 SQLite（create_all 建表，与迁移链同构），
-探针 Provider 注入 Registry 构造缝，零网络调用。
+测试环境：每用例独立 MySQL schema（mysql_schema fixture，create_all 建表，
+与迁移链同构），探针 Provider 注入 Registry 构造缝，零网络调用。
 """
 
+from collections.abc import Iterator
 from datetime import datetime
 from uuid import uuid4
 
@@ -181,9 +185,12 @@ class ProbeProvider:
 
 
 @pytest.fixture()
-def session_factory(tmp_path) -> sessionmaker[Session]:
-    """独立临时库（create_all 建表，与迁移链同构），用例结束释放连接。"""
-    engine = create_database_engine(tmp_path / "registry-test.db")
+def session_factory(mysql_schema: str) -> Iterator[sessionmaker[Session]]:
+    """独立 MySQL 库（mysql_schema fixture 建删，create_all 建表与迁移链同构）。
+
+    用例结束先 dispose 连接池，再由 mysql_schema 的 finally DROP SCHEMA 回收库。
+    """
+    engine = create_database_engine(mysql_schema)
     ModelBase.metadata.create_all(engine)
     factory = create_session_factory(engine)
     yield factory
@@ -316,9 +323,12 @@ class TestActivation:
         with pytest.raises(EasyFillError) as excinfo:
             flaky_registry.activate("probe", operator="tester")
         assert excinfo.value.details == {"check": "POST_ACTIVATE_VERIFY_FAILED"}
-        # 回滚结果：mock 恢复激活，探针行停用，rollback 审计就位
-        active_rows = [row for row in _config_rows(session_factory) if row.is_active]
+        # 回滚结果：mock 恢复激活，探针行停用（is_active=NULL，历史行语义），rollback 审计就位
+        rows = _config_rows(session_factory)
+        active_rows = [row for row in rows if row.is_active is True]
         assert len(active_rows) == 1 and active_rows[0].provider_id == "mock"
+        probe_rows = [row for row in rows if row.provider_id == "probe"]
+        assert probe_rows and all(row.is_active is None for row in probe_rows)
         audits = _audit_rows(session_factory)
         actions = [(row.action, row.result_code) for row in audits]
         assert ("activate", AUDIT_OK) in actions
@@ -339,6 +349,31 @@ class TestActivation:
         # 同版本重复激活复用当前行：历史行不膨胀，全局仍单激活
         mock_rows = [row for row in _config_rows(session_factory) if row.provider_id == "mock"]
         assert len(mock_rows) == 1 and mock_rows[0].is_active
+
+    def test_reactivation_after_deactivation_keeps_unique_index(self, session_factory):
+        """MySQL 唯一索引复验：activate→停用→再 activate 全周期不违反唯一约束。
+
+        失活行置 NULL（(provider_id, is_active) 唯一索引忽略 NULL），同一
+        Provider 可积累多条历史行，同时全局至多保留一条激活行（is_active=1）；
+        若失活写 False，第二条历史行即撞唯一索引——本用例同时回归该语义。
+        """
+        registry = _registry(session_factory)
+        registry.activate("mock", operator="tester")
+        # 切换到探针：mock 激活行停用（is_active=NULL），probe 成为唯一激活行
+        registry.activate("probe", operator="tester")
+        rows = _config_rows(session_factory)
+        assert [row.provider_id for row in rows if row.is_active is True] == ["probe"]
+        mock_history = [row for row in rows if row.provider_id == "mock"]
+        assert len(mock_history) == 1 and mock_history[0].is_active is None
+
+        # 再激活 mock：写入新激活行（历史行保持 NULL），唯一索引零冲突
+        registry.activate("mock", operator="tester")
+        rows = _config_rows(session_factory)
+        active_rows = [row for row in rows if row.is_active is True]
+        assert len(active_rows) == 1 and active_rows[0].provider_id == "mock"
+        mock_rows = [row for row in rows if row.provider_id == "mock"]
+        assert len(mock_rows) == 2  # 一条 NULL 历史行 + 一条激活行
+        assert all(row.is_active is None for row in mock_rows if row.id != active_rows[0].id)
 
     def test_bailian_activation_without_key_fails_at_config(self, session_factory):
         # 未配置百炼 Key：config 检查失败，激活被拒且不落配置行

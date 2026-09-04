@@ -1,15 +1,20 @@
 """模型行为集成测试：唯一约束、外键开启、事务助手与无客户端路径列。
 
+MySQL 版（2026-09-04 引擎切换）：每用例经 mysql_schema fixture 独立建库，
+先跑真实迁移链到 head 再取 engine（结构即发布口径）。
+
 0002（remote_task 增 task_type/prompt_hash）覆盖：ORM 默认值与显式读写，
 保证模型定义与迁移结构对齐。
 """
 
+from collections.abc import Iterator
 from datetime import timedelta
 
 import pytest
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from src.persistence.db import create_session_factory, with_transaction
+from src.persistence.db import create_database_engine, create_session_factory, with_transaction
 from src.persistence.models import (
     ModelBase,
     ProviderConfig,
@@ -18,6 +23,18 @@ from src.persistence.models import (
     UserAccount,
     beijing_now,
 )
+
+
+@pytest.fixture()
+def migrated_engine(mysql_schema: str, mysql_alembic) -> Iterator[Engine]:
+    """升级到 head 的每用例 MySQL 库 engine（模块级覆盖旧的 SQLite 版夹具）。
+
+    用例结束先 dispose 连接池，再由 mysql_schema 的 finally DROP SCHEMA 回收库。
+    """
+    mysql_alembic("upgrade", "head", dsn=mysql_schema)
+    engine = create_database_engine(mysql_schema)
+    yield engine
+    engine.dispose()
 
 
 def _insert_user_and_task(session, login_name: str) -> str:
@@ -52,7 +69,7 @@ def test_no_client_path_columns():
 
 
 def test_foreign_keys_enforced(migrated_engine):
-    """engine 必须开启 foreign_keys=ON：伪造 user_id 的任务插入被外键约束拒绝。"""
+    """InnoDB 原生 enforce 外键：伪造 user_id 的任务插入被外键约束拒绝。"""
     factory = create_session_factory(migrated_engine)
     with pytest.raises(IntegrityError):
         with factory() as session, with_transaction(session):
@@ -96,23 +113,33 @@ def test_provider_temporary_file_unique_triple(migrated_engine):
 
 
 def test_provider_config_single_active_row(migrated_engine):
-    """同一 Provider 至多一个激活配置（is_active 部分唯一索引）。"""
+    """同一 Provider 至多一个激活配置：(provider_id, is_active) 唯一索引。
+
+    MySQL NULL 语义（2026-09-04 基线冻结）：唯一索引忽略 NULL，
+    历史/停用行（is_active=NULL）可多条共存，激活行（is_active=1）至多一条。
+    """
     factory = create_session_factory(migrated_engine)
     common_kwargs = {
         "provider_id": "bailian",
         "adapter_version": "md-1",
         "capability_version": "cap-1",
         "model_id": "qwen-max",
-        "is_active": True,
     }
     with factory() as session, with_transaction(session):
-        session.add(ProviderConfig(**common_kwargs))
+        session.add(ProviderConfig(**common_kwargs, is_active=True))
+    # 第二条激活行违反 (provider_id, is_active=1) 唯一索引
     with pytest.raises(IntegrityError):
         with factory() as session, with_transaction(session):
-            session.add(ProviderConfig(**common_kwargs))
-    # 未激活的历史配置行允许多条共存
+            session.add(ProviderConfig(**common_kwargs, is_active=True))
+    # 历史行（NULL）不受唯一索引约束：多条共存，且与激活行互不冲突
     with factory() as session, with_transaction(session):
-        session.add(ProviderConfig(**{**common_kwargs, "is_active": False}))
+        session.add(ProviderConfig(**common_kwargs, is_active=None))
+    with factory() as session, with_transaction(session):
+        session.add(ProviderConfig(**common_kwargs, is_active=None))
+    with factory() as session:
+        stored = session.query(ProviderConfig).filter_by(provider_id="bailian").all()
+    assert sum(1 for row in stored if row.is_active is True) == 1
+    assert sum(1 for row in stored if row.is_active is None) == 2
 
 
 def test_with_transaction_commit_and_rollback(migrated_engine):

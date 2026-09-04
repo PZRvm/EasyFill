@@ -5,8 +5,18 @@ user_account、auth_session、remote_task、workflow_checkpoint、
 provider_temporary_file、provider_config、provider_activation_audit。
 provider_user_grant 属校级 API 阶段预留，本迁移不建表。
 
-注意：SQLite 的 ALTER 能力受限，后续表结构变更必须以
-op.batch_alter_table 模式编写（env.py 已全局开启 render_as_batch）。
+2026-09-04 基线重置：首次发布目标 MySQL，SQLite 开发库废弃。本版本此前
+仅执行于（已废弃的）SQLite 开发库、从未在任何 MySQL 上发布，故直接按
+MySQL 口径修订而非追加 0003（授权见服务端数据库 MySQL 迁移计划第 3 节第 2 条）：
+- provider_config.is_active 改可空（激活行=1、历史/停用行=NULL，无 server default）；
+- 部分唯一索引（SQLite sqlite_where）改为普通唯一索引
+  uq_provider_config_active(provider_id, is_active)——MySQL 唯一索引忽略
+  NULL，多历史行（is_active=NULL）天然放行，激活行至多一条；
+- downgrade 移除逐个 DROP INDEX：InnoDB 拒绝删除仍被外键依赖的索引
+  （错误 1553），DROP TABLE 连带回收索引与外键即可干净回滚。
+
+MySQL 8 的 ALTER 能力完整：本链上的 op.batch_alter_table（见 0002）在
+MySQL 方言下自动退化为原生 ALTER 执行，无需 batch 重建表。
 
 Revision ID: 0001
 Revises:
@@ -148,7 +158,7 @@ def upgrade() -> None:
         ["expires_at"],
         unique=False,
     )
-    # Provider 配置：历史行共存，激活项由部分唯一索引限制为至多一个
+    # Provider 配置：历史行共存，激活项由 (provider_id, is_active) 唯一索引限制为至多一个
     op.create_table(
         "provider_config",
         sa.Column("id", sa.String(length=36), nullable=False),
@@ -161,7 +171,9 @@ def upgrade() -> None:
         sa.Column("capability_snapshot_json", sa.JSON(), nullable=True),
         sa.Column("health_status", sa.String(length=20), nullable=False),
         sa.Column("auth_status", sa.String(length=20), nullable=False),
-        sa.Column("is_active", sa.Boolean(), nullable=False),
+        # 激活位三值语义（MySQL 基线口径）：True=当前激活；NULL=历史/停用行。
+        # 可空且无 server default，多历史行靠唯一索引忽略 NULL 放行
+        sa.Column("is_active", sa.Boolean(), nullable=True),
         sa.Column("checked_at", sa.DateTime(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
@@ -171,11 +183,10 @@ def upgrade() -> None:
         op.f("ix_provider_config_provider_id"), "provider_config", ["provider_id"], unique=False
     )
     op.create_index(
-        "uq_provider_config_active_provider",
+        "uq_provider_config_active",
         "provider_config",
-        ["provider_id"],
+        ["provider_id", "is_active"],
         unique=True,
-        sqlite_where=sa.text("is_active = 1"),
     )
     # 激活审计：只追加，无 updated_at
     op.create_table(
@@ -199,25 +210,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # 逆序删表：先子后父，避免外键约束（连接已开启 foreign_keys=ON）阻塞
-    op.drop_index(
-        op.f("ix_provider_activation_audit_provider_id"),
-        table_name="provider_activation_audit",
-    )
+    # 逆序删表：先子后父（InnoDB 原生 enforce 外键）。
+    # MySQL 口径（2026-09-04 基线重置）：不再逐个 DROP INDEX——InnoDB 拒绝删除
+    # 仍被外键依赖的索引（错误 1553），而 DROP TABLE 会连带回收该表全部索引
+    # 与外键，因此只按依赖序删表即可干净回滚
     op.drop_table("provider_activation_audit")
-    op.drop_index("uq_provider_config_active_provider", table_name="provider_config")
-    op.drop_index(op.f("ix_provider_config_provider_id"), table_name="provider_config")
     op.drop_table("provider_config")
-    op.drop_index(
-        op.f("ix_provider_temporary_file_expires_at"),
-        table_name="provider_temporary_file",
-    )
     op.drop_table("provider_temporary_file")
     op.drop_table("workflow_checkpoint")
-    op.drop_index("ix_remote_task_user_client", table_name="remote_task")
-    op.drop_index(op.f("ix_remote_task_user_id"), table_name="remote_task")
     op.drop_table("remote_task")
-    op.drop_index(op.f("ix_auth_session_expires_at"), table_name="auth_session")
-    op.drop_index(op.f("ix_auth_session_user_id"), table_name="auth_session")
     op.drop_table("auth_session")
     op.drop_table("user_account")

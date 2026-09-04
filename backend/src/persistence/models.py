@@ -26,7 +26,6 @@ from sqlalchemy import (
     MetaData,
     String,
     UniqueConstraint,
-    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -213,18 +212,20 @@ class ProviderTemporaryFile(ModelBase):
 class ProviderConfig(ModelBase):
     """Provider 配置表：保留历史配置行（当前 + 上一个可用），激活项靠 is_active 标记。
 
+    is_active 三值语义（2026-09-04 MySQL 基线冻结）：True=当前激活行、
+    NULL=历史/停用行——写入端永不落 False。理由：(provider_id, is_active)
+    唯一索引在 MySQL 下忽略 NULL，同一 Provider 可积累任意多条历史行而
+    激活行至多一条；读取端一律以 IS NOT NULL / IS TRUE 语义判定，
+    Python 侧注意 `is None` 与 False 的条件区分（False 行已不存在）。
+
     Secret 只存引用（环境变量名/密钥库键名），绝不存值。
     """
 
     __tablename__ = "provider_config"
     __table_args__ = (
-        # 同一 Provider 至多一个激活配置（SQLite 部分唯一索引，仅约束 is_active 行）
-        Index(
-            "uq_provider_config_active_provider",
-            "provider_id",
-            unique=True,
-            sqlite_where=text("is_active = 1"),
-        ),
+        # 同一 Provider 至多一个激活配置：MySQL 唯一索引忽略 NULL，
+        # 历史行（is_active=NULL）不受约束，(provider_id, 1) 至多一条
+        Index("uq_provider_config_active", "provider_id", "is_active", unique=True),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -241,7 +242,8 @@ class ProviderConfig(ModelBase):
     # 健康/认证状态：unknown 起步，值域随 Provider Registry 定稿
     health_status: Mapped[str] = mapped_column(String(20), default="unknown")
     auth_status: Mapped[str] = mapped_column(String(20), default="unknown")
-    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 激活位：True=当前激活；NULL=历史/停用行（应用层默认 None，库无 server default）
+    is_active: Mapped[bool | None] = mapped_column(Boolean, default=None)
     # 最近一次健康/认证检查时间
     checked_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=beijing_now)
