@@ -41,7 +41,7 @@ from src.agent.providers.registry import (
     normalize_provider_error,
 )
 from src.agent.providers.school import SchoolProvider
-from src.config import TestConfig
+from src.config import TestConfig as _TestConfig
 from src.errors import (
     CODE_PROVIDER_INVALID_OUTPUT,
     CODE_PROVIDER_TASK_BINDING_UNAVAILABLE,
@@ -199,7 +199,7 @@ def _registry(
         providers = {"mock": MockProvider(), "probe": ProbeProvider(), "school": SchoolProvider()}
     return ProviderRegistry(
         session_factory,
-        config=TestConfig(),
+        config=_TestConfig(),
         providers=providers,
         now_fn=lambda: FIXED_NOW,
     )
@@ -342,8 +342,8 @@ class TestActivation:
 
     def test_bailian_activation_without_key_fails_at_config(self, session_factory):
         # 未配置百炼 Key：config 检查失败，激活被拒且不落配置行
-        providers = build_default_providers(TestConfig())
-        registry = ProviderRegistry(session_factory, config=TestConfig(), providers=providers)
+        providers = build_default_providers(_TestConfig())
+        registry = ProviderRegistry(session_factory, config=_TestConfig(), providers=providers)
         with pytest.raises(EasyFillError) as excinfo:
             registry.activate("bailian")
         assert excinfo.value.details == {"check": "CONFIG_INVALID"}
@@ -398,7 +398,7 @@ class TestActiveStatusRead:
         assert _registry(session_factory).get_active_status() is None
 
     def test_registered_provider_ids_stable_order(self, session_factory):
-        providers = build_default_providers(TestConfig())
+        providers = build_default_providers(_TestConfig())
         assert list(providers.keys()) == ["mock", "bailian", "school"]
 
     def test_active_status_prefers_registered_descriptor(self, session_factory):

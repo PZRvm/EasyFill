@@ -22,7 +22,7 @@ from src.agent.providers.base import (
 )
 from src.agent.providers.mock import MockProvider
 from src.agent.providers.school import SchoolProvider
-from src.config import TestConfig
+from src.config import TestConfig as _TestConfig
 
 
 def _capabilities(**overrides: object) -> ProviderCapabilities:
@@ -189,7 +189,7 @@ class TestProtocolConformance:
         assert isinstance(MockProvider(), LLMProvider)
 
     def test_bailian_satisfies_protocol(self):
-        provider = BailianProvider(ApiKeyMaterial.from_config(TestConfig()))
+        provider = BailianProvider(ApiKeyMaterial.from_config(_TestConfig()))
         assert isinstance(provider, LLMProvider)
 
     def test_school_satisfies_protocol(self):
