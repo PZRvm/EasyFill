@@ -34,23 +34,23 @@ provider_cli = click.Group(
 )
 
 
-def _database_path() -> str | None:
-    """从应用配置读取数据库路径（TestConfig 强制临时库等语义的唯一事实来源）。"""
+def _database_url() -> str | None:
+    """从应用配置读取数据库 DSN（TestConfig 强制测试 DSN 等语义的唯一事实来源）。"""
     try:
-        return current_app.config.get("DATABASE_PATH")
-    except RuntimeError:  # 无应用上下文（防御式兜底）：走 persistence 解析链
+        return current_app.config.get("DATABASE_URL")
+    except RuntimeError:  # 无应用上下文（防御式兜底）：交由 service 层 fail-fast 报错
         return None
 
 
 # 注意：provider_cli 是经 add_command 注册的普通 click.Group，其子命令不会像
 # app.cli.command 那样自动获得应用上下文，必须显式包 with_appcontext——否则
-# current_app 不可用，数据库路径会静默回退默认位置
+# current_app 不可用，数据库 DSN 缺失会由 service 层显式抛错
 @provider_cli.command("list", help="列出当前激活的 Provider 配置")
 @with_appcontext
 def provider_list() -> None:
     """列出激活配置行；无激活配置时输出既有空注册表骨架（契约兼容）。"""
     click.echo(REGISTRY_TABLE_HEADER)
-    summaries = load_active_summaries(_database_path())
+    summaries = load_active_summaries(_database_url())
     if not summaries:
         click.echo(f"Provider Registry（占位）：{REGISTRY_PLACEHOLDER_NOTE}")
         click.echo(REGISTRY_EMPTY_ROW)
@@ -64,7 +64,7 @@ def provider_list() -> None:
 @with_appcontext
 def provider_status() -> None:
     """输出激活 Provider 状态；未配置时保持既有"未配置"骨架（契约兼容）。"""
-    active = load_active_status(_database_path())
+    active = load_active_status(_database_url())
     if active is None:
         click.echo(f"Provider Status（占位）：{STATUS_OVERALL_UNCONFIGURED}")
         click.echo(STATUS_UNCONFIGURED_DETAIL)

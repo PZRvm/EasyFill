@@ -10,47 +10,46 @@
 
 import logging
 import threading
-from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.health.schema import HealthData
 from src.errors import CODE_HEALTH_CHECK_FAILED, EasyFillError
-from src.persistence.db import (
-    create_database_engine,
-    create_session_factory,
-    resolve_database_path,
-)
+from src.persistence.db import create_database_engine, create_session_factory
 
 # 对外固定脱敏文案：无路径、无异常原文，契约测试直接断言该值
 HEALTH_CHECK_FAILED_MESSAGE = "健康检查失败：服务依赖暂不可用，请稍后重试"
 
-# 探针失败的服务端日志：只记录异常类型名（异常原文可能含库文件路径，
-# 按"凭据与路径不进日志"的从严口径也不落入常规日志）
+# 探针失败的服务端日志：只记录异常类型名（异常原文可能含 DSN 密码段，
+# 按"凭据不进日志"的从严口径也不落入常规日志）
 _logger = logging.getLogger(__name__)
 
-# 进程级 session 工厂缓存：键为解析后的数据库路径字符串。
-# 健康检查可能被高频轮询，避免每次请求重建 engine；SQLite 路径在进程运行期
-# 不变，缓存只增不减；测试使用互不相同的临时路径，经 reset_probe_cache() 清理。
+# 进程级 session 工厂缓存：键为数据库 DSN 字符串。
+# 健康检查可能被高频轮询，避免每次请求重建 engine；DSN 在进程运行期不变，
+# 缓存只增不减；测试使用互不相同的 DSN，经 reset_probe_cache() 清理。
 _session_factory_cache: dict[str, sessionmaker[Session]] = {}
 _cache_lock = threading.Lock()
 
 
-def _session_factory_for(database_path: str | Path | None) -> sessionmaker[Session]:
-    """取指定数据库路径对应的会话工厂；缓存未命中时经 persistence 工厂创建。
+def _session_factory_for(database_url: str | None) -> sessionmaker[Session]:
+    """取指定数据库 DSN 对应的会话工厂；缓存未命中时经 persistence 工厂创建。
 
-    database_path 为空时回退 persistence/db.py 的解析链（显式传入 > 环境变量 >
-    默认值）；正常请求路径下 router 传入 app.config["DATABASE_PATH"]，
-    保证应用配置（TestConfig 强制临时库等语义）是唯一事实来源。
+    database_url 为空时显式抛错（诚实性原则：无本地文件库回退）；正常请求
+    路径下 router 传入 app.config["DATABASE_URL"]，保证应用配置
+    （TestConfig 强制测试 DSN 等语义）是唯一事实来源。
     """
-    resolved = Path(database_path) if database_path else resolve_database_path()
-    key = str(resolved)
+    if not database_url:
+        raise RuntimeError(
+            "数据库 DSN 未配置：请复制 backend/.env.example 为 .env 并设置 "
+            "EASYFILL_DATABASE_URL（mysql+pymysql://...），服务端无本地文件库回退"
+        )
+    key = database_url
     with _cache_lock:
         factory = _session_factory_cache.get(key)
         if factory is None:
-            # engine 创建统一委托 persistence/db.py（含父目录创建与外键 PRAGMA）
-            factory = create_session_factory(create_database_engine(resolved))
+            # engine 创建统一委托 persistence/db.py（连接池探活/回收）
+            factory = create_session_factory(create_database_engine(key))
             _session_factory_cache[key] = factory
     return factory
 
@@ -69,26 +68,26 @@ def reset_probe_cache() -> None:
         _session_factory_cache.clear()
 
 
-def check_health(database_path: str | Path | None = None) -> dict[str, object]:
+def check_health(database_url: str | None = None) -> dict[str, object]:
     """执行全部健康探针并返回成功载荷；任一失败抛 503 业务异常。
 
     载荷经 HealthData 模型构造后导出，保证与 schema.py 的形状/取值域单一来源。
     """
-    checks = {"database": _probe_database(database_path)}
+    checks = {"database": _probe_database(database_url)}
     # 全部探针通过才到达此处（失败在探针内直接抛 HEALTH_CHECK_FAILED）
     return HealthData.model_validate({"status": "ok", "checks": checks}).model_dump()
 
 
-def _probe_database(database_path: str | Path | None) -> str:
+def _probe_database(database_url: str | None) -> str:
     """数据库连通探针：经会话执行 SELECT 1，通过返回 "ok"，否则抛 503 业务异常。
 
     只验证连通性，不触碰业务表——空库（尚未执行 Alembic 迁移）同样视为健康。
-    捕获范围刻意放宽到 Exception，且 factory 获取必须在 try 内：engine 创建
-    （父目录不可写）、连接打开（路径非法/被占用）与语句执行（驱动错误）都属
-    "数据库不可达"语义，统一归一为同一错误码后由 app.py 错误处理器转为 503 信封。
+    捕获范围刻意放宽到 Exception，且 factory 获取必须在 try 内：DSN 未配置、
+    连接打开（实例不可达/凭据失效）与语句执行（驱动错误）都属"数据库不可达"
+    语义，统一归一为同一错误码后由 app.py 错误处理器转为 503 信封。
     """
     try:
-        factory = _session_factory_for(database_path)
+        factory = _session_factory_for(database_url)
         with factory() as session:
             session.execute(text("SELECT 1"))
     except Exception as error:

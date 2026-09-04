@@ -26,7 +26,6 @@ capacity_service、adaptation、providers、persistence 仓储），不反向修
 import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -181,13 +180,13 @@ class LangGraphGenerationRunner:
     def __init__(
         self,
         *,
-        database_path: str | Path,
+        database_url: str,
         config: BaseConfig | None = None,
         providers: Mapping[str, LLMProvider] | None = None,
         file_store: Any | None = None,
     ) -> None:
         """providers / file_store 为测试注入缝：默认经配置构建、按进程解析。"""
-        self._database_path = database_path
+        self._database_url = database_url
         self._config = config
         self._providers = providers
         self._file_store = file_store
@@ -254,7 +253,7 @@ class LangGraphGenerationRunner:
             return self._session_factory
         with self._init_lock:
             if self._session_factory is None:
-                self._engine = create_database_engine(self._database_path)
+                self._engine = create_database_engine(self._database_url)
                 self._session_factory = create_session_factory(self._engine)
                 self._registry = ProviderRegistry(
                     self._session_factory,
@@ -346,4 +345,4 @@ def _request_summary(
 
 def build_langgraph_generation_runner(config: BaseConfig) -> LangGraphGenerationRunner:
     """应用工厂入口：按应用配置构造 LangGraph 执行器（惰性连接，无启动副作用）。"""
-    return LangGraphGenerationRunner(database_path=config.DATABASE_PATH, config=config)
+    return LangGraphGenerationRunner(database_url=config.DATABASE_URL, config=config)

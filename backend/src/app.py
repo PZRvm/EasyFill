@@ -43,6 +43,10 @@ def create_app(config_object: BaseConfig | None = None) -> Flask:
     # 安全基线 fail-fast（步骤 8）：非开发配置未配置 SECRET_KEY 时直接拒绝启动，
     # 防止空密钥静默运行——Dev 放行以便本地开发，TestConfig 已显式注入测试密钥
     config.validate_secret_key()
+    # MySQL 迁移批次（2026-09-04）：数据库 DSN 缺失或形状非法时拒绝启动，
+    # Base/Dev 一致——服务端不再有任何本地文件库回退；DATABASE_URL 经
+    # from_object 注入 app.config，作为 router/service 层取 DSN 的唯一事实来源
+    config.validate_database_url()
     app = Flask(__name__)
     app.config.from_object(config)
     # 阶段 5 步骤 8：生成执行器注入 LangGraph 工作流实现（router 注入缝不变，

@@ -1,7 +1,7 @@
 """tasks 模块路由层：任务创建、文件上传、容量复核、生成、状态与取消六端点。
 
 分层约束（backend-structure §4）：router 只做路由、载荷/鉴权守卫与请求态
-解析（数据库路径、Provider 快照、request_id、GenerationRunner 注入缝），
+解析（数据库 DSN、Provider 快照、request_id、GenerationRunner 注入缝），
 业务编排全部委托 task_service；全部端点挂 ``require_auth``（缺失/过期
 Token → 401，由 auth 模块守卫）。
 
@@ -66,12 +66,12 @@ def _build_task_service() -> TaskService:
     经同一键替换注入）。
     """
     runner = current_app.config.get("TASKS_GENERATION_RUNNER")
-    return TaskService(session_factory_for(current_app.config.get("DATABASE_PATH")), runner=runner)
+    return TaskService(session_factory_for(current_app.config.get("DATABASE_URL")), runner=runner)
 
 
 def _provider_runtime() -> ProviderRuntime:
     """解析当前 Provider 运行时快照（Binding + 能力；无激活配置回退 Mock）。"""
-    return resolve_provider_runtime(current_app.config.get("DATABASE_PATH"))
+    return resolve_provider_runtime(current_app.config.get("DATABASE_URL"))
 
 
 def _extract_multipart_uploads() -> list[tuple[str, str, bytes]]:

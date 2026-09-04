@@ -222,7 +222,7 @@ def _capacity_capability_from(capabilities: ProviderCapabilities) -> CapacityCap
     )
 
 
-def resolve_provider_runtime(database_path: str | Path | None) -> ProviderRuntime:
+def resolve_provider_runtime(database_url: str | None) -> ProviderRuntime:
     """解析当前 Provider 运行时快照（每请求由 router 调用一次）。
 
     兜底口径（计划冻结）：无激活配置、或激活行能力未定稿（max_context/
@@ -230,7 +230,7 @@ def resolve_provider_runtime(database_path: str | Path | None) -> ProviderRuntim
     Mock 输出自明"演示口径"，不会冒充真实后端；Binding 与能力同源取自
     同一描述符，保证创建时固定的四元组与校验/精算能力一致。
     """
-    status = load_active_status(database_path)
+    status = load_active_status(database_url)
     # 能力定稿判定与 ProviderDescriptor.is_capability_finalized（providers/base.py）
     # 同语义：max_context/max_output 均为正数；ActiveProviderStatus.capabilities 是
     # ProviderCapabilities 载荷（无该方法），此处内联判定，勿再调用不存在的方法

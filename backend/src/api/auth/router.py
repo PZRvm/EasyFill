@@ -1,8 +1,8 @@
 """auth 模块路由层：注册/登录/登出端点与 require_auth 鉴权守卫。
 
 分层约束（backend-structure §4）：router 只做路由、载荷校验与鉴权守卫，
-业务编排全部委托本模块 service；数据库路径、JWT 密钥与有效期取应用配置
-（TestConfig 强制临时库与固定测试密钥），由 service 经 persistence 层消费。
+业务编排全部委托本模块 service；数据库 DSN、JWT 密钥与有效期取应用配置
+（TestConfig 强制测试 DSN 与固定测试密钥），由 service 经 persistence 层消费。
 
 require_auth 是阶段 5 后续模块（tasks 等）复用的唯一鉴权入口：
 - 解析 Authorization: Bearer <token>（缺失/格式非法 → AUTH_REQUIRED 401）；
@@ -51,7 +51,7 @@ def require_auth[View: Callable[..., Any]](view: View) -> View:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         token = _extract_bearer_token()
         user_id, token_id = resolve_access_token(
-            session_factory_for(current_app.config.get("DATABASE_PATH")),
+            session_factory_for(current_app.config.get("DATABASE_URL")),
             token,
             secret_key=str(current_app.config["SECRET_KEY"]),
         )
@@ -106,7 +106,7 @@ def register():
     """注册并签发首个会话：成功输出 TokenData 信封，重复登录名 400。"""
     data = _parse_json_body(RegisterData)
     payload = register_account(
-        session_factory_for(current_app.config.get("DATABASE_PATH")),
+        session_factory_for(current_app.config.get("DATABASE_URL")),
         login_name=data.login_name,
         password=data.password,
         secret_key=str(current_app.config["SECRET_KEY"]),
@@ -123,7 +123,7 @@ def login():
     """登录并签发会话：成功输出 TokenData 信封；失败统一文案 401。"""
     data = _parse_json_body(LoginData)
     payload = login_account(
-        session_factory_for(current_app.config.get("DATABASE_PATH")),
+        session_factory_for(current_app.config.get("DATABASE_URL")),
         login_name=data.login_name,
         password=data.password,
         secret_key=str(current_app.config["SECRET_KEY"]),
@@ -139,6 +139,6 @@ def login():
 def logout():
     """登出：撤销当前 token_id（幂等），成功输出 {"revoked": true} 信封。"""
     payload = logout_session(
-        session_factory_for(current_app.config.get("DATABASE_PATH")), g.token_id
+        session_factory_for(current_app.config.get("DATABASE_URL")), g.token_id
     )
     return jsonify(build_success_envelope(payload, g.request_id)), 200

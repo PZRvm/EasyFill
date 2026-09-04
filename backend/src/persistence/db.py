@@ -1,79 +1,36 @@
-"""SQLite engine/session 工厂与事务助手。
+"""MySQL engine/session 工厂与事务助手。
 
-- 服务端数据库固定 SQLite（阶段 3 裁决：单实例比赛部署零运维）；
-- 所有连接强制 `PRAGMA foreign_keys=ON`（SQLite 默认不 enforce 外键约束）；
-- `with_transaction` 是唯一提交点：仓储/服务层不得自行 commit；
-- 数据库路径解析优先级：显式传入（Alembic `-x db=`）> 环境变量
-  `EASYFILL_DATABASE_PATH` > 默认 `backend/data/easyfill-server.db`。
+- 服务端数据库固定 MySQL 8（2026-09-04 引擎切换裁决：SQLite 单写锁无法承受
+  并发写，比赛部署改用独立 MySQL 实例），连接经 mysql+pymysql:// DSN 建立，
+  DSN 由 src/config.py 的 EASYFILL_DATABASE_URL 提供（缺失即启动期 fail-fast）；
+- 连接治理：pool_pre_ping 在每次取连接前轻量探活（自动剔除被 MySQL 服务端
+  断开的失效连接），pool_recycle=1800 防止连接超过 wait_timeout 被服务端
+  单方面关闭后仍留在池中；
+- InnoDB 引擎原生 enforce 外键约束（无需 SQLite 时代的 PRAGMA foreign_keys=ON
+  每连接钩子），本模块不再有方言特例；
+- `with_transaction` 是唯一提交点：仓储/服务层不得自行 commit。
 """
 
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.config import BACKEND_ROOT, DEFAULT_DATABASE_PATH, BaseConfig
-
-# 数据库路径环境变量名（单一来源：src/config.py 冻结的契约名，与 backend/.env.example 一致）
-DATABASE_PATH_ENV = BaseConfig.DATABASE_PATH_ENV
-# 默认数据文件路径（单一来源：src/config.py；位于 backend/data/，该目录 gitignore 不入库）
+# 连接回收周期（秒）：低于常见 MySQL wait_timeout（默认 28800）即可，
+# 1800 在长驻进程与连接池健康之间取平衡
+_POOL_RECYCLE_SECONDS = 1800
 
 
-def backend_root() -> Path:
-    """backend 根目录，与执行时 cwd 无关（常量收敛自 src/config.py）。"""
-    return BACKEND_ROOT
+def create_database_engine(url: str) -> Engine:
+    """按 DSN 创建 MySQL engine：连接池开启探活与周期回收。
 
-
-def default_database_path() -> Path:
-    """默认数据库路径：backend/data/easyfill-server.db。"""
-    return Path(DEFAULT_DATABASE_PATH)
-
-
-def resolve_database_path(explicit: str | Path | None = None) -> Path:
-    """按优先级解析数据库文件路径：显式传入 > 环境变量 > 默认值。
-
-    环境变量为空字符串时视为未配置（.env.example 的空占位场景）。
-    只解析路径，不创建文件；父目录由 create_database_engine 负责。
+    url 必须是 mysql+pymysql:// 形状的完整 DSN（含库名与 charset 查询参数）；
+    DSN 的解析与 fail-fast 校验在 config 层完成，本函数不做形状二次校验，
+    也不得把 url 写入日志或异常信息（DSN 含密码段）。
     """
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(DATABASE_PATH_ENV, "").strip()
-    if from_env:
-        return Path(from_env)
-    return default_database_path()
-
-
-def create_database_engine(
-    database_path: str | Path,
-    *,
-    enable_foreign_keys: bool = True,
-) -> Engine:
-    """按路径创建 SQLite engine：确保父目录存在，默认打开外键约束。
-
-    enable_foreign_keys=False 供 Alembic 迁移连接使用：SQLite batch 模式
-    （建新表 → 拷数据 → drop 原表 → 改名）在 FK 开启时对被引用表做 DROP
-    会触发子表外键违例，迁移期间必须关闭（Alembic 官方 SQLite cookbook 约定）。
-    """
-    path = Path(database_path)
-    # 首次运行 data/ 目录可能不存在（gitignore），这里负责创建父目录
-    path.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(f"sqlite:///{path}")
-
-    if enable_foreign_keys:
-
-        @event.listens_for(engine, "connect")
-        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
-            # SQLite 外键 enforcement 是每连接开关，必须在新连接建立时显式打开，
-            # 否则外键约束（如 remote_task -> user_account）形同虚设
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.close()
-
-    return engine
+    return create_engine(url, pool_pre_ping=True, pool_recycle=_POOL_RECYCLE_SECONDS)
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:

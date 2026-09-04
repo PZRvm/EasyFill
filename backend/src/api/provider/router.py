@@ -19,10 +19,10 @@ provider_blueprint = Blueprint("provider", __name__)
 def get_provider_status_route():
     """Provider 状态：读 Registry 真实状态（经模块 service），统一信封输出。
 
-    数据库路径以应用配置为唯一事实来源（TestConfig 强制临时库等语义）；
+    数据库 DSN 以应用配置为唯一事实来源（TestConfig 强制测试 DSN 等语义）；
     激活配置行的 provider_id 决定载荷走骨架还是真实子集，见 service。
     """
-    data = get_provider_status(current_app.config.get("DATABASE_PATH"))
+    data = get_provider_status(current_app.config.get("DATABASE_URL"))
     # 用脱敏子集模型校验载荷形状（含取值域），保证信封 data 字段稳定可测
     ProviderStatusData.model_validate(data)
     return jsonify(build_success_envelope(data, g.request_id)), 200

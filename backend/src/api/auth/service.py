@@ -23,7 +23,6 @@ import time
 import uuid
 from collections import deque
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
@@ -39,11 +38,7 @@ from src.errors import (
     CODE_TOKEN_EXPIRED,
     EasyFillError,
 )
-from src.persistence.db import (
-    create_database_engine,
-    create_session_factory,
-    resolve_database_path,
-)
+from src.persistence.db import create_database_engine, create_session_factory
 from src.persistence.models import AuthSession, beijing_now
 from src.persistence.repositories import AuthSessionRepository, UserAccountRepository
 
@@ -81,24 +76,28 @@ def hash_password(password: str) -> str:
     return generate_password_hash(password, method=_PASSWORD_HASH_METHOD)
 
 
-# ---- 会话工厂缓存（与 api/health/service.py 同构：按解析后路径缓存 engine） ----
+# ---- 会话工厂缓存（与 api/health/service.py 同构：按 DSN 缓存 engine） --------
 _session_factory_cache: dict[str, sessionmaker[Session]] = {}
 _cache_lock = threading.Lock()
 
 
-def session_factory_for(database_path: str | Path | None) -> sessionmaker[Session]:
-    """取指定数据库路径的会话工厂；缓存未命中时经 persistence 工厂创建。
+def session_factory_for(database_url: str | None) -> sessionmaker[Session]:
+    """取指定数据库 DSN 的会话工厂；缓存未命中时经 persistence 工厂创建。
 
-    database_path 为空时回退 persistence/db.py 解析链；正常请求路径下由
-    router 传入 app.config["DATABASE_PATH"]，保证应用配置是唯一事实来源。
+    database_url 为空时显式抛错（诚实性原则：无本地文件库回退）；正常请求
+    路径下由 router 传入 app.config["DATABASE_URL"]，保证应用配置是唯一
+    事实来源。engine 创建统一委托 persistence/db.py（连接池探活/回收）。
     """
-    resolved = Path(database_path) if database_path else resolve_database_path()
-    key = str(resolved)
+    if not database_url:
+        raise RuntimeError(
+            "数据库 DSN 未配置：请复制 backend/.env.example 为 .env 并设置 "
+            "EASYFILL_DATABASE_URL（mysql+pymysql://...），服务端无本地文件库回退"
+        )
+    key = database_url
     with _cache_lock:
         factory = _session_factory_cache.get(key)
         if factory is None:
-            # engine 创建统一委托 persistence/db.py（含父目录创建与外键 PRAGMA）
-            factory = create_session_factory(create_database_engine(resolved))
+            factory = create_session_factory(create_database_engine(key))
             _session_factory_cache[key] = factory
     return factory
 
