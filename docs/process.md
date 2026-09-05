@@ -2,7 +2,7 @@
 
 > 更新日期：2026-09-06
 >
-> 当前阶段：阶段 5 已完成（2026-09-04）；独立批次「生成任务 SSE 流式改造」已完成（2026-09-06，多模态两批次之后、阶段 6 之前的链路形态升级：generate 改 202 触发 + 后台执行 + SSE 流式推送，前端进度页实时渲染）；下一步进入阶段 6 填表任务后端接入【3.10 重排】
+> 当前阶段：阶段 6 已完成（2026-09-06，填表任务后端接入：Form Schema 与直接上下文分析、四状态字段决策与来源引用，复用生成链路 SSE 管线）；下一步进入阶段 7 人工审核与 Excel 写入【3.6/3.10 重排】
 >
 > 软件名称：易填通
 
@@ -33,7 +33,7 @@ EasyFill 当前只做智能填表：
 | 阶段 3   | 后端骨架与整体数据库设计【3.4 变更】         | **已完成**（2026-09-02）；Flask 骨架 + 7 表迁移底座 + /api/health + ER 图 + 接口文档，101 后端测试全绿，审查 4 中 8 低全部处置 |
 | 阶段 4   | 数据库 v2 迁移与新增页面 Mock（双库 task_type/prompt/prompt_hash/markdown + 任务类型/提示词/重执行/韧性）【3.6/3.9 重排】 | **已完成**（2026-09-03）；客户端 002 + 服务端 Alembic 002 双库迁移（含迁移器外键窗口）、任务类型二选一与 PromptField、Markdown 结果页、重新执行编辑态（复用创建页 resume）、韧性三态 SourceFileRow 公共组件与三个新 IPC 通道，前端 457 / 后端 107 单测与 E2E 14 项（core-flow 11 + generation-flow 3）全绿 |
 | 阶段 5   | Flask 鉴权、文件适配、Provider 与生成任务（填表分析后移）【3.6/3.10 重排】 | **已完成**（2026-09-04）；鉴权+任务六端点+MarkItDown 适配+容量精算+Provider（Mock/百炼/School 占位）+LangGraph 生成工作流+前端真实链路（E2E 起真实 Flask），后端 446 / 前端 523 / E2E 14 全绿，Apifox 11 端点 + 3 场景 37 断言实跑全绿 |
-| 阶段 6   | 填表任务后端接入：Form Schema 与直接分析（生成链路已并入阶段 5）【3.6/3.10 重排】 | 未开始                                                          |
+| 阶段 6   | 填表任务后端接入：Form Schema 与直接分析（生成链路已并入阶段 5）【3.6/3.10 重排】 | **已完成**（2026-09-06）；双端契约冻结 + 客户端读表构建 Form Schema + analyze 202/SSE 决策推送 + 四状态校验器 + 前端 real 编排（决策写五表、恢复对账、诚实过渡），后端 641 / 前端 628 / E2E 20 全绿，Apifox 场景 8710607 实跑 0 失败，真实百炼场景1全量冒烟通过 |
 | 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | 未开始                                                          |
 | 阶段 8   | 校验、报告、历史与清理（原阶段 6）【3.6 重排】 | 未开始                                                          |
 | 阶段 9   | 双平台联调与比赛发布（原阶段 7）【3.6 重排】 | 未开始；已有旧 Mock E2E 和打包基础                              |
@@ -116,7 +116,9 @@ EasyFill 当前只做智能填表：
 
 服务端 MySQL 迁移批次已于 2026-09-04 验收完成（并入[阶段 5 计划](../notes/plans/20260903155919-阶段5鉴权文件适配与生成任务开发计划.md)第二部分）：PyMySQL 1.2.0 + `EASYFILL_DATABASE_URL` 唯一连接来源（fail-fast）；db.py DSN 化（pool_pre_ping/recycle，SQLite PRAGMA 特例移除）；Alembic 基线重置（0001 按 MySQL 口径首次发布：is_active 可空 + `(provider_id, is_active)` 唯一索引，downgrade 改 DROP TABLE 连带回收——MySQL 1553 陷阱）；测试基建全量切 MySQL（pytest 每用例建/删 `easyfill_test_<uuid>`，E2E 用 `easyfill_e2e_<ts>` 一次性库）；并发插入验收（8 线程 × 5 轮三表并发，零异常零丢失，连跑 3 次全绿）。回归：后端 453 / 前端 523 / E2E 14 / build 全绿，Apifox 3 场景 37 断言 0 失败，手工生成链路（注册→登录→创建→上传→容量→生成）在 MySQL 后端全通。**重要发现与处置**：用户 MySQL 实例中既存的 `easyfill` 库为原版项目遗留（alembic 0003、旧账号数据、schema 不同），本仓库不读写不删除，改用独立库 `easyfill_rebuild`（`CREATE DATABASE IF NOT EXISTS` 曾静默复用旧库名，场景首跑因 schema 不符暴露，未发生任何写入）。验收文档已并入 notes/accept/20260903155919-*（MySQL迁移前缀，5 份）。
 
-下一步进入[阶段 6：填表任务后端接入（直接分析与字段决策）](./steps/06-direct-context-analysis.md)。
+阶段 6 已于 2026-09-06 验收完成（[计划](../notes/plans/20260906022553-阶段6填表任务后端接入开发计划.md)、[需求](./steps/06-direct-context-analysis.md)）：**双端契约**——analyze 触发/受理/决策/流事件 DTO 与三错误码冻结（`analysis-output-v1`），`model_dump(exclude_none=True)` 序列化与前端 optional-非-nullable Zod 对齐；**客户端读表**——form-schema 模块（exceljs 读工作簿 → `form-schema-v1` 白名单声明，场景1合成目标表黄金夹具）；**后端分析链路**——`POST /api/tasks/{id}/analyze` 202 受理（声明复核不信任客户端自述）→ LangGraph 四节点（复用 SSE 事件总线，填表流无 delta）→ Mock 确定性四状态夹具 → 独立纯函数校验器（ANL-005/006、DEC-002/003/005 全量规则，31 用例矩阵）→ analyzed 检查点（阶段 7 resume 终点）+ `GET analysis_result` 断线续传恢复通道 + 重启遗留 analyzing 批量收口；**前端 real 编排**——prepare 填表远程登记（目标表在前整批上传）→ analyzeTask 真实触发 → done 决策写五表 → 风险处理/填写审核 → 确认诚实过渡（「Excel 写入将在阶段 7 接入」信息条，final_value 冻结不伪造写入）→ 重新执行新版本（改提示词 → 服务端 restart_version）；**实测修复四缺陷**——Confirmed 决策终值提升（finalValue）、client_task_id 安装隔离（迁移 003 app_meta）、Mock 占位值约束归一、百炼 JSON 模式三处（Schema 随提示下发、超长截断含 anyOf 分支、retryable 违规单次重采样）。质量：后端 641 / 前端 628 单测、E2E 20（core 11 + generation 6 + form-fill 3，真实 Flask 子进程）、typecheck/lint/build 全绿；Apifox：analyze 端点 + GET 扩展 + SSE 双流口径同步，场景《阶段6-填表分析链路》（8710607）真实百炼 23 断言 0 失败，既有场景回归 0 失败；真实百炼冒烟：场景1全量（目标表 + 7 来源含 4 图多模态）23.4s 达风险处理页，Confirmed 决策带行级来源定位、持有证书正确引用图片来源、证件号码保守 Missing（不伪造）、个人简介 Inferred；验收截图经视觉复核无敏感明文（见 notes/accept/20260906022553-*）。
+
+下一步进入[阶段 7：人工审核与 Excel 写入](./steps/07-human-review-excel-fill.md)。
 
 ## 6. 常用验证命令
 

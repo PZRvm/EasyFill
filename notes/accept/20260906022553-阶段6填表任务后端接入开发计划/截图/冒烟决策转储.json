@@ -1,0 +1,177 @@
+[
+  {
+    "label": "姓名*",
+    "status": "Confirmed",
+    "required": true,
+    "requiresReview": false,
+    "proposedChars": 3,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 6
+        }
+      }
+    ]
+  },
+  {
+    "label": "证件号码*（18位）",
+    "status": "Missing",
+    "required": true,
+    "requiresReview": true,
+    "proposedChars": null,
+    "alternativeCount": 0,
+    "sources": []
+  },
+  {
+    "label": "就读院校*",
+    "status": "Confirmed",
+    "required": true,
+    "requiresReview": false,
+    "proposedChars": 8,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 12
+        }
+      }
+    ]
+  },
+  {
+    "label": "证件类型",
+    "status": "Confirmed",
+    "required": false,
+    "requiresReview": false,
+    "proposedChars": 5,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 18
+        }
+      }
+    ]
+  },
+  {
+    "label": "专业*",
+    "status": "Confirmed",
+    "required": true,
+    "requiresReview": false,
+    "proposedChars": 4,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 14
+        }
+      }
+    ]
+  },
+  {
+    "label": "学历层次*",
+    "status": "Confirmed",
+    "required": true,
+    "requiresReview": false,
+    "proposedChars": 2,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 13
+        }
+      }
+    ]
+  },
+  {
+    "label": "学制",
+    "status": "Confirmed",
+    "required": false,
+    "requiresReview": false,
+    "proposedChars": 2,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "教育部学籍在线验证报告_庞泽锐.pdf",
+        "location": {
+          "lineStart": 15
+        }
+      }
+    ]
+  },
+  {
+    "label": "联系电话（≤11位）",
+    "status": "Confirmed",
+    "required": false,
+    "requiresReview": false,
+    "proposedChars": 11,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "附件简历-庞泽锐_副本.pdf",
+        "location": {
+          "lineStart": 12
+        }
+      }
+    ]
+  },
+  {
+    "label": "竞赛获奖情况",
+    "status": "Confirmed",
+    "required": false,
+    "requiresReview": true,
+    "proposedChars": 44,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "附件简历-庞泽锐_副本.pdf",
+        "location": {
+          "lineStart": 44
+        }
+      }
+    ]
+  },
+  {
+    "label": "持有证书",
+    "status": "Confirmed",
+    "required": false,
+    "requiresReview": false,
+    "proposedChars": 32,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "附件简历-庞泽锐_副本.pdf",
+        "location": {
+          "lineStart": 50
+        }
+      },
+      {
+        "fileName": "华为开发者学堂专业证书.png",
+        "location": {
+          "lineStart": 1
+        }
+      }
+    ]
+  },
+  {
+    "label": "个人简介（≤300字）",
+    "status": "Inferred",
+    "required": false,
+    "requiresReview": true,
+    "proposedChars": 78,
+    "alternativeCount": 0,
+    "sources": [
+      {
+        "fileName": "附件简历-庞泽锐_副本.pdf",
+        "location": {
+          "lineStart": 60
+        }
+      }
+    ]
+  }
+]
