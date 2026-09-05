@@ -1,4 +1,4 @@
-"""任务模块业务编排：状态机、任务文件暂存、生成执行器协议与五端点编排。
+"""任务模块业务编排：状态机、任务文件暂存、生成/分析执行器协议与端点编排。
 
 分层与安全约定（backend-structure §4 / 计划 §2.3 数据原则）：
 - 本模块不 import Flask：请求态（数据库工厂、能力快照、request_id）全部由
@@ -16,8 +16,13 @@
   后台线程运行；产物 Markdown 经 SSE done 事件携带（与旧同步响应
   GenerationResultData 同构），服务端不留档；
 - 容量精算（capacity-check 端点）已按产品决策移除（2026-09：1M 上下文
-  模型下容量门禁不再有意义，图片类材料也无法估算），files_received 后
-  直接进入 generate。
+  模型下容量门禁不再有意义，图片类材料无法估算），files_received 后
+  直接进入 generate；
+- 填表分析触发（阶段 6 步骤 4）：analyze 受理段与 generate 同模式——
+  类型/状态机/声明/prompt 指纹四重校验通过后置 analyzing 并返回 202；
+  后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 analysis_runner
+  组装执行体提交 generation_execution），本波次任务停留在 analyzing
+  是计划内过渡态。
 """
 
 import hashlib
@@ -43,8 +48,14 @@ from src.agent.providers.base import ProviderCapabilities
 from src.agent.providers.mock import MockProvider
 from src.agent.providers.registry import ProviderBinding
 from src.api.provider.service import load_active_status
+from src.api.tasks.schema.analysis import (
+    ANALYSIS_OUTPUT_SCHEMA_VERSION,
+    AnalysisResultData,
+    FormSchemaData,
+    SourceDeclaration,
+)
 from src.api.tasks.schema.generation import GenerationArtifactMeta
-from src.api.tasks.schema.task_io import TASK_TYPE_GENERATE
+from src.api.tasks.schema.task_io import TASK_TYPE_FORM_FILL, TASK_TYPE_GENERATE
 from src.api.tasks.service.generation_execution import (
     GenerationEventBus,
     GenerationExecutionService,
@@ -55,9 +66,12 @@ from src.errors import (
     CODE_FILE_UNREADABLE,
     CODE_FILE_UNSUPPORTED,
     CODE_FORBIDDEN,
+    CODE_FORM_SCHEMA_INVALID,
     CODE_INTERNAL_ERROR,
     CODE_INVALID_REQUEST,
     CODE_PROVIDER_INVALID_OUTPUT,
+    CODE_SOURCE_FILE_REQUIRED,
+    CODE_TARGET_FILE_REQUIRED,
     CODE_TASK_INVALID_STATE,
     CODE_TASK_NOT_FOUND,
     INTERNAL_ERROR_MESSAGE,
@@ -83,15 +97,27 @@ EMPTY_FILE_MESSAGE = "来源文件无法读取：文件为空"
 GENERATION_OUTPUT_INVALID_MESSAGE = "生成产物为空或元数据不一致"
 GENERATE_FOR_FORM_FILL_MESSAGE = "生成端点只服务生成任务（task_type=generate）"
 
+# 填表分析链路的对外固定脱敏文案（阶段 6 步骤 4 启用；契约测试断言的稳定值，
+# 不含提示词原文、文件内容与任何路径）
+ANALYZE_FOR_GENERATE_MESSAGE = "分析端点只服务填表任务（task_type=form_fill）"
+FORM_SCHEMA_UNSUPPORTED_VERSION_MESSAGE = "表单声明版本不受支持，请升级客户端后重试"
+TARGET_NOT_FOUND_MESSAGE = "目标表未在本批上传文件中找到"
+TARGET_NOT_XLSX_MESSAGE = "目标表必须是 .xlsx 工作簿文件"
+TARGET_NAME_AMBIGUOUS_MESSAGE = "目标表文件名在本批上传中出现多次，请调整文件名后重新上传"
+SOURCES_MISMATCH_MESSAGE = "来源文件声明与上传文件不一致，请核对后重试"
+
 
 # ============================================================================
-# 状态机：纯函数转移表（阶段 5 步骤 4 冻结子集）
+# 状态机：纯函数转移表（阶段 5 步骤 4 冻结子集；阶段 6 步骤 4 扩展填表分支）
 # ============================================================================
 
-# 状态值域（remote_task.status 列；初始 created，终态 completed/failed/cancelled）
+# 状态值域（remote_task.status 列；初始 created，终态 completed/failed/cancelled；
+# analyzing/analyzed 为阶段 6 填表分支：analyzed 是非终态暂停点，阶段 7 resume 消费）
 STATUS_CREATED = "created"
 STATUS_FILES_RECEIVED = "files_received"
 STATUS_GENERATING = "generating"
+STATUS_ANALYZING = "analyzing"
+STATUS_ANALYZED = "analyzed"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
@@ -101,6 +127,8 @@ TASK_STATUSES: frozenset[str] = frozenset(
         STATUS_CREATED,
         STATUS_FILES_RECEIVED,
         STATUS_GENERATING,
+        STATUS_ANALYZING,
+        STATUS_ANALYZED,
         STATUS_COMPLETED,
         STATUS_FAILED,
         STATUS_CANCELLED,
@@ -108,8 +136,10 @@ TASK_STATUSES: frozenset[str] = frozenset(
 )
 
 # 转移表（方向冻结）：
-# - 主链：created → files_received → generating → completed/failed（容量复核
+# - 生成主链：created → files_received → generating → completed/failed（容量复核
 #   已按产品决策移除，2026-09：上传完成即允许直接生成）；
+# - 填表分支（阶段 6 步骤 4）：files_received → analyzing → analyzed|failed，
+#   analyzed 为非终态暂停点（仅允许取消；阶段 7 resume 的出口届时再建边）；
 # - files_received → files_received：允许整批重传（客户端调整材料后重试的
 #   自环边）；
 # - completed 为纯终态（取消/任何前进均拒绝）；failed 仅允许取消（重跑经创建
@@ -117,8 +147,12 @@ TASK_STATUSES: frozenset[str] = frozenset(
 # - cancelled 终态：重复取消幂等成功（不经转移表，由 ensure_cancel_transition 处理）。
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_CREATED: frozenset({STATUS_FILES_RECEIVED, STATUS_CANCELLED}),
-    STATUS_FILES_RECEIVED: frozenset({STATUS_GENERATING, STATUS_FILES_RECEIVED, STATUS_CANCELLED}),
+    STATUS_FILES_RECEIVED: frozenset(
+        {STATUS_GENERATING, STATUS_ANALYZING, STATUS_FILES_RECEIVED, STATUS_CANCELLED}
+    ),
     STATUS_GENERATING: frozenset({STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED}),
+    STATUS_ANALYZING: frozenset({STATUS_ANALYZED, STATUS_FAILED, STATUS_CANCELLED}),
+    STATUS_ANALYZED: frozenset({STATUS_CANCELLED}),
     STATUS_COMPLETED: frozenset(),
     STATUS_FAILED: frozenset({STATUS_CANCELLED}),
     STATUS_CANCELLED: frozenset(),
@@ -543,6 +577,130 @@ def build_default_generation_runner() -> GenerationRunner:
 
 
 # ============================================================================
+# AnalysisRunner 协议：填表分析执行器注入面（阶段 6 步骤 8 以填表工作流实现）
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class AnalysisContext:
+    """填表分析执行上下文（AnalysisRunner 的输入契约，步骤 8 消费）。
+
+    安全口径与 GenerationContext 同源：prompt 为提示词原文（填表选填，空串
+    表示未携带），只存在于请求处理栈内存并随本上下文传递给执行器，执行器
+    契约禁止将其写入任何日志/检查点/持久层；form_schema 为客户端构建、经
+    router 层 Pydantic（AnalyzeTriggerData）复核的写入白名单快照（服务端
+    不再重复模型层校验）；declared_sources 为受理时通过暂存一一对应校验的
+    来源声明（source_id ↔ file_name）。
+    """
+
+    task_id: str
+    task_type: str
+    analysis_version: int
+    prompt: str
+    provider_binding: dict[str, str]
+    request_id: str
+    form_schema: FormSchemaData
+    target_file_name: str
+    declared_sources: tuple[SourceDeclaration, ...]
+
+
+@dataclass(frozen=True)
+class AnalysisOutput:
+    """填表分析执行结果（AnalysisRunner 的输出契约，步骤 8 消费）。
+
+    result 为经结构化输出校验器的字段决策载荷（AnalysisResultData 同构）；
+    由步骤 8 的执行段经产物复核后随 SSE done 事件携带（填表流不发布 delta）。
+    """
+
+    result: AnalysisResultData
+
+
+@runtime_checkable
+class AnalysisRunner(Protocol):
+    """填表分析执行器协议：输入分析上下文与适配产物，输出字段决策。
+
+    阶段 6 步骤 4 只冻结协议与注入缝（router 经应用配置
+    ``TASKS_ANALYSIS_RUNNER`` 注入，与生成的 ``TASKS_GENERATION_RUNNER``
+    同模式）；步骤 8 以填表工作流实现替换（verify → adapt →
+    analyze_direct_context → validate）。失败语义与 GenerationRunner 一致：
+    抛 EasyFillError（PROVIDER_TIMEOUT/PROVIDER_INVALID_OUTPUT 等），服务层
+    负责把任务转入 failed 并透传错误。
+    """
+
+    def run(
+        self, context: AnalysisContext, adapted_files: Sequence[AdaptedFile]
+    ) -> AnalysisOutput: ...
+
+
+# ---- 填表声明校验（纯函数；错误只含净化文件名，无正文无路径） ------------------
+
+# xlsx 的规范 MIME（目标表类型判定；与 markitdown_adapter 支持集同源，此处
+# 不 import 私有常量 _XLSX_MIME_TYPE，避免跨模块耦合内部命名）
+TARGET_XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _is_xlsx_declaration(file_name: str, mime_type: str) -> bool:
+    """目标表类型判定：扩展名 .xlsx 且规范 MIME 为 xlsx（双口径都须满足）。"""
+    normalized_mime = normalize_mime_type(mime_type)
+    return file_name.lower().endswith(".xlsx") and normalized_mime == TARGET_XLSX_MIME_TYPE
+
+
+def _ensure_sources_match_staging(
+    sources: Sequence[SourceDeclaration],
+    staged: Sequence[StoredTaskFile],
+    target_file_name: str,
+) -> None:
+    """来源声明与暂存一一对应校验（受理侧守卫，不信任客户端自述）。
+
+    口径（阶段 6 计划 §5 步骤 4 冻结）：暂存无角色区分，analyze 以 file_name
+    声明来源；声明的每个 file_name 必须存在于"暂存减目标表"，且"暂存减
+    目标表"的全部文件都必须被声明（多、少、声明内重名均 400
+    SOURCE_FILE_REQUIRED，details 携带净化文件名列表）。
+    """
+    declared_names = [source.file_name for source in sources]
+    staged_source_names = [
+        stored.file_name for stored in staged if stored.file_name != target_file_name
+    ]
+    if len(declared_names) != len(set(declared_names)):
+        raise EasyFillError(
+            CODE_SOURCE_FILE_REQUIRED,
+            SOURCES_MISMATCH_MESSAGE,
+            status_code=400,
+            retryable=False,
+            details={
+                "reason": "duplicate_source_file_name",
+                "file_names": [sanitize_file_name(name) for name in declared_names],
+            },
+        )
+    staged_set = set(staged_source_names)
+    missing = [name for name in declared_names if name not in staged_set]
+    if missing:
+        raise EasyFillError(
+            CODE_SOURCE_FILE_REQUIRED,
+            SOURCES_MISMATCH_MESSAGE,
+            status_code=400,
+            retryable=False,
+            details={
+                "reason": "declared_source_not_found",
+                "missing": [sanitize_file_name(name) for name in missing],
+            },
+        )
+    declared_set = set(declared_names)
+    undeclared = [name for name in staged_source_names if name not in declared_set]
+    if undeclared:
+        raise EasyFillError(
+            CODE_SOURCE_FILE_REQUIRED,
+            SOURCES_MISMATCH_MESSAGE,
+            status_code=400,
+            retryable=False,
+            details={
+                "reason": "undeclared_staged_files",
+                "unexpected": [sanitize_file_name(name) for name in undeclared],
+            },
+        )
+
+
+# ============================================================================
 # 上传整批校验（能力声明对照 + 服务端累计大小防线）
 # ============================================================================
 
@@ -649,7 +807,7 @@ def validate_upload_batch(
 
 
 class TaskService:
-    """任务模块编排服务：创建/上传/生成/状态/取消，全部经状态机推进。
+    """任务模块编排服务：创建/上传/生成/分析/状态/取消，全部经状态机推进。
 
     依赖注入（可脱离 Flask 单测）：
     - session_factory：持久层会话工厂（router 从应用配置解析）；
@@ -657,7 +815,10 @@ class TaskService:
     - runner：GenerationRunner（None → 执行段惰性取默认 Mock 执行器）；
     - execution：进程级 GenerationExecutionService（router 从 app.extensions
       注入——TaskService 每请求构造，执行器表/总线表必须进程级单例；trigger
-      同步段触达执行服务前会显式校验非空，防"每请求各建一套"的静默退化）。
+      同步段触达执行服务前会显式校验非空，防"每请求各建一套"的静默退化）；
+    - analysis_runner：AnalysisRunner（阶段 6 步骤 4 的注入缝，router 经应用
+      配置 ``TASKS_ANALYSIS_RUNNER`` 注入；步骤 8 的执行段消费它组装执行体，
+      本波次 trigger_analysis 只受理不执行，该依赖仅保留构造位）。
     """
 
     def __init__(
@@ -667,11 +828,13 @@ class TaskService:
         file_store: TaskFileStore | None = None,
         runner: GenerationRunner | None = None,
         execution: GenerationExecutionService | None = None,
+        analysis_runner: AnalysisRunner | None = None,
     ) -> None:
         self._tasks = RemoteTaskRepository(session_factory)
         self._file_store = file_store if file_store is not None else get_task_file_store()
         self._runner = runner
         self._execution = execution
+        self._analysis_runner = analysis_runner
 
     # ---- 创建（含幂等与重跑版本语义） ---------------------------------------
 
@@ -973,6 +1136,143 @@ class TaskService:
             }
         }
 
+    # ---- 填表分析触发（202 受理，阶段 6 步骤 4） ------------------------------
+
+    def trigger_analysis(
+        self,
+        user_id: str,
+        task_id: str,
+        *,
+        form_schema: FormSchemaData,
+        target_file_name: str,
+        sources: Sequence[SourceDeclaration],
+        prompt: str | None,
+        request_id: str,
+        output_schema_version: str,
+    ) -> dict[str, Any]:
+        """触发填表分析：守卫链校验 → 置 analyzing → 返回 202 受理载荷。
+
+        校验链（阶段 6 步骤 4 冻结顺序，任一失败任务保持 files_received 原状）：
+        - 任务类型守卫：仅服务 task_type=form_fill（generate → 409）；
+        - 幂等受理：任务已在 analyzing 且执行器确实在跑 → 直接返回同一 202
+          载荷（与 generate 的既有时序一致）；
+        - 状态机校验：files_received 前置（created/analyzing/终态一律 409）；
+        - 声明校验：output_schema_version 一致（FORM_SCHEMA_INVALID）、目标表
+          在暂存唯一匹配且为 .xlsx、来源声明与"暂存减目标表"一一对应——
+          错误只含净化文件名，无正文无路径；form_schema 的结构校验（字段数
+          ≤500、字段 ID/source_id 唯一、目标不在来源中）已由 router 层
+          Pydantic（AnalyzeTriggerData）复核，此处不再重复；
+        - prompt 指纹比对：填表选填——任务未存指纹且请求未携带则放行，其余
+          不一致一律 400（复用 generate 的归一与哈希口径）。
+
+        后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 analysis_runner
+        组装执行体提交 generation_execution）：本步骤置 analyzing 后直接返回
+        202，任务停留在 analyzing 是计划内的过渡态。
+        """
+        task = self._owned_task(task_id, user_id)
+        if task.task_type != TASK_TYPE_FORM_FILL:
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                ANALYZE_FOR_GENERATE_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={"current_status": task.status, "task_type": task.task_type},
+            )
+
+        # 幂等受理（与 generate 同口径）：analyzing 且执行器在跑 → 同一 202 载荷。
+        # analyzing 但执行器不在跑（如进程重启遗留）不在此列，落到下方状态机
+        # analyzing→analyzing 非法迁移按 409 拒绝（重启恢复随步骤 8 落地）。
+        if (
+            task.status == STATUS_ANALYZING
+            and self._execution is not None
+            and self._execution.is_running(task_id)
+        ):
+            return _analysis_accepted_payload(task)
+
+        ensure_transition(task.status, STATUS_ANALYZING)
+
+        # 声明校验 a：模型输出 Schema 版本须与服务端冻结值一致（否则受理即拒，
+        # 防止客户端按过期契约解读决策载荷）
+        if output_schema_version != ANALYSIS_OUTPUT_SCHEMA_VERSION:
+            raise EasyFillError(
+                CODE_FORM_SCHEMA_INVALID,
+                FORM_SCHEMA_UNSUPPORTED_VERSION_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={"reason": "unsupported_output_schema"},
+            )
+
+        # 声明校验 b：目标表在暂存中唯一匹配且为 .xlsx（0 份缺失 / ≥2 份重名
+        # / 类型不符分别归因，details 只携带净化文件名）
+        staged = self._file_store.load(task_id)
+        target_matches = [stored for stored in staged if stored.file_name == target_file_name]
+        if not target_matches:
+            raise EasyFillError(
+                CODE_TARGET_FILE_REQUIRED,
+                TARGET_NOT_FOUND_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={
+                    "reason": "target_not_found",
+                    "target_file_name": sanitize_file_name(target_file_name),
+                },
+            )
+        if len(target_matches) > 1:
+            raise EasyFillError(
+                CODE_INVALID_REQUEST,
+                TARGET_NAME_AMBIGUOUS_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={
+                    "reason": "target_name_ambiguous",
+                    "target_file_name": sanitize_file_name(target_file_name),
+                },
+            )
+        target_file = target_matches[0]
+        if not _is_xlsx_declaration(target_file.file_name, target_file.mime_type):
+            raise EasyFillError(
+                CODE_TARGET_FILE_REQUIRED,
+                TARGET_NOT_XLSX_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={
+                    "reason": "target_not_xlsx",
+                    "target_file_name": sanitize_file_name(target_file.file_name),
+                },
+            )
+
+        # 声明校验 c：来源声明与暂存（除目标表外）一一对应
+        _ensure_sources_match_staging(sources, staged, target_file.file_name)
+
+        # prompt 指纹比对：填表选填——任务未携带提示词（prompt_hash 为 None）且
+        # 请求归一后为空 → 放行；其余任何不一致（含"任务无指纹但请求携带"）→ 400
+        normalized_prompt = _normalized_prompt(prompt)
+        if task.prompt_hash is None:
+            if normalized_prompt:
+                raise EasyFillError(
+                    CODE_INVALID_REQUEST,
+                    PROMPT_MISMATCH_MESSAGE,
+                    status_code=400,
+                    retryable=False,
+                    details={"reason": "prompt_mismatch"},
+                )
+        elif hash_prompt(normalized_prompt) != task.prompt_hash:
+            raise EasyFillError(
+                CODE_INVALID_REQUEST,
+                PROMPT_MISMATCH_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={"reason": "prompt_mismatch"},
+            )
+
+        # 全部校验通过才落状态：任一失败任务保持原状（受理原子语义）
+        self._tasks.update_status(task_id, status=STATUS_ANALYZING, error_code=None)
+
+        # 后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 self._analysis_runner
+        # 组装 AnalysisContext 并提交 generation_execution）：本步骤受理后任务
+        # 停留在 analyzing 是计划内过渡态，此处不调用 execution.submit。
+        return _analysis_accepted_payload(task)
+
     # ---- 状态查询 / 取消 ----------------------------------------------------
 
     def get_status(self, user_id: str, task_id: str) -> dict[str, Any]:
@@ -1051,6 +1351,21 @@ def _accepted_payload(task: RemoteTask) -> dict[str, Any]:
     return {
         "task_id": task.id,
         "status": STATUS_GENERATING,
+        "stream_path": f"/api/tasks/{task.id}/events",
+        "analysis_version": task.analysis_version,
+    }
+
+
+def _analysis_accepted_payload(task: RemoteTask) -> dict[str, Any]:
+    """POST /api/tasks/{id}/analyze 的 202 受理载荷（AnalysisAcceptedData 同构）。
+
+    只表示"分析已受理"：字段决策改由 stream_path 指向的 SSE 端点以 done 事件
+    携带（阶段 6 冻结契约；填表流不发布 delta）。幂等命中与首次受理共用本
+    载荷构造，保证重复触发返回的 202 完全一致。
+    """
+    return {
+        "task_id": task.id,
+        "status": STATUS_ANALYZING,
         "stream_path": f"/api/tasks/{task.id}/events",
         "analysis_version": task.analysis_version,
     }

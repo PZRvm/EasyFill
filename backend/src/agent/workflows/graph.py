@@ -47,6 +47,7 @@ from src.agent.workflows.nodes.verify_task_files import build_verify_task_files_
 from src.agent.workflows.state import (
     GENERATION_NODE_ORDER,
     NODE_ADAPT_SOURCE_FILES,
+    NODE_ANALYZE_DIRECT_CONTEXT,
     NODE_GENERATE_OUTPUT,
     NODE_VALIDATE_MODEL_OUTPUT,
     NODE_VERIFY_TASK_FILES,
@@ -77,12 +78,15 @@ _CHECKPOINT_FAILED_PREFIX = "failed@"
 _CHECKPOINT_CANCELLED_PREFIX = "cancelled@"
 
 # 节点名 → status 事件 phase（SSE 流式改造批次步骤 4）：与冻结契约
-# GenerationStreamPhase 的四节点枚举一一对应；映射表之外的名字不发布——
+# GenerationStreamPhase 的枚举一一对应；映射表之外的名字不发布——
 # 不伪造节点事实（进度不撒谎），总线侧按冻结模型 fail-fast 复核载荷。
+# 【阶段 6】表覆盖生成与填表两分支的全部节点（两分支共用节点 1/2/4，
+# 模型调用节点分叉：generate_output 仅生成流、analyze_output 仅填表流）。
 _NODE_STATUS_PHASES: dict[str, str] = {
     NODE_VERIFY_TASK_FILES: "verify_files",
     NODE_ADAPT_SOURCE_FILES: "adapt_inputs",
     NODE_GENERATE_OUTPUT: "generate_output",
+    NODE_ANALYZE_DIRECT_CONTEXT: "analyze_output",
     NODE_VALIDATE_MODEL_OUTPUT: "validate",
 }
 

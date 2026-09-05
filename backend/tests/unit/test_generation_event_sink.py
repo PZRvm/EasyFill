@@ -146,8 +146,13 @@ def test_bad_sink_does_not_block_node_execution(caplog):
 
 
 def test_node_phase_mapping_matches_frozen_contract():
-    """映射完备性：四节点全覆盖、phase 值与冻结契约 GenerationStreamPhase 一致。"""
-    assert set(_NODE_STATUS_PHASES) == set(GENERATION_NODE_ORDER)
+    """映射完备性：生成节点全覆盖、phase 值与冻结契约 GenerationStreamPhase 一致。
+
+    【阶段 6】phase 枚举扩入 analyze_output（填表分析节点），映射表改为覆盖
+    生成与填表两分支的全部节点——生成节点序是映射键的子集（两分支共用节点
+    1/2/4，模型调用节点分叉），值集与冻结枚举仍逐一相等。
+    """
+    assert set(GENERATION_NODE_ORDER) <= set(_NODE_STATUS_PHASES)
     # Literal 取值域经 typing.get_args 提取（冻结契约的单一事实源）
     from typing import get_args
 

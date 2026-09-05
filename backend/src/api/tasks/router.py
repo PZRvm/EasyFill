@@ -1,9 +1,9 @@
-"""tasks 模块路由层：任务创建、文件上传、生成触发、SSE 事件流、状态与取消。
+"""tasks 模块路由层：任务创建、文件上传、生成/分析触发、SSE 事件流、状态与取消。
 
 分层约束（backend-structure §4）：router 只做路由、载荷/鉴权守卫与请求态
-解析（数据库 DSN、Provider 快照、request_id、GenerationRunner 注入缝），
-业务编排全部委托 task_service；全部端点挂 ``require_auth``（缺失/过期
-Token → 401，由 auth 模块守卫）。
+解析（数据库 DSN、Provider 快照、request_id、GenerationRunner/
+AnalysisRunner 注入缝），业务编排全部委托 task_service；全部端点挂
+``require_auth``（缺失/过期 Token → 401，由 auth 模块守卫）。
 
 请求体解析使用固定脱敏文案：pydantic 校验错误会回显输入原值，而任务
 请求体携带提示词原文——绝不能让原文出现在错误响应里。
@@ -22,6 +22,7 @@ from pydantic import BaseModel, ValidationError
 
 from src.api.auth import require_auth
 from src.api.auth.service import session_factory_for
+from src.api.tasks.schema.analysis import AnalysisAcceptedData, AnalyzeTriggerData
 from src.api.tasks.schema.generation import GenerateTriggerData, GenerationAcceptedData
 from src.api.tasks.schema.task_io import (
     FilesUploadedData,
@@ -75,19 +76,22 @@ def _parse_json_body[M: BaseModel](model: type[M]) -> M:
 def _build_task_service() -> TaskService:
     """按请求组装 TaskService：会话工厂走应用配置，执行器支持应用级注入缝。
 
-    - ``TASKS_GENERATION_RUNNER`` 应用配置键是测试/后续步骤的注入点：
-      未配置时 generate 惰性使用默认 Mock 执行器（步骤 8 以 LangGraph 实现
-      经同一键替换注入）；
+    - ``TASKS_GENERATION_RUNNER`` / ``TASKS_ANALYSIS_RUNNER`` 应用配置键是
+      测试/后续步骤的注入点：未配置时 generate 惰性使用默认 Mock 执行器
+      （步骤 8 以 LangGraph 实现经同一键替换注入），analyze 在阶段 6 步骤 4
+      只受理不执行（步骤 8 消费注入的 AnalysisRunner 组装执行体）；
     - 生成执行服务取 app.extensions 的进程级单例（create_app 创建，SSE 流式
       改造批次步骤 2）：TaskService 每请求构造，执行器表/总线表必须进程级
       共享，幂等受理才有单一事实源。
     """
     runner = current_app.config.get("TASKS_GENERATION_RUNNER")
+    analysis_runner = current_app.config.get("TASKS_ANALYSIS_RUNNER")
     execution = current_app.extensions.get(GENERATION_EXECUTION_EXTENSION_KEY)
     return TaskService(
         session_factory_for(current_app.config.get("DATABASE_URL")),
         runner=runner,
         execution=execution,
+        analysis_runner=analysis_runner,
     )
 
 
@@ -167,6 +171,34 @@ def trigger_task_generation(task_id: str):
         g.user_id, task_id, prompt=data.prompt, request_id=g.request_id
     )
     GenerationAcceptedData.model_validate(payload)
+    return _json_ok(payload, status=202)
+
+
+@tasks_blueprint.post("/tasks/<task_id>/analyze")
+@require_auth
+def trigger_task_analysis(task_id: str):
+    """触发填表分析（202 受理，阶段 6 步骤 4）：仅 form_fill 任务。
+
+    请求体经 AnalyzeTriggerData 复核（form_schema 结构、来源声明、目标互斥
+    等模型层规则）；service 完成状态机/声明/prompt 指纹校验后置 analyzing。
+    后台执行段与 SSE 事件在阶段 6 步骤 8 落地，本波次受理后任务停留在
+    analyzing（计划内过渡态）；受理载荷为 AnalysisAcceptedData（stream_path
+    指向 SSE 事件流端点），字段决策届时改由 done 事件携带。请求体含提示词
+    原文，pydantic 校验失败沿用固定脱敏文案（INVALID_TASK_REQUEST_MESSAGE），
+    不回显任何提交值。
+    """
+    data = _parse_json_body(AnalyzeTriggerData)
+    payload = _build_task_service().trigger_analysis(
+        g.user_id,
+        task_id,
+        form_schema=data.form_schema,
+        target_file_name=data.target_file_name,
+        sources=data.sources,
+        prompt=data.prompt,
+        request_id=g.request_id,
+        output_schema_version=data.output_schema_version,
+    )
+    AnalysisAcceptedData.model_validate(payload)
     return _json_ok(payload, status=202)
 
 

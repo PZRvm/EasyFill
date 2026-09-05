@@ -1,14 +1,23 @@
-"""确定性 Mock Provider：生成语义复刻前端 analysis-mock-engine 的口径。
+"""确定性 Mock Provider：生成 / 填表分析双语义的本地无网络适配器。
 
-职责（阶段 5 计划步骤 7）：
+生成语义复刻前端 analysis-mock-engine 的口径；填表分析语义为阶段 6 步骤 6
+新增（载荷含 ``form_schema`` 键即走分析分支，Mock 只读不改载荷）。
+
+职责（阶段 5 计划步骤 7 + 阶段 6 计划步骤 6）：
 - ``structured_generate`` 对生成任务输出确定性 Markdown——回显"排序后的来源
   清单 + 任务提示词 + 分析版本号"三要素，同输入必同输出（不掺随机数、不读时钟）；
 - ``structured_generate_stream``（SSE 流式改造批次 2026-09-05）把同一份确定性
   Markdown 按行切块逐块 yield delta、末块 yield final——累积全文与非流式基线
   逐字符一致；块间延时默认 0（E2E 稳定），测试可经构造参数注入观察真·流式；
+- 填表分析分支（阶段 6 步骤 6）：payload 含 ``form_schema`` 键时按其 fields
+  声明顺序产出确定性四状态决策夹具（首个必填 Confirmed / 第二字段 Conflict
+  双候选 / 第三字段 Missing / generative 字段 Inferred / 其余 Confirmed），
+  来源引用回填声明 ``sources`` 的真实 source_id/file_name，location 按来源
+  扩展名给五类形态（形态表见 ``_location_for_source_file`` 注释）；流式对
+  分析分支退化为单块 final（填表流禁发 delta）；
 - 失败注入与前端引擎同源：构造参数 failure 或来源文件名标记（"模拟AI超时" /
   "模拟结构化异常"）触发 ``PROVIDER_TIMEOUT`` / ``PROVIDER_INVALID_OUTPUT``，
-  供工作流与集成测试复现失败路径；
+  供工作流与集成测试复现失败路径（两个分支共用同一注入口径）；
 - 能力声明对齐前端 Mock 口径：max_context=32000 / max_output=8192；
 - Mock 无真实上传：``prepare_file`` 返回内容寻址的本地引用（登记空集语义，
   由工作流决定不写 provider_temporary_file），删除/取消为幂等成功。
@@ -166,6 +175,155 @@ def _extract_source_file_names(payload: Mapping[str, Any]) -> list[str]:
         else:
             names.append(f"source-{index + 1}")
     return names
+
+
+# ---- 填表分析决策夹具（阶段 6 步骤 6，载荷形状冻结） --------------------------
+#
+# 分派规则：payload 含 ``form_schema`` 键 → 分析分支；否则维持既有生成分支
+# （生成语义零改动）。分析载荷形状（与步骤 5 工作流节点组装口径一致，Mock 只读
+# 不改，content 与 target 正文不参与夹具构建）：
+#   {task_id, analysis_version, prompt, form_schema: FormSchemaData.model_dump(),
+#    target: {file_name, content}, sources: [{source_id, file_name, content}]}
+#
+# 来源 location 五类形态（按来源文件扩展名分派，excerpt 为固定演示文案）：
+#   .pdf                    → {"page": 1}
+#   .xlsx                   → {"sheet": "Sheet1", "range": "A1:B2"}
+#   .docx                   → {"section": "基本信息"}
+#   .txt / .md / .markdown  → {"line_start": 1, "line_end": 3}
+#   .png / .jpg / .jpeg     → {"bbox": [0.0, 0.0, 1.0, 1.0]}
+#   未知扩展名               → location 省略（excerpt 仍给）
+
+
+def _is_analysis_payload(payload: Mapping[str, Any]) -> bool:
+    """分析分支分派：载荷含 form_schema 键即填表分析（冻结规则，不看值真假）。"""
+    return "form_schema" in payload
+
+
+def _location_for_source_file(file_name: str) -> dict[str, Any] | None:
+    """按来源扩展名产出五类定位形态之一；未知扩展名返回 None（省略 location）。"""
+
+    lowered = file_name.lower()
+    if lowered.endswith(".pdf"):
+        return {"page": 1}
+    if lowered.endswith(".xlsx"):
+        return {"sheet": "Sheet1", "range": "A1:B2"}
+    if lowered.endswith(".docx"):
+        return {"section": "基本信息"}
+    if lowered.endswith((".txt", ".md", ".markdown")):
+        return {"line_start": 1, "line_end": 3}
+    if lowered.endswith((".png", ".jpg", ".jpeg")):
+        return {"bbox": [0.0, 0.0, 1.0, 1.0]}
+    return None
+
+
+def _analysis_source_reference(source: Mapping[str, Any], index: int) -> dict[str, Any]:
+    """构造指向声明来源的引用：source_id/file_name 真实回填，excerpt 固定演示。"""
+
+    file_name = str(source.get("file_name") or f"source-{index + 1}")
+    reference: dict[str, Any] = {
+        "source_id": str(source.get("source_id") or f"source-{index + 1}"),
+        "file_name": file_name,
+    }
+    location = _location_for_source_file(file_name)
+    if location is not None:
+        reference["location"] = location
+    reference["excerpt"] = f"《{file_name}》的 Mock 演示摘录（确定性夹具，非真实解析结论）"
+    return reference
+
+
+def _confirmed_field_output(field_id: str, label: str, reference: dict[str, Any]) -> dict[str, Any]:
+    """Confirmed 决策夹具：确定性占位值 + 单条来源引用（ANL-006 自洽）。"""
+
+    return {
+        "field_id": field_id,
+        "status": "Confirmed",
+        "proposed_value": f"{label}（Mock 确认值）",
+        "sources": [reference],
+    }
+
+
+def build_analysis_fixture(
+    form_schema: Mapping[str, Any],
+    declared_sources: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """按 Form Schema 构建确定性字段决策夹具（``{"fields": [...]}``）。
+
+    状态分布确定性（按 fields 声明顺序遍历，规则按优先级从高到低）：
+    1. 第二个字段（任意）→ Conflict：恰 2 个候选（候选一/候选二），候选来源
+       分别取声明来源第 1、2 份（仅 1 份时两候选同源），不设 proposed_value；
+    2. 第三个字段 → Missing：无 proposed_value、无 sources、无 alternatives；
+    3. 首个 required=True 且 Confirmed 未占用 → Confirmed：占位值 + 第一份来源；
+    4. generative=True 且未被前三条占用 → Inferred：摘要值 + reason + 第二份
+       声明来源（仅 1 份时回退第一份）；
+    5. 其余字段 → Confirmed（同规则 3 口径）。
+    全部字段必然被赋值（ANL-005 自洽：field_id 集合与 Form Schema 完全一致，
+    含声明顺序）；字段少于 4 个时按上述优先级自然截断。确定性口径：不读时钟、
+    不掺随机数，同输入必逐字段同输出。
+    """
+
+    if not declared_sources:
+        # 非空 Confirmed 必须至少一个来源引用（ANL-006）：无声明来源时无法构造
+        # 自洽夹具，按"无法确定性满足 schema"口径归一 PROVIDER_INVALID_OUTPUT，
+        # 不产出无来源的 Confirmed
+        raise EasyFillError(
+            CODE_PROVIDER_INVALID_OUTPUT,
+            INVALID_OUTPUT_MESSAGE,
+            status_code=502,
+            retryable=False,
+        )
+
+    # 预构建全部声明来源的引用（顺序稳定，供各状态按位取用）
+    references = [
+        _analysis_source_reference(source, index) for index, source in enumerate(declared_sources)
+    ]
+    # 仅 1 份声明来源时的确定性降级位：第二份回退第一份
+    fallback_reference = references[1] if len(references) > 1 else references[0]
+
+    fields = form_schema.get("fields") or []
+    outputs: list[dict[str, Any]] = []
+    confirmed_used = False
+    for index, field in enumerate(fields):
+        # 防御性回填：字段缺 id/label 时按位置生成占位，保证夹具可确定性构建
+        field_id = str(field.get("id") or f"field-{index + 1}")
+        label = str(field.get("label") or field_id)
+        if index == 1:
+            # 规则 1：第二字段固定 Conflict（双候选各带来源，不静默决胜）
+            outputs.append(
+                {
+                    "field_id": field_id,
+                    "status": "Conflict",
+                    "alternatives": [
+                        {"value": f"{label}候选一（Mock）", "sources": [references[0]]},
+                        {"value": f"{label}候选二（Mock）", "sources": [fallback_reference]},
+                    ],
+                }
+            )
+        elif index == 2:
+            # 规则 2：第三字段固定 Missing（三无：无值、无来源、无候选）
+            outputs.append({"field_id": field_id, "status": "Missing"})
+        elif field.get("required") and not confirmed_used:
+            # 规则 3：首个必填字段 Confirmed（占位值 + 第一份声明来源）
+            confirmed_used = True
+            outputs.append(_confirmed_field_output(field_id, label, references[0]))
+        elif field.get("generative"):
+            # 规则 4：生成性字段 Inferred（摘要 + reason + 第二份声明来源）
+            outputs.append(
+                {
+                    "field_id": field_id,
+                    "status": "Inferred",
+                    "proposed_value": (
+                        f"依据{len(declared_sources)}份材料归纳的{label}（Mock 推断）"
+                    ),
+                    "reason": (
+                        f"Mock 推断演示：依据{len(declared_sources)}份来源材料归纳，需人工复核"
+                    ),
+                    "sources": [fallback_reference],
+                }
+            )
+        else:
+            # 规则 5：其余字段一律 Confirmed（与规则 3 同口径，故产物逐字等价）
+            outputs.append(_confirmed_field_output(field_id, label, references[0]))
+    return {"fields": outputs}
 
 
 class MockProvider:
@@ -358,6 +516,33 @@ class MockProvider:
                 retryable=False,
             ) from error
 
+    @staticmethod
+    def _validated_analysis_model(
+        payload: Mapping[str, Any],
+        response_schema: type[BaseModel],
+    ) -> BaseModel:
+        """分析分支的夹具构建 + response_schema 校验（非流式/流式共用）。
+
+        调用方传入的 response_schema 将是 ``AnalysisModelOutput``；夹具在构建期
+        已自洽（field_id 集合与 Form Schema 一致、Confirmed 带来源、Conflict
+        双候选），此处校验主要拦截"schema 与分析载荷不匹配"的调用错配。校验
+        失败归一口径与生成分支 ``_validated_model`` 完全一致（固定脱敏文案、
+        不可重试）。
+        """
+
+        fixture = build_analysis_fixture(
+            payload.get("form_schema") or {}, payload.get("sources") or []
+        )
+        try:
+            return response_schema.model_validate(fixture)
+        except ValidationError as error:
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                INVALID_OUTPUT_MESSAGE,
+                status_code=502,
+                retryable=False,
+            ) from error
+
     def structured_generate(
         self,
         *,
@@ -365,13 +550,17 @@ class MockProvider:
         payload: dict[str, Any],
         response_schema: type[BaseModel],
     ) -> BaseModel:
-        """确定性生成：按 response_schema 字段名产出候选载荷并校验。
+        """确定性生成：payload 含 form_schema 走填表分析分支，否则走生成分支。
 
-        Mock 只实现生成语义：任意 operation 都按"来源清单 + 提示词 + 版本"
-        构建 Markdown；schema 声明了无法确定性提供的必填字段时校验失败，
-        归一为 PROVIDER_INVALID_OUTPUT。
+        分析分支：按 form_schema 字段与声明 sources 产出确定性四状态决策夹具
+        （映射规则见 ``build_analysis_fixture``），经 response_schema 校验后返回；
+        生成分支：任意 operation 都按"来源清单 + 提示词 + 版本"构建 Markdown；
+        schema 声明了无法确定性提供的必填字段时校验失败，归一为
+        PROVIDER_INVALID_OUTPUT（两分支同口径）。
         """
         self._raise_injected_failure(payload)
+        if _is_analysis_payload(payload):
+            return self._validated_analysis_model(payload, response_schema)
         markdown = self._deterministic_markdown(payload)
         return self._validated_model(payload, markdown, response_schema)
 
@@ -382,20 +571,24 @@ class MockProvider:
         payload: dict[str, Any],
         response_schema: type[BaseModel],
     ) -> Iterator[StreamEvent]:
-        """确定性流式生成：Markdown 按行切块逐块 delta，末块 final。
+        """确定性流式生成：生成分支按行切块 delta + 末块 final；分析分支单块 final。
 
         协议义务与口径：
-        - 累积全文与非流式基线逐字符一致（同一确定性 Markdown 切块而来），
-          切块用 ``splitlines(keepends=True)``——每块恰为"一行 + 行尾符"，
-          拼接后无损还原原文（含换行以外的行边界字符场景）；
-        - final 先行校验再流出（校验失败在首个事件前抛 PROVIDER_INVALID_OUTPUT，
-          消费方不会收到"半流后失败"的歧义形态）；失败注入同非流式口径，
-          在流首生效；
-        - payload.images 按协议忽略（确定性产物不消费图片字节）；
-        - 块间延时默认 0（构造注入），只影响节奏不影响内容。
+        - 生成分支：累积全文与非流式基线逐字符一致（同一确定性 Markdown 经
+          ``splitlines(keepends=True)`` 切块，拼接无损还原原文）；final 先行校验
+          再流出（校验失败在首个事件前抛 PROVIDER_INVALID_OUTPUT）；块间延时
+          默认 0（构造注入），只影响节奏不影响内容；payload.images 按协议忽略；
+        - 分析分支（阶段 6 步骤 6）：结构化决策无逐字渲染语义，按协议退化为
+          "单块 final"——不发任何 delta（填表流禁发 delta 的契约与此一致），
+          final 同样先行校验，失败注入与校验失败在任何事件流出前抛出。
         """
-        # 失败注入与确定性产物在流首一次性求值：错误在任何 delta 之前抛出
+        # 失败注入与确定性产物在流首一次性求值：错误在任何事件之前抛出
         self._raise_injected_failure(payload)
+        if _is_analysis_payload(payload):
+            # 分析分支：先构建并校验 final 模型，再直接流出单个 final
+            final_model = self._validated_analysis_model(payload, response_schema)
+            yield StreamFinal(result=final_model)
+            return
         markdown = self._deterministic_markdown(payload)
         final_model = self._validated_model(payload, markdown, response_schema)
         for line in markdown.splitlines(keepends=True):

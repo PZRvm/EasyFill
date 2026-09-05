@@ -41,6 +41,9 @@ NODE_VERIFY_TASK_FILES = "verify_task_files"
 NODE_ADAPT_SOURCE_FILES = "adapt_source_files"
 # 节点 3：唯一模型调用节点（LLMProvider.structured_generate）
 NODE_GENERATE_OUTPUT = "generate_output"
+# 节点 3'：填表分析分支的唯一模型调用节点【阶段 6】：与生成分支共用节点 1/2/4，
+# 仅模型调用节点分叉（载荷与输出 Schema 不同，见 nodes/analyze_direct_context.py）
+NODE_ANALYZE_DIRECT_CONTEXT = "analyze_direct_context"
 # 节点 4：产物校验（非空/长度/元数据一致性）
 NODE_VALIDATE_MODEL_OUTPUT = "validate_model_output"
 

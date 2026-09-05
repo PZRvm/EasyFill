@@ -1,7 +1,7 @@
-"""任务状态机单元测试：纯函数转移表的方向校验冻结（阶段 5 步骤 4）。
+"""任务状态机单元测试：纯函数转移表的方向校验冻结（阶段 5 步骤 4，阶段 6 步骤 4 扩展）。
 
 覆盖：
-- 转移表逐条方向断言（主链前进、重传自环/回退、终态封闭）；
+- 转移表逐条方向断言（主链前进、重传自环/回退、终态封闭、填表分支）；
 - 非法迁移统一 409 TASK_INVALID_STATE（details 携带当前/目标状态）；
 - 未知状态（含历史脏数据形态）一律按非法迁移拒绝；
 - 取消语义：任意状态可取消、completed 拒绝 409、cancelled 幂等成功。
@@ -12,12 +12,20 @@ import pytest
 from src.api.tasks.service import task_service as svc
 from src.errors import CODE_TASK_INVALID_STATE, EasyFillError
 
-# 主链冻结口径（容量复核已移除）：created → files_received → generating → completed/failed
+# 生成主链冻结口径（容量复核已移除）：created → files_received → generating → completed/failed
 MAIN_CHAIN = (
     (svc.STATUS_CREATED, svc.STATUS_FILES_RECEIVED),
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_GENERATING),
     (svc.STATUS_GENERATING, svc.STATUS_COMPLETED),
     (svc.STATUS_GENERATING, svc.STATUS_FAILED),
+)
+
+# 填表分支（阶段 6 步骤 4）：files_received → analyzing → analyzed/failed，
+# analyzed 为非终态暂停点（阶段 7 resume 届时再建前进边）
+FORM_FILL_CHAIN = (
+    (svc.STATUS_FILES_RECEIVED, svc.STATUS_ANALYZING),
+    (svc.STATUS_ANALYZING, svc.STATUS_ANALYZED),
+    (svc.STATUS_ANALYZING, svc.STATUS_FAILED),
 )
 
 # 显式允许的旁路迁移：各操作态可取消 + 材料调整重传（自环）
@@ -26,6 +34,8 @@ SIDE_TRANSITIONS = (
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED),
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_FILES_RECEIVED),
     (svc.STATUS_GENERATING, svc.STATUS_CANCELLED),
+    (svc.STATUS_ANALYZING, svc.STATUS_CANCELLED),
+    (svc.STATUS_ANALYZED, svc.STATUS_CANCELLED),
     (svc.STATUS_FAILED, svc.STATUS_CANCELLED),
 )
 
@@ -37,23 +47,32 @@ class TestTransitionTableFrozen:
         expected = {
             svc.STATUS_CREATED: frozenset({svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED}),
             svc.STATUS_FILES_RECEIVED: frozenset(
-                {svc.STATUS_GENERATING, svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED}
+                {
+                    svc.STATUS_GENERATING,
+                    svc.STATUS_ANALYZING,
+                    svc.STATUS_FILES_RECEIVED,
+                    svc.STATUS_CANCELLED,
+                }
             ),
             svc.STATUS_GENERATING: frozenset(
                 {svc.STATUS_COMPLETED, svc.STATUS_FAILED, svc.STATUS_CANCELLED}
             ),
+            svc.STATUS_ANALYZING: frozenset(
+                {svc.STATUS_ANALYZED, svc.STATUS_FAILED, svc.STATUS_CANCELLED}
+            ),
+            svc.STATUS_ANALYZED: frozenset({svc.STATUS_CANCELLED}),
             svc.STATUS_COMPLETED: frozenset(),
             svc.STATUS_FAILED: frozenset({svc.STATUS_CANCELLED}),
             svc.STATUS_CANCELLED: frozenset(),
         }
         assert svc.ALLOWED_TRANSITIONS == expected
 
-    def test_status_domain_has_six_values(self):
-        # 状态值域恰为 6 态（容量复核态已移除），与转移表键完全一致
+    def test_status_domain_has_eight_values(self):
+        # 状态值域恰为 8 态（阶段 6 增 analyzing/analyzed），与转移表键完全一致
         assert svc.TASK_STATUSES == frozenset(svc.ALLOWED_TRANSITIONS)
-        assert len(svc.TASK_STATUSES) == 6
+        assert len(svc.TASK_STATUSES) == 8
 
-    @pytest.mark.parametrize(("current", "target"), MAIN_CHAIN + SIDE_TRANSITIONS)
+    @pytest.mark.parametrize(("current", "target"), MAIN_CHAIN + FORM_FILL_CHAIN + SIDE_TRANSITIONS)
     def test_allowed_edges_pass(self, current: str, target: str):
         assert svc.can_transition(current, target) is True
         assert svc.ensure_transition(current, target) == target
@@ -120,12 +139,22 @@ class TestCancelSemantics:
             svc.STATUS_CREATED,
             svc.STATUS_FILES_RECEIVED,
             svc.STATUS_GENERATING,
+            svc.STATUS_ANALYZING,
+            svc.STATUS_ANALYZED,
             svc.STATUS_FAILED,
             svc.STATUS_CANCELLED,
         ],
     )
     def test_cancel_allowed_from_any_non_completed(self, current: str):
         assert svc.ensure_cancel_transition(current) == svc.STATUS_CANCELLED
+
+    def test_analyzed_is_non_terminal_pause_point(self):
+        # analyzed 是非终态暂停点：仅允许取消，无任何前进边（阶段 7 resume
+        # 的出口届时再建边）；analyzing 重复受理（自环）同样非法——幂等语义
+        # 由 trigger 层的"执行器在跑"判定处理，不经状态机
+        assert svc.ALLOWED_TRANSITIONS[svc.STATUS_ANALYZED] == frozenset({svc.STATUS_CANCELLED})
+        assert svc.can_transition(svc.STATUS_ANALYZED, svc.STATUS_ANALYZING) is False
+        assert svc.can_transition(svc.STATUS_ANALYZING, svc.STATUS_ANALYZING) is False
 
     def test_cancel_completed_rejected_with_409(self):
         with pytest.raises(EasyFillError) as exc_info:
