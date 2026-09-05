@@ -26,7 +26,7 @@ EasyFill 只持久化完成和复现填表任务所需的数据，不建设个�
 |---|---|---|
 | `fill_task` | 任务主表：名称、状态机当前态、活跃分析版本与失败摘要 | 任务 |
 | `task_file` | 任务文件：目标表与来源文件受控副本记录（Hash、状态、相对引用） | 任务 |
-| `analysis_version` | 不可变分析版本：绑定文件集合 Hash、Provider Binding 与容量结果 | 任务 |
+| `analysis_version` | 不可变分析版本：绑定文件集合 Hash 与 Provider Binding（容量结果列已退役，2026-09） | 任务 |
 | `form_schema` | 目标工作簿结构快照：Schema 版本与不可识别区域 | 任务 |
 | `form_field` | 表单字段：写入白名单位置、类型与约束 | 任务 |
 | `field_decision` | 字段决策：四类状态、建议值、最终值与审核标记 | 任务 |
@@ -90,7 +90,7 @@ erDiagram
         text model_id "Provider Binding"
         text adapter_version "适配器版本"
         text capability_version "能力版本"
-        integer context_limit "Provider 容量上限"
+        integer context_limit "已退役（恒 0）：容量门禁移除 2026-09，列保留兼容既有迁移"
         integer estimated_input "预计输入占用"
         integer reserved_output "输出预留"
         integer safety_margin "安全余量"
@@ -319,7 +319,7 @@ cancelled
 
 ### 2.4 `analysis_version`
 
-分析版本表：不可变版本记录——文件集合、Form Schema 或 Provider Binding 任一变化必须新建版本，不得原地覆盖；每版本同时绑定容量检查数值结果与执行状态。
+分析版本表：不可变版本记录——文件集合、Form Schema 或 Provider Binding 任一变化必须新建版本，不得原地覆盖。容量检查数值列（context_limit/estimated_input/reserved_output/safety_margin/budget_status/budget_context_json）已随容量门禁退役（2026-09）：列结构保留以兼容既有迁移，新版本恒写 0/unknown/NULL，读取路径不再消费。
 
 | 字段 | 说明 |
 |---|---|
@@ -327,12 +327,12 @@ cancelled
 | `file_set_hash` | 目标表与来源文件 Hash 集合的稳定摘要 |
 | `provider_id` / `model_id` | 固定 Provider Binding |
 | `adapter_version` / `capability_version` | 适配器和能力版本 |
-| `context_limit` | Provider 容量上限 |
+| `context_limit` | 【退役】原 Provider 容量上限，现恒 0 |
 | `estimated_input` | 预计输入占用 |
 | `reserved_output` | 输出预留 |
 | `safety_margin` | 安全余量 |
 | `budget_status` | checking/fits/exceeded/unknown |
-| `budget_context_json` | 可空，容量检查表现快照 `{ checkedAt, blockingReasons }`（阶段 2 落地；与容量数值列配套，禁止存放其他字段） |
+| `budget_context_json` | 【退役】原容量检查表现快照，现恒 NULL |
 | `prompt` | **任务提示词（生成任务必填、填表任务选填【3.8 修订】）**：生成任务的生成指令/问题、填表任务的填写口径与特殊约定；本质是提供给 AI 的提示词，填写后随版本进入模型上下文；修改即新版本【3.6/3.7 追加，已随阶段 4 v2 迁移落地】 |
 | `output_schema_version` | 模型输出 Schema 版本 |
 | `request_id` | 可空，Provider 请求 ID |
@@ -776,7 +776,7 @@ Provider 临时文件表：登记上传到 Provider 的每个临时对象（任�
 
 生成任务与任务提示词落地的服务端结构演进（已正式登记于 §3.4 字段表；已随阶段 4 Alembic v2 迁移 `0002_remote_task_generation` 落地【3.9 重排，自阶段 6 前移】，§3.1 ER 图已同步补画；两列的写入方随阶段 5/6 鉴权与任务 API 落地）：
 
-- `remote_task.task_type`：任务类型 `form_fill`/`generate`（默认 `form_fill` 兼容既有数据）——LangGraph 工作流按其分叉：生成任务跳过 Form Schema 构建节点、字段决策与人工审核暂停，直接进入"适配 → 容量 → 单次生成 → Markdown 产物校验"；
+- `remote_task.task_type`：任务类型 `form_fill`/`generate`（默认 `form_fill` 兼容既有数据）——LangGraph 工作流按其分叉：生成任务跳过 Form Schema 构建节点、字段决策与人工审核暂停，直接进入"适配 → 单次生成 → Markdown 产物校验"（容量节点已移除，2026-09）；
 - `remote_task.prompt_hash`：任务提示词的 SHA-256 指纹（生成任务必填、填表任务有提示词则记录），与 `file_set_hash` 共同构成 Analysis Version 的输入指纹对，用于重试幂等与版本一致性校验。
 
 **服务端不保存提示词原文**：原文唯一来源是客户端 `analysis_version.prompt`，随 `DirectAnalysisInput.prompt` 在分析请求中提交；服务端只留指纹，遵循"正文与凭据不入库"的数据最小化原则（§8）。生成任务的模型结果仍不落库（产物在客户端），服务端只维护状态、检查点与临时文件登记。
@@ -830,7 +830,7 @@ Provider 临时文件表：登记上传到 Provider 的每个临时对象（任�
 
 - 保留旧 Analysis Version 和产物；
 - 创建新的文件集合 Hash 和 Analysis Version；
-- 重新执行全部文件准备、容量检查和直接分析；
+- 重新执行全部文件准备和直接分析；
 - 不复用旧模型字段结果作为新版本输入。
 
 ### 4.5 删除任务
@@ -874,7 +874,7 @@ Provider 不支持立即删除时记录预计过期时间和限制。
 - 同一任务 Source ID 唯一，来源引用只指向本任务文件。
 - Hash 不触发跨任务解析或事实复用。
 - Analysis Version 能完整绑定文件集合、Form Schema 和 Provider Binding。
-- 容量超限不产生可审核字段结果。
+- 【已移除，2026-09】容量门禁退役；文件失败不产生可审核字段结果的原则保留。
 - 历史任务可追溯字段、来源、用户操作、校验和产物版本。
 - 新任务不自动读取旧任务字段结果。
 - 客户端和后端均不存在现行 DocumentUnit、Fact、FTS、Vector 或知识回写表。

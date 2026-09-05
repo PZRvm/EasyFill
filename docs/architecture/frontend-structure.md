@@ -10,7 +10,7 @@
 
 定义 EasyFill Electron 客户端的三进程边界、目录结构、任务文件职责、完整上下文准备、Preload API 和 MVP 工程约束。
 
-客户端负责目标表和来源文件的安全选择（元数据级校验）、本地任务保存、目标 Excel 读取与 Form Schema、容量状态展示、人工审核、Excel 写入和任务产物。来源文件的完整内容适配由 Flask 后端在任务执行时逐文件调用 MarkItDown 完成，客户端不解析来源文件内容【3.3 变更】。客户端不建设 Fact Store、FTS、向量索引、跨任务知识库，也不做资料库内容分析。
+客户端负责目标表和来源文件的安全选择（元数据级校验）、本地任务保存、目标 Excel 读取与 Form Schema、人工审核、Excel 写入和任务产物【容量状态展示已移除，2026-09】。来源文件的完整内容适配由 Flask 后端在任务执行时逐文件调用 MarkItDown 完成，客户端不解析来源文件内容【3.3 变更】。客户端不建设 Fact Store、FTS、向量索引、跨任务知识库，也不做资料库内容分析。
 
 ## 2. 当前脚手架
 
@@ -72,7 +72,7 @@ Preload 是能力白名单，不是业务服务层。它通过 `contextBridge` �
 
 ### 3.3 Renderer
 
-Renderer 负责页面、路由、AppShell、任务创建、文件列表、容量状态、分析进度、风险处理、审核和报告展示。
+Renderer 负责页面、路由、AppShell、任务创建、文件列表、分析进度、风险处理、审核和报告展示。
 
 Renderer 不直接访问：
 
@@ -136,7 +136,6 @@ frontend/
     │       │   ├── library/
     │       │   ├── task-create/
     │       │   ├── task-files/
-    │       │   ├── context-capacity/
     │       │   ├── task-progress/
     │       │   ├── field-review/
     │       │   └── validation-report/
@@ -162,7 +161,7 @@ frontend/
 | `library-file-store/` | 资料库文件副本的复制入库、Hash、存储键与删除清理；不读取文件内容【3.1 追加】 |
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
 | `form-schema/` | 目标字段、约束、不可识别区域和写入白名单 |
-| `context-budget/` | 基于元数据的保守占用粗估、能力版本和容量状态展示；精确计算在后端【3.3 变更】 |
+| `context-budget/` | 【已移除，2026-09】容量门禁退役（1M 上下文模型 + 图片材料无法估算），目录与组件不再存在 |
 | `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式 |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
 
@@ -198,7 +197,7 @@ frontend/
 | `register/` | 用户注册和反馈 |
 | `login/` | 登录、会话恢复和错误处理 |
 | `task-list/` | 创建、筛选、恢复和查看历史任务 |
-| `task-create/` | 任务类型二选一：填表 = 一张目标表 + 多份来源文档 + 选填任务提示词（PromptField 组件，提供给 AI 的提示词）；生成 = 多份来源文件 + 必填任务提示词（无目标表）【3.8 修订】；容量检查；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加，3.5/3.6/3.7 修订】；重新执行编辑态（移除/新增文件、修改提示词）【3.6 追加】 |
+| `task-create/` | 任务类型二选一：填表 = 一张目标表 + 多份来源文档 + 选填任务提示词（PromptField 组件，提供给 AI 的提示词）；生成 = 多份来源文件 + 必填任务提示词（无目标表）【3.8 修订】；容量检查已移除（2026-09，开始动作一键完成 准备→分析/生成）；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加，3.5/3.6/3.7 修订】；重新执行编辑态（移除/新增文件、修改提示词）【3.6 追加】 |
 | `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复；填表与生成两类任务共用（生成任务展示生成阶段文案）【3.7 修订】 |
 | `task-resolve/` | 处理 Missing、Conflict、Inferred 并查看来源 |
 | `task-review/` | 全字段审核、已有值覆盖和确认写入 |
@@ -214,7 +213,7 @@ frontend/
 | `session/` | 会话状态和表单校验，不保存密码 |
 | `task-create/` | 草稿、任务名称、提交条件与资料库来源选择编排【3.2 追加】；任务类型切换、**任务提示词输入（生成任务必填校验 + 长度上限，填表任务选填）**【3.8 修订】与重新执行编辑编排【3.5/3.6/3.7 修订】 |
 | `task-files/` | 文件选择结果、删除确认、读取状态和重复提示 |
-| `context-capacity/` | Context Budget 展示、阻断原因和刷新 |
+| `context-capacity/` | 【已移除，2026-09】随容量门禁一并退役 |
 | `task-progress/` | 轮询、取消、重试和状态路由 |
 | `field-review/` | 字段接受、修改、冲突选择、缺失补充和来源抽屉 |
 | `validation-report/` | 校验问题、统计、版本和报告展示 |
@@ -341,7 +340,7 @@ export function FileRow({ failed }: { failed: boolean }) {
 → Main 复制、计算 Hash、执行元数据级校验
 → 基于元数据粗估 Context Budget
 → 整批上传目标表、Form Schema 和全部来源文件到 Flask
-→ Flask 逐文件调用 MarkItDown 适配并精确复核容量【3.3 变更】
+→ Flask 逐文件调用 MarkItDown 适配【3.3 变更；容量复核已移除 2026-09】
 → Provider 直接分析
 → 接收并保存 FieldDecision / SourceReference
 → Renderer 处理风险字段并审核
@@ -376,7 +375,6 @@ window.easyfill = {
     addSourceFilesFromLibrary,
     removeTaskFile,
     prepareFiles,
-    checkCapacity,
     analyze,
     cancel,
     retry,
@@ -445,15 +443,15 @@ window.easyfill = {
 - 页面临时状态：筛选、表单草稿、抽屉和展开项。
 - Provider 能力：以脱敏 Descriptor 为服务端事实来源，按能力版本缓存。
 - 不建立包含全部数据的万能全局 Store。
-- 任务轮询、文件读取和容量检查必须可取消并避免重复请求。
+- 任务轮询与文件读取必须可取消并避免重复请求（容量检查已移除）。
 
 ## 13. 测试要求
 
 - Shared：TaskFile、ContextBudget、TaskState、FieldDecision 和错误 Schema。
 - Preload：每个方法只调用指定 Channel，不能注入任意路径或 Channel。
-- Main：任务目录、Hash、元数据级校验、容量粗估、Form Schema 和写入白名单。
-- Renderer：文件空状态、读取失败、容量检查、超限阻断、风险处理和审核。
-- E2E：容量通过完整闭环、容量超限、文件损坏、AI 超时、Token 过期、写入失败和导出失败。
+- Main：任务目录、Hash、元数据级校验、Form Schema 和写入白名单（容量粗估已移除）。
+- Renderer：文件空状态、读取失败、风险处理和审核。
+- E2E：完整闭环、材料移除、文件损坏、AI 超时、Token 过期、写入失败和导出失败。
 - 安全：Renderer 无 Node/文件/数据库/Provider 直接访问，日志和构建产物无 Secret。
 
 ## 14. MVP 验收

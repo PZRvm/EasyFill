@@ -12,7 +12,7 @@ EasyFill 当前只做智能填表：
 
 ```text
 一张目标 .xlsx + 多份来源文档
-→ 完整读取和上下文容量检查
+→ 完整读取（上下文容量检查已移除，2026-09）
 → 全部材料进入同一个模型上下文
 → 字段建议、来源和风险状态
 → 人工审核
@@ -131,3 +131,29 @@ npm run build
 ```
 
 历史阶段 1 记录见[阶段 1 前端开发计划](./plans/20260816235845-阶段1前端开发计划.md)。当前范围以 [PRD](./PRD.md)、[MVP 功能清单](./MVP功能清单.md)和[设计规格](./spec-design-easyfill-mvp.md)为准。
+
+### 2026-09-05 容量门禁整体退役（产品决策）
+
+按用户裁决移除"准备文件并检查容量"步骤与全部容量门禁（理由：目标模型 1M 上下文，超限概率可忽略；图片类材料不做 OCR，无法产出可估算文本，容量门禁会永久阻断含图片任务）。变更范围：
+
+- **后端**：LangGraph 生成工作流五节点改四节点（删 verify_context_budget）；capacity-check 端点、capacity_service、schema/budget、CONTEXT_CAPACITY_EXCEEDED 错误码、capacity_checked 状态全部删除（状态机 created → files_received → generating）；图片类（png/jpeg）适配改为显式占位文本通过（不做 OCR、不阻断）；适配挪入生成 try 保护（失败转 failed 不再卡 generating）。
+- **前端**：ContextBudget 契约/checking_context 状态/checkCapacity IPC（37 个公开方法）删除；任务创建页移除容量面板与准备按钮，"开始分析/开始生成"为一键动作（名称/提示词落库 → 文件准备 → 分析/生成）；填表步骤 6→5、生成步骤 4→3（删复核容量步骤）；analysis_version 容量事实列退役（列保留恒写 0/unknown，兼容既有迁移）；旧快照读回归一（contextBudget 剔除、checking_context → draft）；context_exceeded Mock 场景删除；draft 状态纳入可取消（保持取消→重试恢复路径）。
+- **质量**：后端 415 / 前端 522 单测、E2E 14、typecheck/lint 全绿；PRD/MVP 清单/spec/骨架文档/数据库设计/steps 已同步修订。
+- **Apifox**：capacity-check 端点删除与场景更新见当次同步记录。
+
+### 2026-09-05 百炼多模态扩展（图片进入模型上下文）
+
+容量门禁移除后，按用户需求让图片材料真正被模型"看到"（非 OCR 预处理）。核实：qwen3.6/3.7/3.8 系列为原生多模态，百炼 OpenAI 兼容端点直接接受 `image_url`（base64 data URL）内容分片（官方视觉文档示例即用 qwen3.8-max/qwen3.7-plus 传图）。变更：
+
+- `bailian.py`：能力位 `image_input=True`；`structured_generate` 检测 `payload.images`（file_name + base64 data URL）时用户消息改为多模态 content 分片数组（文本在前、图片随后），纯文本载荷保持字符串不变；模型 ID 经 `EASYFILL_BAILIAN_MODEL_ID` 环境变量可配（当前开发环境 `qwen3.7-flash`，已开启、100 万免费额度）。
+- `generate_output` 节点：图片来源按文件名回查节点 1 的原始字节视图，base64 编码为 data URL 进入 `payload.images`；单图 >7MB 不进分片（base64 膨胀后超端点 10MB 单图限制），保持占位文本的诚实口径。
+- 冒烟（真实百炼 + 场景 1 真实文件）：8 份材料（3 文档 + 5 图片）48.3s 生成求职简历 completed；视觉验证用例中模型准确读出奖状文字（"星光计划"第九届一等奖）与证件照内容。
+- 测试：后端 419 passed（新增节点 images 分片 2 例、百炼多模态请求体 2 例）。
+
+### 2026-09-05 文档嵌入图片提取进入多模态通道
+
+按用户需求（"文档里的图片不能丢"）交付：docx 内嵌图片按文档体顺序提取（inline/anchor/VML 三形态，经 rels 取字节），以 base64 data URL 并入既有 `payload.images` 多模态分片，命名 `{文档名}#{媒体名}` 与正文占位符 `[图片k：文档名#媒体名，已随请求附上，内容与本文档相关]` 同源对齐；百炼系统提示同步该关联口径。护栏：单图 7MB、单文档 9 张、emf/wmf/svg 跳过——全部"占位如实标注未附上"，不静默丢弃；嵌入图字节禁入检查点/日志（captured 排除 + 集成负向断言，断言经可证伪验证）。计划见 notes/plans/20260905183531-*；质量：后端 434 passed（+14）、前端 typecheck 零漂移；真实百炼冒烟：模型准确描述嵌入照片（"黑色西装、红色背景"）；Apifox 验证场景《文档嵌入图片-多模态生成验证（bailian）》（8710319）4 请求 8 断言实跑全绿。xlsx/pdf 内嵌图明确不做（2.2 范围边界）。
+
+### 2026-09-05 xlsx 内嵌图与 PDF 页级渲染进入多模态通道
+
+按用户裁决补齐多模态最后两块（计划 notes/plans/20260905192229-*，行为变更经用户确认并图文混排检测补强后执行）：xlsx 内嵌图 zip 级提取（xl/media + drawing 两跳归属工作表与 A1 锚点，归属断裂诚实降级工作簿级）；PDF 页级渲染（pypdfium2==5.13.0，双维度判定：每页文字量 <30 或图像对象面积占比 ≥15%，150DPI 渲染，8 页护栏，空白页不渲染）。**行为变更：纯扫描 PDF 不再 FILE_UNREADABLE 阻断**——合成引导文本 + 页图进上下文；文字层 PDF 零渲染零回归；损坏文件仍阻断。质量：后端 459 passed（+25）、前端 typecheck 零漂移；checkpoint 负向断言（渲染页不进 JSON 列）经可证伪验证。真实冒烟：金牌证书扫描件 2s completed，模型读出"庞泽锐/第二届职业技能大赛（网站技术世赛选拔）/金牌"；带图 xlsx 1s completed，模型同时读到表格与嵌入图颜色。Apifox 场景《扫描件PDF页渲染生成验证（bailian）》（8710339）9 断言实跑全绿。期间发现百炼上游偶发 RemoteProtocolError（断连），重试即过——列为已知偶发，未做自动重试。

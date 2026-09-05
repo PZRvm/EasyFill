@@ -93,7 +93,6 @@ Authorization: Bearer <token>
 | POST | `/api/auth/logout` | 当前会话失效 | 阶段 5【3.10 重排】 | 已实现（[auth.md](auth.md)） |
 | POST | `/api/tasks` | 创建远程任务并固定 Provider Binding（含 `task_type`/`prompt_hash`） | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
 | POST | `/api/tasks/{id}/files` | 整批上传任务来源文件（multipart） | 阶段 5【3.10 冻结】 | 已实现（[tasks.md](tasks.md)） |
-| POST | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
 | POST | `/api/tasks/{id}/generate` | 生成任务触发（Markdown 产物） | 阶段 5【3.10 冻结】 | 已实现（[tasks.md](tasks.md)） |
 | GET | `/api/tasks/{id}` | 获取远程状态和结果 | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |
 | POST | `/api/tasks/{id}/cancel` | 取消远程调用并触发临时文件清理 | 阶段 5【3.10 重排】 | 已实现（[tasks.md](tasks.md)） |

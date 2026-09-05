@@ -21,13 +21,13 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 - 单张目标 `.xlsx` 与多份 PDF、DOCX、XLSX、TXT、图片来源文件。
 - 本地任务文件管理、文件 Hash、元数据级校验和任务级来源标识；来源文件的完整读取与适配由 Flask 在任务执行时逐文件调用 MarkItDown 完成【3.3 变更】。
 - 目标 Excel 完整读取、Form Schema 和写入白名单。
-- Provider 能力读取、上下文预算估算、容量复核和整批提交。
+- Provider 能力读取与整批提交【容量复核已移除，2026-09】。
 - Flask/LangGraph 任务编排和任务级直接上下文分析。
 - 结构化模型输出、来源引用和四类字段状态。
 - Human-in-the-loop、Excel 写入、校验、报告、导出和历史版本。
 - Provider Registry、Mock/百炼 Provider、校级 Provider 扩展接口和统一错误。
 - 本地资料库（仅元数据）：上传、命名、描述、标签、筛选和删除，不做内容读取或解析【3.1 追加】。
-- 生成任务：来源文件 + 必填任务提示词 → Markdown 产物，复用文件适配与容量契约【3.5 追加，3.7/3.8 修订】。
+- 生成任务：来源文件 + 必填任务提示词 → Markdown 产物，复用文件适配契约【3.5 追加，3.7/3.8 修订；容量契约已移除 2026-09】。
 - 任务提示词（生成任务必填、填表任务选填）、任务重新执行与文件重选、资料库删除韧性【3.6 追加，3.7/3.8 修订】。
 
 ### 1.2 范围外
@@ -43,7 +43,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 一个分析版本必须满足以下二选一条件：
 
 1. 目标表、Form Schema 和全部已选择来源文件完整进入同一个模型请求或逻辑等价的 Provider 会话；
-2. 在模型调用前失败，并向用户返回具体文件或容量错误。
+2. 在模型调用前失败，并向用户返回具体文件错误（容量错误已随容量门禁移除）。
 
 系统不得产生“部分材料已分析”的成功结果。
 
@@ -59,7 +59,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 | Source Reference      | 模型结果指向当前任务来源文件及页码、Sheet/Range、段落等位置的引用            |
 | Library Entry         | 本地资料库条目：文件副本加名称、描述、标签等元数据；仅当用户在任务创建页显式选择时，其副本被复制为该任务的来源材料，除此之外不参与任务分析【3.1 追加，3.2 修订】 |
 | Direct Context        | 同时包含目标表、Form Schema、全部来源文件和输出 Schema 的主分析上下文        |
-| Context Budget        | Provider 上限、预计输入、预留输出和安全余量的容量计算结果                    |
+| Context Budget        | 【已移除，2026-09】容量门禁退役，该术语不再存在于实现                    |
 | Human-in-the-loop     | 工作流等待用户处理风险字段并从任务状态继续                                   |
 | Provider              | 百炼、学校 AI 服务或 Mock 模型的统一适配器                                   |
 | Provider Binding      | 任务创建时固定的 Provider ID、模型 ID 和适配器版本                           |
@@ -119,7 +119,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 - **CTX-003**：预算必须包含任务指令、目标表、Form Schema、全部来源文件、输出预留和安全余量。
 - **CTX-004**：只有 `estimatedInput + reservedOutput + safetyMargin <= providerLimit` 时才允许分析。
 - **CTX-005**：系统不得为通过预算而截断、摘要、抽样、只发部分页面/Sheet 或回退为检索。
-- **CTX-006**：预检通过但 Provider 拒绝时必须返回统一容量错误，且不得改用部分文件重试。
+- **CTX-006**：【已移除，2026-09】容量预检退役；Provider 拒绝仍返回统一错误且不得部分文件重试。
 - **CTX-007**：结构化输出修复和普通重试必须继续携带同一完整文件集合。
 
 ### 3.6 直接上下文分析
@@ -191,7 +191,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 - **GEN-002**：生成任务不关联 `target_workbook` 文件，不生成 Form Schema，不产生 FieldDecision / FieldCandidate / SourceReference。
 - **GEN-003**【3.6/3.8 修订】：任务提示词原文必须随 Analysis Version 版本化（`analysis_version.prompt`：生成任务必填、填表任务选填）；提示词或文件集合变化创建新版本。
 - **GEN-004**：生成产物为 `markdown` 类型 Artifact（`task_artifact.artifact_type` 枚举扩展），版本只增不改。
-- **GEN-005**：生成主链路同样受 FIL-008、ADP 系列与 CTX 系列约束（服务端逐文件适配、两级容量、"完整或不提交"）。
+- **GEN-005**：生成主链路同样受 FIL-008 与 ADP 系列约束（服务端逐文件适配、"完整或不提交"；两级容量已移除 2026-09）。
 - **GEN-006**：模型输出为 Markdown 文本，须通过非空与长度上限校验后才能登记为产物；非法输出不得进入任务结果。
 - **GEN-007**：生成任务的状态机为填表任务状态集合的子集，不得进入 `awaiting_user_input`、`filling`、`validating`。
 
@@ -201,7 +201,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 - **REX-002**：已完成或已失败的任务必须支持"重新执行"：编辑文件集合（移除/新增）或修改说明/提问后创建新 Analysis Version 并完整重新分析，不得增量合并旧结果；旧版本及产物原样保留。
 - **REX-003**：删除资料库条目不得影响任何任务（副本语义）：任务查看、历史与重新执行不依赖条目存在；回链已删条目仅展示提示（`LIBRARY_ENTRY_NOT_FOUND` 语义的只读提示，不阻塞操作）。
 - **REX-004**：任务本地副本缺失时返回文件级错误（`FILE_UNREADABLE`），保留任务记录与既有结果，允许重新选择文件，不得崩溃或静默丢数据。
-- **REX-005**：重新执行沿用首次分析的容量与失败语义（任一文件失败或超限在模型调用前阻断）。
+- **REX-005**：重新执行沿用首次分析的失败语义（任一文件失败在模型调用前阻断；容量语义已移除）。
 
 ## 4. Interfaces & Data Contracts
 
@@ -667,7 +667,7 @@ HEALTH_CHECK_FAILED
 
 阶段 3 新增错误码语义：`HEALTH_CHECK_FAILED` 表示服务端健康检查失败（当前为数据库连通探针不可达，`GET /api/health` 返回 HTTP 503、`retryable=true`，对外文案脱敏不含数据库驱动器路径）。
 
-阶段 5 启用错误码语义（全部取自上方既有清单，不新增；【3.10 重排口径】）：`AUTH_REQUIRED`（缺失/损坏 Bearer Token，401）、`TOKEN_EXPIRED`（过期或已撤销，401）、`FORBIDDEN`（任务不属于当前用户，403）、`TASK_NOT_FOUND`（任务不存在，404）、`TASK_INVALID_STATE`（状态机方向非法，409）、`FILE_UNSUPPORTED`/`FILE_UNREADABLE`（整批上传的文件级失败，400）、`CONTEXT_CHECK_FAILED`/`CONTEXT_CAPACITY_EXCEEDED`（模型调用前容量阻断，400/422）、`PROVIDER_TIMEOUT`/`PROVIDER_INVALID_OUTPUT`/`PROVIDER_TASK_BINDING_UNAVAILABLE`（Provider 调用层失败，502/504 语义、retryable 按场景）。
+阶段 5 启用错误码语义（全部取自上方既有清单，不新增；【3.10 重排口径】）：`AUTH_REQUIRED`（缺失/损坏 Bearer Token，401）、`TOKEN_EXPIRED`（过期或已撤销，401）、`FORBIDDEN`（任务不属于当前用户，403）、`TASK_NOT_FOUND`（任务不存在，404）、`TASK_INVALID_STATE`（状态机方向非法，409）、`FILE_UNSUPPORTED`/`FILE_UNREADABLE`（整批上传的文件级失败，400）、`CONTEXT_CHECK_FAILED`（生成输入与任务暂存不一致，400；容量超限码 CONTEXT_CAPACITY_EXCEEDED 已移除 2026-09）、`PROVIDER_TIMEOUT`/`PROVIDER_INVALID_OUTPUT`/`PROVIDER_TASK_BINDING_UNAVAILABLE`（Provider 调用层失败，502/504 语义、retryable 按场景）。
 
 `details` 不得包含客户端绝对路径、Secret、Token、完整正文或供应商原始认证 Header。
 
@@ -723,9 +723,9 @@ interface LibraryUpdateInput {
 - **AC-001**：Given 未登录用户，When 请求任务接口，Then 返回统一 401 且不泄露任务信息。
 - **AC-002**：Given 一张目标 `.xlsx` 和至少三份不同格式来源文件，When 文件准备完成，Then 所有文件均具有 Hash、读取状态和预计占用。
 - **AC-003**：Given 任一来源文件损坏，When 用户开始分析，Then 不调用 Provider，并返回具体文件错误。
-- **AC-004**：Given 完整任务超过 Provider 容量，When 执行预检，Then 状态为 `exceeded`，且分析入口禁用。
-- **AC-005**：Given 容量超限，When 系统提示用户，Then 不生成摘要、不截断页面、不创建检索索引。
-- **AC-006**：Given 容量预检通过，When 开始分析，Then Provider 输入包含目标表、Form Schema 和全部来源文件。
+- **AC-004**：【已移除，2026-09】容量预检退役，无 exceeded 状态。
+- **AC-005**：【已移除，2026-09】超限场景退役；"不摘要/不截断"原则保留在文件失败语义中。
+- **AC-006**：Given 文件全部就绪并确认发送范围，When 开始分析，Then Provider 输入包含目标表、Form Schema 和全部来源文件。
 - **AC-007**：Given Provider 要求重试结构化输出，When 重试，Then 文件集合和 Hash 与原分析版本一致。
 - **AC-008**：Given 普通、合并单元格或两级表头目标 Excel，When 读取，Then 生成稳定 Form Schema 和不可识别区域。
 - **AC-009**：Given 模型返回未知字段或白名单外 Range，When 校验输出，Then 结果被拒绝且不写入文件。
@@ -746,17 +746,17 @@ interface LibraryUpdateInput {
 - **AC-024**：Given 删除条目，When 删除完成，Then 本地副本被清理且任何任务文件不受影响。
 - **AC-025**：Given 全部资料库操作，When 审计 IPC 调用，Then 不存在文件内容读取、路径外泄或进入任务上下文的行为。
 - **AC-026**【3.5 追加】：Given 生成任务与至少一份来源文件及提问，When 生成完成，Then 产生 markdown 产物且文件集合与提问随 Analysis Version 固定。
-- **AC-027**【3.5 追加】：Given 生成任务的任一来源文件适配失败或容量超限，When 开始生成，Then 不调用模型并返回阻断错误。
+- **AC-027**【3.5 追加】：Given 生成任务的任一来源文件适配失败，When 开始生成，Then 不调用模型并返回阻断错误（容量超限分支已移除 2026-09）。
 - **AC-028**【3.6 追加】：Given 已完成任务与修改后的说明或文件集合，When 重新执行，Then 创建新 Analysis Version 完整重新分析且旧版本与产物可查看。
 - **AC-029**【3.6 追加】：Given 任务曾引用的资料库条目被删除，When 打开任务详情与重新执行，Then 全部正常且仅回链处出现“来源条目已删除”提示。
 - **AC-030**【3.6 追加】：Given 任务本地副本缺失，When 查看或重新执行，Then 返回文件级错误且任务记录与既有结果保留，不崩溃。
 
 ## 6. Test Automation Strategy
 
-- **Unit**：文件 Hash、服务端 MarkItDown 内容适配（五类 Golden Files 完整性）、Form Schema、容量计算、状态机、校验器、Excel 写入、Provider Registry 和错误映射。
+- **Unit**：文件 Hash、服务端 MarkItDown 内容适配（五类 Golden Files 完整性）、Form Schema、状态机、校验器、Excel 写入、Provider Registry 和错误映射（容量计算已移除）。
 - **Contract**：Preload DTO、HTTP DTO、DirectAnalysisInput、FieldDecision、Provider 能力和结构化输出。
 - **Integration**：本地任务数据库、Flask 鉴权、整批上传、服务端逐文件适配、上下文复核、任务恢复、Provider 激活/回滚、取消和临时文件清理。
-- **E2E**：注册登录、目标表和多来源文件选择、容量通过/超限、分析、风险处理、审核、导出和历史版本。
+- **E2E**：注册登录、目标表和多来源文件选择、分析、风险处理、审核、导出和历史版本。
 - **Golden Files**：使用固定 DOCX/XLSX/PDF/TXT/图片及目标 Excel，对完整读取、来源位置和写入结果做回归。
 - **Library**【3.1 追加】：资料库契约测试覆盖上传/重复提示/元数据编辑/筛选/删除清理；负向断言不读取内容、不进入任务上下文、无路径外泄。
 - **Security**：未授权、越权、过期 Token、恶意路径、超大文件、Provider SSRF、CLI 脱敏和敏感日志测试。
@@ -767,7 +767,7 @@ interface LibraryUpdateInput {
 
 大上下文模型允许 EasyFill 取消“先构建个人知识库，再按字段检索”的业务。新的主链路减少了长期数据模型、索引一致性和知识回写成本，同时让模型在一次任务中直接比较多份材料。
 
-上下文容量仍是硬限制，因此产品采用“完整或不提交”原则。语义无损的完整内容适配可以去除文件格式噪声，但不能按相关性裁剪业务内容；如果完整任务仍然超限，必须由用户调整材料或切换 Provider。
+产品采用“完整或不提交”原则：语义无损的完整内容适配可以去除文件格式噪声，但不能按相关性裁剪业务内容【容量硬限制判定已移除，2026-09：目标模型 1M 上下文，图片材料不做 OCR 无法估算】。
 
 Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、文件输入、认证和临时文件能力不同。业务层必须依赖统一能力契约，而不能散落供应商专有逻辑。
 
@@ -791,7 +791,7 @@ Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、�
 
 ### 9.2 Context Exceeded
 
-五份扫描 PDF 加目标工作簿超过当前模型容量。客户端粗估提示风险；任务提交后服务端逐文件适配并精确计算，在模型调用前返回超限原因；不只发送前几页，不生成摘要，不调用 Provider【3.3 变更】。
+【场景退役，2026-09】容量超限场景已随容量门禁移除；对应的文件失败场景（损坏/空白文件）保留同样语义：模型调用前返回具体文件错误，不生成摘要、不调用 Provider。
 
 ### 9.3 Provider Rejects After Precheck
 
@@ -807,7 +807,7 @@ Provider 抽象仍属于 MVP，因为百炼和后续校级 API 的上下文、�
 
 ### 9.6 Source File Changed
 
-用户分析后替换了一份来源文档。系统根据新 Hash 创建 Analysis Version 2，重新执行全部文件准备、容量检查和直接分析；Version 1 仍可查看。
+用户分析后替换了一份来源文档。系统根据新 Hash 创建 Analysis Version 2，重新执行全部文件准备和直接分析；Version 1 仍可查看。
 
 ### 9.7 Provider Switch During Task
 
@@ -822,7 +822,7 @@ School Provider 委托令牌过期时返回 `PROVIDER_AUTH_EXPIRED`。客户端�
 - 每个 Requirement ID 至少映射一个自动化或手工验收用例。
 - 所有跨进程、HTTP 和模型输出 DTO 均有运行时 Schema。
 - `rg` 检查现行规范不得把 DocumentUnit、Fact、FTS、Vector、Embedding、RAG 或知识回写列为 MVP 能力。
-- 容量通过、容量超限、文件损坏和 Provider 实际拒绝四类路径均有稳定测试。
+- 文件损坏与 Provider 实际拒绝路径均有稳定测试（容量两态已移除，2026-09）。
 - 两个比赛主场景均使用固定样本完成端到端演示。
 - 输出文件通过程序读取和人工打开验证，原文件 Hash 不变。
 - Mock 与百炼通过同一 Provider Contract；激活、回滚、任务绑定、错误映射和临时文件清理测试通过。

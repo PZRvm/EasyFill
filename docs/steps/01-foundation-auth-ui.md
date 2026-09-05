@@ -19,7 +19,7 @@
 1. 复核安全配置和入口。
 2. 调整 Shared DTO、Preload API 和 Main Mock Handler。
 3. 移除现行导航中的资料库入口。
-4. 建立任务文件和容量状态 Mock。
+4. 建立任务文件状态 Mock（容量状态已移除，2026-09）。
 5. 更新全部业务页面壳与状态路由。
 6. 更新类型、Lint、测试和构建检查。
 
@@ -39,7 +39,7 @@
 
 - Renderer 不能直接访问 Node、文件、数据库或 Flask。
 - 未登录不能进入业务路由，Token 过期返回登录页。
-- 页面可从登录走到任务文件、容量、分析、风险、审核和结果。
-- Conflict、Missing、Inferred 和容量超限均有稳定 Mock。
+- 页面可从登录走到任务文件、分析、风险、审核和结果。
+- Conflict、Missing、Inferred 均有稳定 Mock（容量超限 Mock 已移除）。
 - 现行导航无资料库或知识回写入口。
 - `typecheck`、`lint`、`test`、`build` 通过。

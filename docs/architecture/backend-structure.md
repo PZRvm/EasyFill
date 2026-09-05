@@ -8,7 +8,7 @@
 
 ## 1. 后端职责
 
-Flask 后端负责用户鉴权、任务所有权、来源文件完整内容适配（任务执行时逐文件调用 MarkItDown【3.3 变更】）、Provider 管理、上下文容量精确复核、完整任务上下文提交、模型结构化输出校验、人工介入状态和校验编排。
+Flask 后端负责用户鉴权、任务所有权、来源文件完整内容适配（任务执行时逐文件调用 MarkItDown【3.3 变更】）、Provider 管理、完整任务上下文提交、模型结构化输出校验、人工介入状态和校验编排【容量精确复核已移除，2026-09】。
 
 ```text
 Electron 任务
@@ -18,7 +18,7 @@ Electron 任务
         ↓ 整批上传（multipart）
 Flask API
         ↓ 逐文件 MarkItDown 内容适配【3.3 变更】
-        ↓ 容量与完整性复核（基于适配后实际内容）
+        ↓ 完整性复核（基于适配后实际内容；容量复核已移除 2026-09）
 Direct-Context Workflow
         ↓
 LLM Provider（百炼，后续可替换学校服务）
@@ -89,7 +89,6 @@ backend/
 │   │       ├── router.py
 │   │       ├── service/
 │   │       │   ├── task_service.py
-│   │       │   ├── capacity_service.py
 │   │       │   ├── analysis_service.py
 │   │       │   ├── temporary_file_service.py
 │   │       │   └── validation_service.py
@@ -147,7 +146,7 @@ backend/
 - 跨模块共享的 Schema（统一响应信封等）放顶层 `src/schemas/`，不得放入单一模块；模块间不互相 import 对方内部文件。
 ```
 
-阶段 5 落地实况（2026-09-04）：`api/auth/`（三件套 + require_auth 装饰器）与 `api/tasks/`（router + service/{task_service,capacity_service} + schema/{task_io,budget,generation}）已从占位变为真实实现；`agent/adaptation/`（markitdown_adapter、completeness）、`agent/providers/`（base、registry、mock、bailian、school、file_lifecycle、auth/api_key）与 `agent/workflows/`（state、graph、五节点）全部落地。目录树中 `api/tasks/schema/` 下属填表阶段的 `form_schema.py` 等文件仍为阶段 6 待落形状；容量预算 Schema 实际文件名为 `schema/budget.py`（承载 `CapacityBudget`，即目录树示意中 context_budget 职责）。任务来源文件字节存进程内 TaskFileStore + `backend/data/tmp/<task_id>/` 磁盘兜底，不落库（服务端表零 path 列）。
+阶段 5 落地实况（2026-09-04，容量门禁移除后 2026-09-05 修订）：`api/auth/`（三件套 + require_auth 装饰器）与 `api/tasks/`（router + service/task_service + schema/{task_io,generation}）已从占位变为真实实现；`agent/adaptation/`（markitdown_adapter、completeness）、`agent/providers/`（base、registry、mock、bailian、school、file_lifecycle、auth/api_key）与 `agent/workflows/`（state、graph、四节点）全部落地。目录树中 `api/tasks/schema/` 下属填表阶段的 `form_schema.py` 等文件仍为阶段 6 待落形状。容量精算服务（capacity_service.py、schema/budget.py 与 capacity-check 端点）已按产品决策删除（2026-09：1M 上下文模型下容量门禁不再有意义，图片类材料无法估算），生成工作流为 verify_task_files → adapt_source_files → generate_output → validate_model_output 四节点，图片类适配改为占位符通过（不做 OCR）；生成载荷 `images` 分片承载顶层图片与 docx 内嵌图片（base64 data URL，文本侧保留 `[图片k：文档名#媒体名]` 关联占位符，2026-09 多模态批次）。docx 内嵌图片经 `adaptation/embedded_images.py` 按文档序提取（png/jpeg，单图 7MB/单文档 9 张护栏，跳过项占位如实标注），嵌入图字节禁入检查点与日志（captured 排除 + 集成负向断言）。2026-09 第二批次（xlsx 与 PDF 嵌入图，`adaptation/pdf_pages.py` + `embedded_images.extract_xlsx_embedded_images`）行为口径：xlsx 内嵌图经 zip 级提取进入通道；PDF 经 pypdfium2 页级渲染（文字贫乏页或含大幅图片页转 PNG，护栏 8 页/150DPI）——**纯扫描 PDF 不再 FILE_UNREADABLE 阻断**（合成引导文本 + 页图进上下文），文字层 PDF 零渲染零回归，损坏文件仍阻断。2026-09 审查修复轮两项口径：trigger_generation 声明侧适配走 `include_multimodal=False` 轻量模式（仅服务一致性守卫的 file_name+content_hash 比对，页渲染/嵌入图提取只在权威侧跑一遍；轻量模式对 pdf 空文本豁免完整性抛错，由权威侧裁决文件成败）；生成载荷 `images` 分片受总载荷护栏 `MAX_TOTAL_IMAGE_BYTES`（原图合计 20MB，常量单源于 embedded_images）约束，超出按声明序降级并在所属文档 content 末尾如实标注未附上。任务来源文件字节存进程内 TaskFileStore + `backend/data/tmp/<task_id>/` 磁盘兜底，不落库（服务端表零 path 列）。
 
 ## 4. 分层约束
 
@@ -155,7 +154,7 @@ backend/
 |---|---|---|
 | 模块 router（`api/<模块>/router.py`） | 鉴权、DTO 校验、multipart/文件引用接收、调用本模块 service | 拼 Prompt、直接访问 Provider 或数据库、保存客户端路径 |
 | 模块 service（`api/<模块>/service.py` 或 `service/` 目录） | 所有权、整批文件校验、来源文件逐文件 MarkItDown 适配调度、上下文预算、用例编排、事务边界 | 建设资料库、索引或跨任务用户记忆；跨模块 import 其他模块内部文件 |
-| Adaptation | 逐文件调用 MarkItDown 生成模型可读表示、完整性校验、适配版本记录【3.3 变更】 | 按相关性裁剪内容、生成 Fact/Embedding/索引、跨任务缓存适配结果 |
+| Adaptation | 逐文件调用 MarkItDown 生成模型可读表示、完整性校验、docx 内嵌图片提取（`AdaptedFile.embedded_images`，2026-09 多模态批次）、声明侧轻量适配（`include_multimodal=False`：跳过多模态提取，文件级成败由工作流权威侧裁决）、适配版本记录【3.3 变更】 | 按相关性裁剪内容、生成 Fact/Embedding/索引、跨任务缓存适配结果 |
 | Workflow | 状态转换、有限重试、人工暂停和恢复 | 逐文档事实抽取、相关片段检索、信任未校验模型文本 |
 | Provider | 文件准备、模型调用、取消、临时文件删除、错误归一化 | 包含业务状态机或 Excel 写入规则 |
 | Persistence | 用户、远程任务、绑定、最小检查点和审计 | 保存长期个人资料库、客户端绝对路径或完整敏感日志 |
@@ -210,7 +209,7 @@ flowchart LR
 1. 所有文件校验通过前不得调用模型。
 2. 任一 Provider 文件准备失败时，清理本批已创建的临时引用。
 3. 不允许以剩余文件自动继续。
-4. Provider 实际返回容量错误时，整个 Analysis Version 失败并可调整后重试。
+4. Provider 实际返回错误时，整个 Analysis Version 失败并可调整后重试（容量错误映射已随容量门禁移除，2026-09）。
 
 ## 7. Provider 抽象
 
@@ -248,7 +247,7 @@ Provider Registry 负责：
 - 执行 `config → health → auth → structured output → direct context` 检查；
 - 保存当前和上一个可用配置，切换失败时回滚；
 - 为任务固定 Provider Binding；
-- 统一容量、文件、超时、限流、认证和非法输出错误；
+- 统一文件、超时、限流、认证和非法输出错误；
 - 调度临时 Provider 文件的取消与删除。
 
 ## 8. 临时文件生命周期
@@ -315,15 +314,14 @@ cleanup_status
 {
   "data": null,
   "error": {
-    "code": "CONTEXT_CAPACITY_EXCEEDED",
-    "message": "当前材料超出模型一次处理容量，请调整材料后重试",
+    "code": "FILE_UNREADABLE",
     "retryable": false
   },
   "request_id": "req_xxx"
 }
 ```
 
-关键错误码：
+关键错误码（CONTEXT_CAPACITY_EXCEEDED 已随容量门禁移除，2026-09）：
 
 ```text
 AUTH_REQUIRED
@@ -333,7 +331,6 @@ TASK_INVALID_STATE
 FILE_UNSUPPORTED
 FILE_UNREADABLE
 CONTEXT_CHECK_FAILED
-CONTEXT_CAPACITY_EXCEEDED
 PROVIDER_TIMEOUT
 PROVIDER_INVALID_OUTPUT
 PROVIDER_TASK_BINDING_UNAVAILABLE
@@ -356,7 +353,7 @@ Renderer 不得解析供应商错误文本。
 - 未登录、越权和过期 Token 请求被拒绝。
 - 五类 Golden Files 经逐文件 MarkItDown 适配后全部预期内容进入 Provider 输入表示【3.3 变更】。
 - 任一文件适配或准备失败时不发生模型调用。
-- 容量超限时不创建摘要、片段或部分分析结果。
+- 不创建摘要、片段或部分分析结果（容量门禁已移除，但禁截断原则保留）。
 - 主模型调用包含目标表、Form Schema 和全部来源文件引用。
 - 重试保持相同 Analysis Version 和文件 Hash 集合。
 - 所有模型输出通过 Pydantic 校验。
