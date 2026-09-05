@@ -326,6 +326,27 @@ class RemoteTaskRepository(_Repository):
                 task.error_code = error_code
         return interrupted
 
+    def fail_all_analyzing(
+        self, *, error_code: str, session: Session | None = None
+    ) -> list[RemoteTask]:
+        """批量把遗留 analyzing 任务置 failed（服务重启恢复专用，阶段 6 步骤 8）。
+
+        与 ``fail_all_generating`` 同语义：填表分析同样在进程内后台线程执行，
+        进程消亡后遗留的 analyzing 行无法自行到达终态。调用方（启动恢复钩子）
+        会对"该版本已有 analyzed 检查点"的行做二次纠正（改判 analyzed——
+        决策已权威落库可恢复），其余补 failed@interrupted 检查点后可经任务
+        重建重跑。状态字面量锚定口径与 fail_all_generating 相同（导入方向
+        约束，不反向 import task_service 常量）。
+        """
+        with self._session_scope(session, write=True) as active_session:
+            interrupted = list(
+                active_session.scalars(select(RemoteTask).where(RemoteTask.status == "analyzing"))
+            )
+            for task in interrupted:
+                task.status = "failed"
+                task.error_code = error_code
+        return interrupted
+
 
 class WorkflowCheckpointRepository(_Repository):
     """workflow_checkpoint 读写面：检查点保存与按任务版本读取。

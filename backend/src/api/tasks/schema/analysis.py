@@ -338,6 +338,21 @@ class AnalysisResultData(BaseModel):
     )
 
 
+class AnalysisStreamDone(BaseModel):
+    """填表流 done 事件的 data 载荷（与前端 analysisStreamDoneSchema 对齐）。
+
+    生成流与填表流共用 SSE 端点与六事件形态：done 的 result 为本模型
+    （fields 形状）或 GenerationResultData（markdown 形状），二者结构互斥，
+    总线发布期按联合校验（generation_execution._StreamDonePayload）。
+    序列化口径：出栈一律 ``model_dump(exclude_none=True)``——可选字段不输出
+    null 键，与前端冻结 Zod（optional 非 nullable）对齐。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    result: AnalysisResultData = Field(description="分析成功载荷（字段决策清单）")
+
+
 __all__ = [
     "ANALYSIS_OUTPUT_SCHEMA_VERSION",
     "AnalysisAcceptedData",
@@ -347,6 +362,7 @@ __all__ = [
     "AnalysisResultData",
     "AnalysisSourceLocation",
     "AnalysisSourceReference",
+    "AnalysisStreamDone",
     "AnalyzeTriggerData",
     "FieldStatus",
     "FormFieldData",

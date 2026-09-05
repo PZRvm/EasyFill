@@ -13,15 +13,18 @@
 - prompt 指纹：任务未存指纹但请求携带 prompt / 指纹不一致 → 400（固定
   脱敏文案，提示词原文不得出现在错误响应）；
 - 归属守卫：未登录 401、他人任务 403、不存在 404；
-- 幂等受理：注入 fake execution（is_running → True）重复触发 → 两次 202
-  载荷完全相同。
+- 幂等受理：挂起执行器保持"在跑"→ 重复触发 → 两次 202 载荷完全相同。
 
-执行段说明：阶段 6 步骤 4 不实现后台执行（步骤 8 落地），受理后任务停留
-在 analyzing 是计划内过渡态；SSE 事件与终态断言属步骤 8 的测试范围。
+执行段说明（步骤 8 更新）：202 即提交真后台执行（LangGraph 填表工作流），
+受理层断言经挂起桩（HangingAnalysisRunner）获得确定性的 analyzing 停留；
+SSE 事件序、终态与恢复断言见 test_analysis_stream.py 与
+integration/test_analysis_recovery.py。
 """
 
 import io
 import json
+import threading
+from typing import Any
 
 import pytest
 from flask import Flask
@@ -91,15 +94,44 @@ FORM_SCHEMA = {
 SANITIZED_REQUEST_MESSAGE = "请求参数无效：任务参数不符合要求"
 
 
-class FakeRunningExecution:
-    """幂等用例注入的假执行服务：is_running 恒 True（复刻"执行器在跑"判定输入）。"""
+class HangingAnalysisRunner:
+    """挂起桩：进入 run 即阻塞等待 release（步骤 8 起 202 即真后台执行，
+    受理层断言需要确定性的"analyzing 停留"手段——release 前执行体不推进）。
+
+    满足 AnalysisRunner 协议形状（run 返回 AnalysisOutput）；released 后返回
+    最小合法决策载荷，供 teardown 前后台线程正常收尾。
+    """
 
     def __init__(self) -> None:
-        self.checked: list[str] = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.contexts: list[Any] = []
 
-    def is_running(self, task_id: str) -> bool:
-        self.checked.append(task_id)
-        return True
+    def run(self, context, adapted_files):
+        from src.api.tasks.schema.analysis import AnalysisFieldDecision, AnalysisResultData
+
+        self.contexts.append(context)
+        self.entered.set()
+        assert self.release.wait(timeout=10), "挂起桩释放超时"
+        result = AnalysisResultData(
+            task_id=context.task_id,
+            status="analyzed",
+            analysis_version=context.analysis_version,
+            fields=[
+                AnalysisFieldDecision(
+                    field_id="field_name",
+                    label="姓名",
+                    required=True,
+                    status="Missing",
+                    candidates=[],
+                    user_modified=False,
+                    requires_review=True,
+                )
+            ],
+        )
+        from src.api.tasks.service.task_service import AnalysisOutput
+
+        return AnalysisOutput(result=result)
 
 
 @pytest.fixture(autouse=True)
@@ -227,21 +259,31 @@ def _error_of(response) -> dict:
 
 
 class TestAnalyzeAcceptance:
-    def test_valid_form_fill_accepted_202(self, client, token):
-        """合法受理：202 + AnalysisAcceptedData 同构载荷，任务进入 analyzing。"""
-        task_id = _prepared_task(client, token)
-        response = _analyze(client, token, task_id)
+    def test_valid_form_fill_accepted_202(self, client, token, tasks_app):
+        """合法受理：202 + AnalysisAcceptedData 同构载荷，任务进入 analyzing。
 
-        assert response.status_code == 202, response.get_json()
-        data = response.get_json()["data"]
-        assert data["task_id"] == task_id
-        assert data["status"] == "analyzing"
-        assert data["stream_path"] == f"/api/tasks/{task_id}/events"
-        assert data["analysis_version"] == 1
+        步骤 8 起 202 即提交真后台执行：注入挂起桩冻结执行体（release 前不
+        推进），"GET status 为 analyzing"才是确定性断言而非竞态。
+        """
+        hanging = HangingAnalysisRunner()
+        tasks_app.config["TASKS_ANALYSIS_RUNNER"] = hanging
+        try:
+            task_id = _prepared_task(client, token)
+            response = _analyze(client, token, task_id)
 
-        status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
-        assert status["status"] == "analyzing"
-        assert status["task_type"] == "form_fill"
+            assert response.status_code == 202, response.get_json()
+            data = response.get_json()["data"]
+            assert data["task_id"] == task_id
+            assert data["status"] == "analyzing"
+            assert data["stream_path"] == f"/api/tasks/{task_id}/events"
+            assert data["analysis_version"] == 1
+
+            assert hanging.entered.wait(timeout=10), "执行体应已进入 run"
+            status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
+            assert status["status"] == "analyzing"
+            assert status["task_type"] == "form_fill"
+        finally:
+            hanging.release.set()
 
     def test_valid_with_matching_prompt_202(self, client, token):
         """创建时携带提示词的填表任务：analyze 重新提交同文 → 指纹一致受理。"""
@@ -449,26 +491,25 @@ class TestAnalyzeIdempotency:
     def test_retrigger_while_running_same_payload(self, client, token, tasks_app):
         """analyzing 且执行器在跑 → 重复触发幂等返回同一 202 载荷。
 
-        注入 fake execution（is_running 恒 True）复刻"执行器在跑"判定输入：
-        第二次触发不再走校验链与状态写入，直接返回同一受理载荷。
+        步骤 8 起用真实执行服务 + 挂起执行器（进入 run 后不推进）：第一次
+        触发受理并保持"在跑"，第二次触发命中幂等分支直接返回同一载荷——
+        不再需要假执行服务（is_running 由真实线程池判定）。
         """
-        task_id = _prepared_task(client, token)
-        fake = FakeRunningExecution()
-        original = tasks_app.extensions.get(GENERATION_EXECUTION_EXTENSION_KEY)
-        tasks_app.extensions[GENERATION_EXECUTION_EXTENSION_KEY] = fake
+        hanging = HangingAnalysisRunner()
+        tasks_app.config["TASKS_ANALYSIS_RUNNER"] = hanging
         try:
+            task_id = _prepared_task(client, token)
             first = _analyze(client, token, task_id)
             assert first.status_code == 202, first.get_json()
+            assert hanging.entered.wait(timeout=10), "执行体应已进入 run"
 
             second = _analyze(client, token, task_id)
             assert second.status_code == 202, second.get_json()
             assert second.get_json()["data"] == first.get_json()["data"]
-            # 在跑判定的确定性证据：首次触发时任务尚为 files_received（短路条件
-            # 不满足，不触达执行服务），重触发时任务已是 analyzing → 恰好查询一次
-            assert fake.checked == [task_id]
 
+            # 在跑判定的确定性证据：幂等分支短路后不再触达执行器（run 只进入一次）
+            assert len(hanging.contexts) == 1
             status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
             assert status["status"] == "analyzing"
         finally:
-            # 还原真实执行服务，保证夹具 teardown 的 shutdown 语义不变
-            tasks_app.extensions[GENERATION_EXECUTION_EXTENSION_KEY] = original
+            hanging.release.set()

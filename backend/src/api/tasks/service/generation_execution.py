@@ -38,13 +38,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.api.tasks.schema.analysis import AnalysisResultData
 from src.api.tasks.schema.generation import (
+    GenerationResultData,
     GenerationStreamCancelled,
     GenerationStreamDelta,
-    GenerationStreamDone,
     GenerationStreamError,
     GenerationStreamMeta,
     GenerationStreamStatus,
@@ -83,10 +84,27 @@ _EVENT_MODELS: dict[str, type[BaseModel]] = {
     "meta": GenerationStreamMeta,
     "status": GenerationStreamStatus,
     "delta": GenerationStreamDelta,
-    "done": GenerationStreamDone,
+    "done": None,  # 占位：下方 _StreamDonePayload 联合模型填充（类型注解需要先定义）
     "error": GenerationStreamError,
     "cancelled": GenerationStreamCancelled,
 }
+
+
+class _StreamDonePayload(BaseModel):
+    """done 事件载荷的联合校验【阶段 6 步骤 8】：生成与填表二选一。
+
+    - 生成流：result = GenerationResultData（markdown + artifact_meta 形状）；
+    - 填表流：result = AnalysisResultData（fields 形状，不发布 delta）。
+    两者结构互斥（必填键不重叠），Pydantic 联合按先 Generation 后 Analysis
+    的顺序尝试；extra=forbid 防止发布方夹带未冻结键。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    result: GenerationResultData | AnalysisResultData
+
+
+_EVENT_MODELS["done"] = _StreamDonePayload
 
 
 def is_generation_cancelled(error: BaseException) -> bool:
@@ -449,20 +467,25 @@ def _ensure_interrupted_checkpoint(
 
 
 def recover_interrupted_generations(database_url: str) -> int:
-    """服务启动恢复：遗留 generating 任务批量置 failed(GENERATION_INTERRUPTED)。
+    """服务启动恢复：遗留 generating/analyzing 任务批量确定性收口。
 
-    语义（计划 §5 步骤 6）：
+    语义（计划 §5 步骤 6 / 阶段 6 步骤 8 扩展）：
     - 生成在进程内后台线程执行，进程崩溃/重启后执行线程与暂存（TaskFileStore
       内存索引）一并消亡，遗留的 generating 任务永远无法自行到达终态——本
       函数在启动期把它们一次性收口为 failed，客户端可感知失败并经任务重建
       （restart_version 派生新 Analysis Version）重跑全链路；
+    - 【阶段 6】遗留 analyzing 同口径置 failed(GENERATION_INTERRUPTED)；
+      例外：该版本已有 analyzed 检查点（崩溃发生在"决策已落检查点、状态未
+      写库"的窗口期）的任务改判为 analyzed——决策是权威产出且可恢复（GET
+      analysis_result 可取），不误判失败，也不补写 failed@interrupted；
+    - analyzed 是稳定暂停态（决策在检查点、无执行线程依赖），零触碰；
     - 全程经仓储方法（ORM）完成，无裸 SQL；状态翻转与检查点补写在同一事务
       内原子提交（任一步失败整体回滚，下次启动重试）；
     - 恢复使用短生命周期 engine（用毕 dispose），不与应用/执行器的惰性连接
       池共享——启动期一次性动作，不留驻连接。
 
-    返回被恢复的任务数（0 = 无遗留）。调用方（create_app）负责容错：恢复
-    失败不得阻断服务启动。
+    返回被恢复（状态被改写）的任务数（0 = 无遗留）。调用方（create_app）
+    负责容错：恢复失败不得阻断服务启动。
     """
     engine = create_database_engine(database_url)
     try:
@@ -476,11 +499,38 @@ def recover_interrupted_generations(database_url: str) -> int:
                 )
                 for task in interrupted:
                     _ensure_interrupted_checkpoint(checkpoints, task, session=session)
-        if interrupted:
+                # 阶段 6：analyzing 遗留行收口（analyzed 检查点在者改判 analyzed）
+                analyzing = tasks.fail_all_analyzing(
+                    error_code=CODE_GENERATION_INTERRUPTED, session=session
+                )
+                for task in analyzing:
+                    if _has_analyzed_checkpoint(checkpoints, task, session=session):
+                        # 状态字面量 "analyzed" 是 task_service 状态机冻结值：本模块被
+                        # task_service 依赖，不能反向 import 常量（与 generating 字面量
+                        # 同口径），以字面量 + 注释锚定
+                        tasks.update_status(task.id, status="analyzed", session=session)
+                    else:
+                        _ensure_interrupted_checkpoint(checkpoints, task, session=session)
+        recovered = len(interrupted) + len(analyzing)
+        if recovered:
             _logger.info(
-                "启动恢复：%d 个遗留 generating 任务已置 failed(GENERATION_INTERRUPTED)",
-                len(interrupted),
+                "启动恢复：%d 个遗留 generating/analyzing 任务已收口"
+                "（failed(GENERATION_INTERRUPTED) 或 analyzed 纠正）",
+                recovered,
             )
-        return len(interrupted)
+        return recovered
     finally:
         engine.dispose()
+
+
+def _has_analyzed_checkpoint(
+    checkpoints: WorkflowCheckpointRepository, task: RemoteTask, *, session: Session
+) -> bool:
+    """判定该（任务，版本）是否已有 analyzed 检查点（决策已权威落库）。
+
+    "analyzed" 是填表工作流终态检查点的 workflow_state 冻结值（graph.py 的
+    CHECKPOINT_ANALYZED）；不 import 该常量的原因与 _is_terminal_checkpoint
+    相同（模块导入环）。
+    """
+    rows = checkpoints.list_by_task_version(task.id, task.analysis_version, session=session)
+    return any(row.workflow_state == "analyzed" for row in rows)

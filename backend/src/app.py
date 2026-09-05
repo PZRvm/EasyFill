@@ -22,7 +22,10 @@ import time
 from flask import Flask, g, has_request_context, jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from src.agent.workflows import build_langgraph_generation_runner
+from src.agent.workflows import (
+    build_langgraph_analysis_runner,
+    build_langgraph_generation_runner,
+)
 from src.api.auth import auth_blueprint
 from src.api.health.router import health_blueprint
 from src.api.provider.router import provider_blueprint
@@ -68,6 +71,9 @@ def create_app(config_object: BaseConfig | None = None) -> Flask:
     # 阶段 5 步骤 8：生成执行器注入 LangGraph 工作流实现（router 注入缝不变，
     # 测试仍可经同键覆盖；执行器惰性建连，应用工厂期无任何连接副作用）
     app.config["TASKS_GENERATION_RUNNER"] = build_langgraph_generation_runner(config)
+    # 阶段 6 步骤 8：填表分析执行器注入（与生成同缝同模式——router 从本键
+    # 读取注入 TaskService.analysis_runner，测试可经同键覆盖为可控桩）
+    app.config["TASKS_ANALYSIS_RUNNER"] = build_langgraph_analysis_runner(config)
     # SSE 流式改造批次步骤 2：进程级生成执行服务单例（线程池 + 每任务事件总线
     # 登记表）挂 extensions，router 每请求注入 TaskService——TaskService 每请求
     # 构造，执行器表必须进程级共享；线程池惰性建线程，工厂期零线程副作用。

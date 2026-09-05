@@ -18,11 +18,12 @@
 - 容量精算（capacity-check 端点）已按产品决策移除（2026-09：1M 上下文
   模型下容量门禁不再有意义，图片类材料无法估算），files_received 后
   直接进入 generate；
-- 填表分析触发（阶段 6 步骤 4）：analyze 受理段与 generate 同模式——
-  类型/状态机/声明/prompt 指纹四重校验通过后置 analyzing 并返回 202；
-  后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 analysis_runner
-  组装执行体提交 generation_execution），本波次任务停留在 analyzing
-  是计划内过渡态。
+- 填表分析触发（阶段 6 步骤 4/8）：analyze 受理段与 generate 同模式——
+  类型/状态机/声明/prompt 指纹四重校验通过后置 analyzing、提交后台执行体
+  并返回 202；执行段（声明侧轻量适配 → 填表工作流 → 产物复核 → analyzed
+  落库 → 清暂存）在 generation_execution 的 easyfill-gen 后台线程运行，
+  字段决策经 SSE done 事件携带（填表流不发布 delta），服务端唯一决策
+  留档位是该版本 analyzed 检查点的 field_decisions_json。
 """
 
 import hashlib
@@ -602,6 +603,11 @@ class AnalysisContext:
     form_schema: FormSchemaData
     target_file_name: str
     declared_sources: tuple[SourceDeclaration, ...]
+    # 事件出口【阶段 6 步骤 8】：与 GenerationContext.event_sink 同语义——由
+    # 后台执行段把任务总线适配注入（status 经工作流在真实到达节点时发布）；
+    # 回调对象只在执行线程栈内存中传递，与 prompt 同列禁止写入任何日志/
+    # 检查点/持久层；None 表示无事件消费方（执行器保持非事件行为）
+    event_sink: Callable[[str, dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1165,9 +1171,9 @@ class TaskService:
         - prompt 指纹比对：填表选填——任务未存指纹且请求未携带则放行，其余
           不一致一律 400（复用 generate 的归一与哈希口径）。
 
-        后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 analysis_runner
-        组装执行体提交 generation_execution）：本步骤置 analyzing 后直接返回
-        202，任务停留在 analyzing 是计划内的过渡态。
+        后台执行段（阶段 6 步骤 8）：全部校验通过后组装 AnalysisContext 提交
+        generation_execution 后台线程（meta + 节点 status + done/error/cancelled
+        事件，不发布 delta），同步段立即返回 202 受理载荷。
         """
         task = self._owned_task(task_id, user_id)
         if task.task_type != TASK_TYPE_FORM_FILL:
@@ -1268,10 +1274,111 @@ class TaskService:
         # 全部校验通过才落状态：任一失败任务保持原状（受理原子语义）
         self._tasks.update_status(task_id, status=STATUS_ANALYZING, error_code=None)
 
-        # 后台执行段与 SSE 事件在阶段 6 步骤 8 落地（届时经 self._analysis_runner
-        # 组装 AnalysisContext 并提交 generation_execution）：本步骤受理后任务
-        # 停留在 analyzing 是计划内过渡态，此处不调用 execution.submit。
+        # 执行服务与执行器必须就位（应用工厂默认注入 LangGraph 填表工作流）：
+        # fail-fast 好过"受理后永远停在 analyzing"的静默退化
+        if self._execution is None:
+            raise RuntimeError(
+                "GenerationExecutionService 未注入：trigger_analysis 需要"
+                "进程级执行服务（由 router 从 app.extensions 注入）"
+            )
+        if self._analysis_runner is None:
+            raise RuntimeError(
+                "AnalysisRunner 未注入：trigger_analysis 需要填表分析执行器"
+                "（由 router 从应用配置 TASKS_ANALYSIS_RUNNER 注入）"
+            )
+
+        # 原文只随本上下文进入执行线程栈（闭包持有至执行结束），任何日志/
+        # 检查点/持久层都不得出现原文；声明快照（form_schema/来源）随上下文
+        # 进入工作流供载荷组装与校验器复核
+        context = AnalysisContext(
+            task_id=task.id,
+            task_type=task.task_type,
+            analysis_version=task.analysis_version,
+            prompt=normalized_prompt,
+            provider_binding={
+                "provider_id": task.provider_id,
+                "model_id": task.model_id,
+                "adapter_version": task.adapter_version,
+                "capability_version": task.capability_version,
+            },
+            request_id=request_id,
+            form_schema=form_schema,
+            target_file_name=target_file.file_name,
+            declared_sources=tuple(sources),
+        )
+        meta_payload = {
+            "request_id": request_id,
+            "task_id": task.id,
+            "analysis_version": task.analysis_version,
+            "provider": {"provider_id": task.provider_id, "model_id": task.model_id},
+            "replayed": False,
+        }
+        self._execution.submit(
+            task_id=task.id,
+            meta_payload=meta_payload,
+            segment=lambda bus: self._execute_analysis_segment(bus, context=context),
+        )
         return _analysis_accepted_payload(task)
+
+    def _execute_analysis_segment(
+        self, bus: GenerationEventBus, *, context: AnalysisContext
+    ) -> dict[str, Any]:
+        """填表分析后台执行段（在 easyfill-gen 线程运行，非 HTTP 请求栈）。
+
+        结构与生成执行段同构（阶段 6 步骤 8）：声明侧轻量适配 → runner.run
+        （LangGraph 填表工作流：verify → adapt → analyze_direct_context →
+        validate，节点真实到达时经 event_sink 发 status 事件）→ 产物复核 →
+        analyzed 落库（决策检查点由 runner 在 run 内保存）→ 清暂存 → 返回
+        done 事件载荷（填表流不发布 delta——结构化决策无逐字渲染语义）。
+
+        异常口径（执行服务把异常包装为终态事件）：
+        - EasyFillError → 任务转 failed（error_code 落库）后原样抛出 → error 事件；
+        - 协作取消信号 → 直接穿透（cancelled 终态已由取消端点落库）；
+        - 未归一异常 → 任务转 failed(INTERNAL_ERROR) 后归一为 EasyFillError
+          抛出 → error 事件（后台线程没有 HTTP 栈兜底，不允许卡死在 analyzing）。
+        """
+
+        def _sink(event: str, data: dict[str, Any]) -> None:
+            # 事件出口 → 任务总线适配：填表流无 delta，其余事件经通用 publish
+            # 按联合冻结模型 fail-fast 校验（出口异常由工作流侧捕获告警）
+            bus.publish(event, data)
+
+        try:
+            adapted = self._adapt_stored_files(context.task_id)
+            output = self._analysis_runner.run(replace(context, event_sink=_sink), adapted)
+            # 产物复核（最小口径）：决策非空——深度校验（字段集合一致/来源归属/
+            # 四状态语义）已由工作流内的 validate_analysis_output 校验器完成
+            if not output.result.fields:
+                raise EasyFillError(
+                    CODE_PROVIDER_INVALID_OUTPUT,
+                    GENERATION_OUTPUT_INVALID_MESSAGE,
+                    status_code=502,
+                    retryable=False,
+                )
+        except EasyFillError as error:
+            self._tasks.update_status(context.task_id, status=STATUS_FAILED, error_code=error.code)
+            raise
+        except Exception as error:
+            if is_generation_cancelled(error):
+                # 协作取消穿透：cancelled 终态由取消端点保证，不在此改写状态
+                raise
+            _logger.exception("填表分析执行段未归一异常：task=%s", context.task_id)
+            self._tasks.update_status(
+                context.task_id, status=STATUS_FAILED, error_code=CODE_INTERNAL_ERROR
+            )
+            raise EasyFillError(
+                CODE_INTERNAL_ERROR,
+                INTERNAL_ERROR_MESSAGE,
+                status_code=500,
+                retryable=True,
+            ) from error
+
+        self._tasks.update_status(context.task_id, status=STATUS_ANALYZED, error_code=None)
+        # 分析完成后目标表与来源不再需要：清空暂存（内存 + 磁盘兜底目录）
+        self._file_store.remove(context.task_id)
+        # exclude_none：可选字段不输出 null 键（前端冻结 Zod 为 optional 非
+        # nullable，null 键会在契约校验处整载荷被拒——波次 3 登记的偏离 ⑥）
+        return {"result": output.result.model_dump(exclude_none=True)}
 
     # ---- 状态查询 / 取消 ----------------------------------------------------
 
