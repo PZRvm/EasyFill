@@ -3,6 +3,9 @@
 职责（阶段 5 计划步骤 7）：
 - ``structured_generate`` 对生成任务输出确定性 Markdown——回显"排序后的来源
   清单 + 任务提示词 + 分析版本号"三要素，同输入必同输出（不掺随机数、不读时钟）；
+- ``structured_generate_stream``（SSE 流式改造批次 2026-09-05）把同一份确定性
+  Markdown 按行切块逐块 yield delta、末块 yield final——累积全文与非流式基线
+  逐字符一致；块间延时默认 0（E2E 稳定），测试可经构造参数注入观察真·流式；
 - 失败注入与前端引擎同源：构造参数 failure 或来源文件名标记（"模拟AI超时" /
   "模拟结构化异常"）触发 ``PROVIDER_TIMEOUT`` / ``PROVIDER_INVALID_OUTPUT``，
   供工作流与集成测试复现失败路径；
@@ -15,7 +18,8 @@
 - 检查时间戳经 now_fn 注入（默认北京墙钟），不影响生成产物内容。
 """
 
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
@@ -26,6 +30,9 @@ from src.agent.providers.base import (
     ProviderCheckResult,
     ProviderDescriptor,
     ProviderFileRef,
+    StreamDelta,
+    StreamEvent,
+    StreamFinal,
     WholeFileInput,
 )
 from src.errors import (
@@ -169,10 +176,19 @@ class MockProvider:
         *,
         failure: MockFailureMode = "none",
         now_fn: Callable[[], datetime] = beijing_now,
+        stream_chunk_delay_seconds: float = 0.0,
     ) -> None:
-        """failure 为构造级注入开关；now_fn 供测试注入固定时钟（不进产物）。"""
+        """failure 为构造级注入开关；now_fn 供测试注入固定时钟（不进产物）。
+
+        stream_chunk_delay_seconds 是流式方法的块间延时注入缝：默认 0 保证
+        E2E 稳定（不读时钟语义不受影响），测试可设 0.005（5ms）观察真·流式；
+        只影响流式产出的节奏，不影响产物内容（确定性输出契约不变）。
+        """
+        if stream_chunk_delay_seconds < 0:
+            raise ValueError("stream_chunk_delay_seconds 必须为非负数（秒）")
         self._failure = failure
         self._now_fn = now_fn
+        self._stream_chunk_delay_seconds = stream_chunk_delay_seconds
         # 已取消的请求 ID 集合：供测试断言 cancel 语义（进程内、非持久化）
         self._cancelled_request_ids: set[str] = set()
 
@@ -294,26 +310,30 @@ class MockProvider:
                 retryable=False,
             )
 
-    def structured_generate(
-        self,
-        *,
-        operation: str,
-        payload: dict[str, Any],
-        response_schema: type[BaseModel],
-    ) -> BaseModel:
-        """确定性生成：按 response_schema 字段名产出候选载荷并校验。
+    @staticmethod
+    def _deterministic_markdown(payload: Mapping[str, Any]) -> str:
+        """按"来源清单 + 提示词 + 版本"构建确定性 Markdown（非流式/流式共用）。
 
-        Mock 只实现生成语义：任意 operation 都按"来源清单 + 提示词 + 版本"
-        构建 Markdown；候选载荷按 schema 声明的字段名填充（markdown/version/
-        analysis_version/task_id/provider_id），schema 声明了无法确定性提供的
-        必填字段时校验失败，归一为 PROVIDER_INVALID_OUTPUT。
+        payload.images（多模态分片）按协议忽略：Mock 无真实模型，图片字节
+        不参与确定性产物的构建与切块。
         """
-        self._raise_injected_failure(payload)
         version = int(payload.get("analysis_version") or 1)
         prompt = str(payload.get("prompt") or "")
-        markdown = build_generation_markdown(_extract_source_file_names(payload), prompt, version)
+        return build_generation_markdown(_extract_source_file_names(payload), prompt, version)
 
-        # 候选值表：键为常见确定性字段名，仅当 schema 声明时才进入候选载荷
+    @staticmethod
+    def _validated_model(
+        payload: Mapping[str, Any],
+        markdown: str,
+        response_schema: type[BaseModel],
+    ) -> BaseModel:
+        """候选载荷构建 + response_schema 校验（非流式/流式两条路径共用）。
+
+        候选值表的键为常见确定性字段名，仅当 schema 声明时才进入候选载荷；
+        schema 声明了无法确定性提供的必填字段时校验失败，归一为
+        PROVIDER_INVALID_OUTPUT（对外文案固定脱敏）。
+        """
+        version = int(payload.get("analysis_version") or 1)
         candidate_pool: dict[str, Any] = {
             "markdown": markdown,
             "content": markdown,
@@ -331,10 +351,55 @@ class MockProvider:
         try:
             return response_schema.model_validate(candidate)
         except ValidationError as error:
-            # 结构化输出未过校验：归一 PROVIDER_INVALID_OUTPUT（对外文案固定脱敏）
             raise EasyFillError(
                 CODE_PROVIDER_INVALID_OUTPUT,
                 INVALID_OUTPUT_MESSAGE,
                 status_code=502,
                 retryable=False,
             ) from error
+
+    def structured_generate(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[BaseModel],
+    ) -> BaseModel:
+        """确定性生成：按 response_schema 字段名产出候选载荷并校验。
+
+        Mock 只实现生成语义：任意 operation 都按"来源清单 + 提示词 + 版本"
+        构建 Markdown；schema 声明了无法确定性提供的必填字段时校验失败，
+        归一为 PROVIDER_INVALID_OUTPUT。
+        """
+        self._raise_injected_failure(payload)
+        markdown = self._deterministic_markdown(payload)
+        return self._validated_model(payload, markdown, response_schema)
+
+    def structured_generate_stream(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[BaseModel],
+    ) -> Iterator[StreamEvent]:
+        """确定性流式生成：Markdown 按行切块逐块 delta，末块 final。
+
+        协议义务与口径：
+        - 累积全文与非流式基线逐字符一致（同一确定性 Markdown 切块而来），
+          切块用 ``splitlines(keepends=True)``——每块恰为"一行 + 行尾符"，
+          拼接后无损还原原文（含换行以外的行边界字符场景）；
+        - final 先行校验再流出（校验失败在首个事件前抛 PROVIDER_INVALID_OUTPUT，
+          消费方不会收到"半流后失败"的歧义形态）；失败注入同非流式口径，
+          在流首生效；
+        - payload.images 按协议忽略（确定性产物不消费图片字节）；
+        - 块间延时默认 0（构造注入），只影响节奏不影响内容。
+        """
+        # 失败注入与确定性产物在流首一次性求值：错误在任何 delta 之前抛出
+        self._raise_injected_failure(payload)
+        markdown = self._deterministic_markdown(payload)
+        final_model = self._validated_model(payload, markdown, response_schema)
+        for line in markdown.splitlines(keepends=True):
+            if self._stream_chunk_delay_seconds > 0:
+                time.sleep(self._stream_chunk_delay_seconds)
+            yield StreamDelta(text=line)
+        yield StreamFinal(result=final_model)

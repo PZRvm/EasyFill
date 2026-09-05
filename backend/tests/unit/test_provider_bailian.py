@@ -1,6 +1,6 @@
 """百炼 Provider 单元测试：全部经 httpx.MockTransport 注入，绝不外呼真实百炼。
 
-覆盖（阶段 5 步骤 7 验收口径）：
+覆盖（阶段 5 步骤 7 + SSE 流式改造批次验收口径）：
 - chat completions 成功路径：JSON 模式与 Markdown 原文模式均通过 response_schema
   校验返回（同输入同断言，与 Mock Provider 共享生成语义契约）；
 - 错误归一：超时/网络不可达/429/5xx → PROVIDER_TIMEOUT（retryable）；
@@ -8,6 +8,9 @@
   PROVIDER_INVALID_OUTPUT；
 - 检查链：validate_config（无网络）、health/auth（/models 探针）、
   structured_output（最小 JSON 探针）；
+- 流式生成（SSE 批次）：stream=true 逐行解析 SSE 增量（含多模态 content
+  分片原样携带）、累积全文 == 非流式基线、中途传输错误归一
+  PROVIDER_TIMEOUT、final 校验失败归一 PROVIDER_INVALID_OUTPUT；
 - 安全断言：API Key 只出现在请求头，任何错误对象与文案中不出现 Key 原值；
   base_url 可配置。
 """
@@ -21,6 +24,7 @@ from pydantic import BaseModel
 
 from src.agent.providers.auth.api_key import ApiKeyMaterial
 from src.agent.providers.bailian import BailianProvider
+from src.agent.providers.base import StreamDelta, StreamFinal
 from src.errors import (
     CODE_PROVIDER_INVALID_OUTPUT,
     CODE_PROVIDER_TASK_BINDING_UNAVAILABLE,
@@ -55,6 +59,26 @@ def _chat_response(content: str) -> httpx.Response:
         200,
         json={"choices": [{"message": {"role": "assistant", "content": content}}]},
     )
+
+
+def _sse_chunk_line(delta_content: str) -> str:
+    """构造单条 OpenAI 兼容 SSE data 行（choices[0].delta.content 形状）。"""
+    payload = json.dumps({"choices": [{"delta": {"content": delta_content}}]}, ensure_ascii=False)
+    return f"data: {payload}\n\n"
+
+
+def _sse_response(*pieces: str, extra_lines: tuple[str, ...] = ()) -> httpx.Response:
+    """构造流式应答：pieces 为增量文本序列，末尾补 [DONE] 终止标记。
+
+    extra_lines 允许在增量行之间插入非增量行（注释保活/role 声明/usage 汇总），
+    验证解析器的容忍口径。
+    """
+    body = ""
+    for piece in pieces:
+        body += _sse_chunk_line(piece)
+        body += "".join(f"{line}\n\n" for line in extra_lines)
+    body += "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode("utf-8"))
 
 
 def _provider(handler, **overrides) -> BailianProvider:
@@ -403,3 +427,247 @@ class TestFileCapabilities:
         assert capabilities.supports_cancellation is False
         assert capabilities.supports_temporary_file_delete is False
         assert capabilities.auth_modes == ["api_key"]
+
+
+def _consume_stream(provider, *, payload, response_schema):
+    """收集流式事件：中途抛错时先返回已收到的部分（供"中断前已收到增量"断言）。"""
+    events = []
+    for event in provider.structured_generate_stream(
+        operation="generate_output", payload=payload, response_schema=response_schema
+    ):
+        events.append(event)
+    return events
+
+
+class TestStructuredGenerateStream:
+    """流式生成（SSE 批次）：stream=true 解析/多模态携带/错误归一/基线等价。"""
+
+    def test_stream_accumulates_deltas_and_yields_validated_final(self):
+        full_text = "# 生成结果\n\n正文第一段\n\n结论"
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            # 额外插入：注释保活行与 role 声明块（均不产生增量，验证容忍口径）
+            return _sse_response(
+                "# 生成结果\n\n",
+                "正文第一段\n\n",
+                "结论",
+                extra_lines=(
+                    ": keep-alive",
+                    json.dumps({"choices": [{"delta": {"role": "assistant"}}]}),
+                ),
+            )
+
+        provider = _provider(handler)
+        events = _consume_stream(
+            provider,
+            payload={
+                "task_id": "t1",
+                "analysis_version": 2,
+                "prompt": "p",
+                "sources": [{"file_name": "a.txt", "content": "正文"}],
+            },
+            response_schema=GenerationOutput,
+        )
+
+        deltas = [event for event in events if isinstance(event, StreamDelta)]
+        finals = [event for event in events if isinstance(event, StreamFinal)]
+        # 增量拼接 == 完整应答；非增量行不产生 delta
+        assert [delta.text for delta in deltas] == ["# 生成结果\n\n", "正文第一段\n\n", "结论"]
+        assert len(finals) == 1
+        assert events[-1] is finals[0]
+        final = finals[0].result
+        assert isinstance(final, GenerationOutput)
+        assert final.markdown == full_text
+        assert final.analysis_version == 2
+        # 请求形状：POST /chat/completions + stream 位 + Bearer 头
+        request = captured[0]
+        assert request.method == "POST"
+        assert request.url.path.endswith(CHAT_COMPLETIONS_URL_PATH)
+        assert request.headers["Authorization"] == f"Bearer {SENTINEL_KEY}"
+        body = json.loads(request.content)
+        assert body["stream"] is True
+        # 原文模式不强制 JSON 格式
+        assert "response_format" not in body
+
+    def test_stream_request_carries_multimodal_content_parts(self):
+        """多模态流式请求：用户消息仍为 image_url 内容分片数组，原样携带。"""
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _sse_response("# 生成结果")
+
+        provider = _provider(handler)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(b"img-bytes").decode()
+        _consume_stream(
+            provider,
+            payload={
+                "task_id": "t1",
+                "analysis_version": 1,
+                "prompt": "生成简历",
+                "sources": [{"file_name": "材料.txt", "content": "正文"}],
+                "images": [{"file_name": "个人照.jpg", "data_url": data_url}],
+            },
+            response_schema=GenerationOutput,
+        )
+
+        body = json.loads(captured[0].content)
+        assert body["stream"] is True
+        user_message = body["messages"][1]
+        # 多模态形态与非流式同形：content 是分片数组（文本在前、图片随后）
+        assert isinstance(user_message["content"], list)
+        text_part = user_message["content"][0]
+        assert text_part["type"] == "text"
+        assert "生成简历" in text_part["text"]
+        assert "base64" not in text_part["text"]
+        assert user_message["content"][1] == {
+            "type": "image_url",
+            "image_url": {"url": data_url},
+        }
+
+    def test_stream_accumulation_equals_nonstream_baseline(self):
+        """核心契约：流式累积全文 == 同输入的非流式基线。"""
+        full_text = "# 标题\n\n第一段正文\n\n第二段正文\n\n结论段"
+
+        def stream_handler(request: httpx.Request) -> httpx.Response:
+            return _sse_response("# 标题\n\n", "第一段正文\n\n", "第二段正文\n\n", "结论段")
+
+        def nonstream_handler(request: httpx.Request) -> httpx.Response:
+            return _chat_response(full_text)
+
+        stream_provider = _provider(stream_handler)
+        nonstream_provider = _provider(nonstream_handler)
+        payload = {
+            "task_id": "t1",
+            "analysis_version": 5,
+            "prompt": "p",
+            "sources": [{"file_name": "a.txt", "content": "正文"}],
+        }
+
+        events = _consume_stream(stream_provider, payload=payload, response_schema=GenerationOutput)
+        accumulated = "".join(event.text for event in events if isinstance(event, StreamDelta))
+        baseline = nonstream_provider.structured_generate(
+            operation="generate_output", payload=payload, response_schema=GenerationOutput
+        )
+        assert accumulated == full_text == baseline.markdown
+
+    def test_stream_json_mode_parses_accumulated_json(self):
+        # JSON 模式流式：跨增量撕裂的 JSON 文本累积后仍可解析
+        json_text = json.dumps({"answer": 42}, ensure_ascii=False)
+        middle = len(json_text) // 2
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _sse_response(json_text[:middle], json_text[middle:])
+
+        provider = _provider(handler)
+        events = _consume_stream(
+            provider,
+            payload={"task_id": "t1", "prompt": "计算", "sources": []},
+            response_schema=Answer,
+        )
+        finals = [event for event in events if isinstance(event, StreamFinal)]
+        assert len(finals) == 1
+        assert isinstance(finals[0].result, Answer)
+        assert finals[0].result.answer == 42
+        # JSON 模式流式请求同时携带 json_object 与 stream 位
+        body = json.loads(captured[0].content)
+        assert body["stream"] is True
+        assert body["response_format"] == {"type": "json_object"}
+
+    def test_stream_midstream_transport_error_maps_to_provider_timeout(self):
+        """中途传输错误归一 PROVIDER_TIMEOUT：中断前已收到的增量保持可见。"""
+
+        def interrupted_content():
+            # 首块正常送达，第二块读取时上游断流（读超时/连接中断同型）
+            yield _sse_chunk_line("第一段\n\n").encode("utf-8")
+            raise httpx.ReadTimeout("模拟流中途断开")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=interrupted_content())
+
+        provider = _provider(handler)
+        received = []
+        with pytest.raises(EasyFillError) as excinfo:
+            for event in provider.structured_generate_stream(
+                operation="generate_output",
+                payload={"task_id": "t1", "analysis_version": 1, "prompt": "p", "sources": []},
+                response_schema=GenerationOutput,
+            ):
+                received.append(event)
+        # 中断前已收到增量，随后归一为 PROVIDER_TIMEOUT（retryable、不裸抛 httpx）
+        assert [event.text for event in received] == ["第一段\n\n"]
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+        assert excinfo.value.status_code == 504
+        assert SENTINEL_KEY not in excinfo.value.message
+
+    @pytest.mark.parametrize("status", [429, 500])
+    def test_stream_upstream_unavailable_maps_to_provider_timeout(self, status):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"error": "unavailable"})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            _consume_stream(
+                provider,
+                payload={"task_id": "t1", "analysis_version": 1, "prompt": "p", "sources": []},
+                response_schema=GenerationOutput,
+            )
+        # 与非流式同口径：429/5xx → PROVIDER_TIMEOUT（上游暂不可用）
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+
+    def test_stream_auth_failure_maps_to_binding_unavailable(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            _consume_stream(
+                provider,
+                payload={"task_id": "t1", "analysis_version": 1, "prompt": "p", "sources": []},
+                response_schema=GenerationOutput,
+            )
+        assert excinfo.value.code == CODE_PROVIDER_TASK_BINDING_UNAVAILABLE
+        assert "bad key" not in excinfo.value.message
+
+    def test_stream_final_validation_failure_maps_to_invalid_output(self):
+        class ImpossibleOutput(BaseModel):
+            markdown: str
+            # 上游无法满足的必填字段 → final 校验失败
+            real_model_confidence: float
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return _sse_response("# 有正文但 schema 无法满足")
+
+        provider = _provider(handler)
+        received = []
+        with pytest.raises(EasyFillError) as excinfo:
+            for event in provider.structured_generate_stream(
+                operation="generate_output",
+                payload={"task_id": "t1", "analysis_version": 1, "prompt": "p", "sources": []},
+                response_schema=ImpossibleOutput,
+            ):
+                received.append(event)
+        # 增量可先流出，final 校验失败归一 PROVIDER_INVALID_OUTPUT
+        assert received and isinstance(received[0], StreamDelta)
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT
+        assert excinfo.value.status_code == 502
+
+    def test_stream_empty_content_maps_to_invalid_output(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            # 只有 [DONE] 终止标记：累积为空，无法产出目标结构
+            return _sse_response()
+
+        provider = _provider(handler)
+        with pytest.raises(EasyFillError) as excinfo:
+            _consume_stream(
+                provider,
+                payload={"task_id": "t1", "analysis_version": 1, "prompt": "p", "sources": []},
+                response_schema=GenerationOutput,
+            )
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT

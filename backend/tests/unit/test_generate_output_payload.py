@@ -14,27 +14,77 @@
 【2026-09 总载荷护栏批次】追加：全部图片按声明序累计原图字节，累计将超
 MAX_TOTAL_IMAGE_BYTES 的尾部图片不进分片，且被弃图片名以"实际未附上"标注
 追加到对应来源 content 末尾（占位符承诺"已随请求附上"后必须如实改口）。
+
+【2026-09 SSE 流式改造批次步骤 4】追加：注入 event_sink 后 generate_output
+改走 structured_generate_stream——delta 顺序转发、累积文本 == final.markdown、
+sink 抛异常不影响主流程（日志告警继续）、delta 原文禁入 captured（只记字数）、
+流未以 final 收尾归一 PROVIDER_INVALID_OUTPUT；不注入 sink 时保持非流式调用。
+
+【2026-09 SSE 流式改造批次步骤 6】追加：chunk 间协作取消——任务置 cancelled
+后流式消费在下一个 chunk 检查点抛 GenerationCancelledError（取消信号不被
+delta 出口的吞错防御吞掉）、取消前的增量已转发、取消后的增量不投放、上游
+流被显式关闭（生成器 finally 可观测）、时间片节流窗口内不重复查库（取消
+只在窗口边界生效）、正常完成路径同样确定性地关闭上游流。
 """
 
 from __future__ import annotations
 
 import base64
+import json
+import logging
 import re
 from typing import Any
 
+import pytest
+
 from src.agent.adaptation.embedded_images import MAX_EMBEDDED_IMAGE_BYTES
 from src.agent.adaptation.markitdown_adapter import EmbeddedImage
+from src.agent.providers.base import StreamDelta, StreamFinal
+from src.agent.workflows.graph import GenerationCancelledError
 from src.agent.workflows.nodes import generate_output as generate_output_module
 from src.agent.workflows.nodes.generate_output import (
     WorkflowMarkdownResult,
     build_generate_output_node,
 )
 from src.agent.workflows.state import WorkflowRunContext
-from src.api.tasks.service.task_service import GenerationContext
+from src.api.tasks.service.task_service import STATUS_CANCELLED, GenerationContext
+from src.errors import EasyFillError
 
 
-def _run_context(provider: _SpyProvider) -> WorkflowRunContext:
-    """构造仅满足 generate_output 节点消费面的运行上下文（依赖以哑元填充）。"""
+class _TaskRow:
+    """remote_task 替身：仅暴露取消检查消费的 status 字段。"""
+
+    def __init__(self, status: str) -> None:
+        self.status = status
+
+
+class _MutableTaskRepository:
+    """状态可变的任务仓储替身：chunk 间取消检查的观察/注入缝【SSE 步骤 6】。
+
+    流式分支现在真实消费 ctx.tasks.find_by_id（读 remote_task.status 做取消
+    检查），既有用例经本替身返回非取消态（find_by_id → None = 任务不可见 =
+    未取消），断言语义零变化。
+    """
+
+    def __init__(self, status: str | None = None) -> None:
+        self.status = status
+
+    def find_by_id(self, task_id: str) -> _TaskRow | None:
+        if self.status is None:
+            return None
+        return _TaskRow(self.status)
+
+
+def _run_context(
+    provider: Any,
+    event_sink: Any | None = None,
+    tasks: Any | None = None,
+) -> WorkflowRunContext:
+    """构造仅满足 generate_output 节点消费面的运行上下文（依赖以哑元填充）。
+
+    event_sink 为 None 时不注入（节点应保持非流式路径，与生产无消费方口径一致）。
+    tasks 缺省为"未取消"替身（流式分支的 chunk 间取消检查消费面）。
+    """
     ctx = WorkflowRunContext(
         context=GenerationContext(
             task_id="task-1",
@@ -48,10 +98,12 @@ def _run_context(provider: _SpyProvider) -> WorkflowRunContext:
         session_factory=object(),  # type: ignore[arg-type]
         registry=object(),  # type: ignore[arg-type]
         file_store=object(),  # type: ignore[arg-type]
-        tasks=object(),  # type: ignore[arg-type]
+        tasks=tasks if tasks is not None else _MutableTaskRepository(),  # type: ignore[arg-type]
         checkpoints=object(),  # type: ignore[arg-type]
     )
     ctx.provider = provider  # type: ignore[assignment]
+    if event_sink is not None:
+        ctx.event_sink = event_sink
     return ctx
 
 
@@ -88,6 +140,34 @@ class _SpyProvider:
     def structured_generate(self, *, operation, payload, response_schema):
         self.captured = payload
         return WorkflowMarkdownResult(markdown="# ok")
+
+
+class _SpyStreamProvider:
+    """记录载荷并按构造注入的事件序列回放的假流式 Provider（SSE 步骤 4）。"""
+
+    def __init__(self, events: list[Any]) -> None:
+        self._events = events
+        self.stream_captured: dict[str, Any] | None = None
+        self.generate_called = False
+
+    def structured_generate(self, *, operation, payload, response_schema):
+        # 无 sink 路径的回归防线：流式替身被误走非流式方法时显式留痕
+        self.generate_called = True
+        return WorkflowMarkdownResult(markdown="# ok")
+
+    def structured_generate_stream(self, *, operation, payload, response_schema):
+        self.stream_captured = payload
+        yield from self._events
+
+
+class _SpySink:
+    """记录全部调用的间谍事件出口（调用序即转发序）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, event: str, data: dict[str, Any]) -> None:
+        self.calls.append((event, dict(data)))
 
 
 def test_generate_payload_carries_full_adapted_content():
@@ -441,3 +521,270 @@ def test_generate_payload_top_level_drop_without_sources_is_silent(monkeypatch):
     captured = provider.captured
     assert captured["sources"] == []
     assert "images" not in captured
+
+
+# ============================================================================
+# SSE 流式改造批次步骤 4：event_sink 流式分支（spy sink 用例）
+# ============================================================================
+
+_STREAM_MARKDOWN = "第一行\n第二行\n第三行"
+
+
+def _stream_provider() -> _SpyStreamProvider:
+    """三块 delta + 单块 final 的确定性流式替身（累积还原 _STREAM_MARKDOWN）。"""
+    return _SpyStreamProvider(
+        [
+            StreamDelta(text="第一行\n"),
+            StreamDelta(text="第二行\n"),
+            StreamDelta(text="第三行"),
+            StreamFinal(result=WorkflowMarkdownResult(markdown=_STREAM_MARKDOWN)),
+        ]
+    )
+
+
+def test_stream_sink_forwards_deltas_in_order_and_accumulates_to_final():
+    """注入 spy sink：delta 按流内顺序逐条转发，载荷只携带增量原文。"""
+    provider = _stream_provider()
+    sink = _SpySink()
+    node = build_generate_output_node(_run_context(provider, event_sink=sink))
+
+    result = node({"adapted_files": [_Adapted("材料A.txt", "预算四万五千六百元。")]})
+
+    # 产物以 final 为权威（已过 Schema 校验），继续既有产出路径
+    assert result == {"markdown": _STREAM_MARKDOWN}
+    assert sink.calls == [
+        ("delta", {"text": "第一行\n"}),
+        ("delta", {"text": "第二行\n"}),
+        ("delta", {"text": "第三行"}),
+    ]
+    # 累积文本 == final.markdown（流式契约：拼接可还原全文）
+    assert "".join(data["text"] for _, data in sink.calls) == _STREAM_MARKDOWN
+    # 流式分支收到与非流式完全一致的冻结载荷（sources 携带完整适配正文）
+    assert provider.stream_captured is not None
+    assert provider.stream_captured["prompt"] == "请总结材料"
+    assert provider.stream_captured["sources"] == [
+        {"file_name": "材料A.txt", "content": "预算四万五千六百元。"}
+    ]
+    assert provider.generate_called is False
+
+
+def test_stream_sink_carries_identical_multimodal_payload():
+    """多模态载荷零回归（流式分支）：顶层图片分片原样进入流式请求载荷。"""
+    provider = _stream_provider()
+    node = build_generate_output_node(_run_context(provider, event_sink=_SpySink()))
+
+    image_bytes = b"stream-jpeg-bytes"
+    node(
+        {
+            "adapted_files": [_Adapted("个人照.jpg", "[图片材料 个人照.jpg：未做 OCR 提取]")],
+            "source_files": [_Record("个人照.jpg", "image/jpeg", image_bytes)],
+        }
+    )
+
+    captured = provider.stream_captured
+    assert [part["file_name"] for part in captured["images"]] == ["个人照.jpg"]
+    assert captured["images"][0]["data_url"] == (
+        "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode("ascii")
+    )
+
+
+def test_stream_sink_failure_does_not_break_generation(caplog):
+    """坏 sink 不毁任务：出口抛异常只记告警，生成继续并以 final 产出。"""
+    provider = _stream_provider()
+
+    def _bad_sink(event: str, data: dict[str, Any]) -> None:
+        raise RuntimeError("sink down")
+
+    node = build_generate_output_node(_run_context(provider, event_sink=_bad_sink))
+
+    with caplog.at_level(logging.WARNING, logger="src.agent.workflows.nodes.generate_output"):
+        result = node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    assert result == {"markdown": _STREAM_MARKDOWN}
+    # 日志告警继续：单条转发失败被记录（不含增量原文）
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("delta 事件出口异常" in record.getMessage() for record in warnings)
+
+
+def test_stream_branch_keeps_delta_text_out_of_captured():
+    """安全负向：delta 原文禁入 captured（与 prompt/markdown 同列），只记字数。"""
+    provider = _stream_provider()
+    ctx = _run_context(provider, event_sink=_SpySink())
+    node = build_generate_output_node(ctx)
+
+    node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    # captured 序列化后不含任何 delta 原文片段（检查点摘要的潜在来源）
+    captured_text = json.dumps(ctx.captured, ensure_ascii=False, default=str)
+    for fragment in ("第一行", "第二行", "第三行"):
+        assert fragment not in captured_text
+    # 摘要只记字数：唯一新增元信息为增量字符数（数值，等于产物字符数）
+    assert ctx.captured.get("delta_character_count") == len(_STREAM_MARKDOWN)
+    assert all(isinstance(value, int) for value in ctx.captured.values())
+
+
+def test_stream_without_final_raises_invalid_output():
+    """协议防御：流未以 final 收尾（或 final 形状不符）归一 PROVIDER_INVALID_OUTPUT。"""
+    provider = _SpyStreamProvider([StreamDelta(text="半截输出")])
+    node = build_generate_output_node(_run_context(provider, event_sink=_SpySink()))
+
+    with pytest.raises(EasyFillError) as exc_info:
+        node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    assert exc_info.value.code == "PROVIDER_INVALID_OUTPUT"
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.details["reason"] == "stream_final_missing"
+
+
+def test_without_sink_keeps_non_streaming_call():
+    """无 sink 回归防线：默认不注入时保持非流式调用（替身未实现流式方法，
+    若节点误走流式分支将以 AttributeError 显式失败）。"""
+    provider = _SpyProvider()
+    node = build_generate_output_node(_run_context(provider))
+
+    result = node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    assert result == {"markdown": "# ok"}
+    assert provider.captured is not None
+    assert provider.captured["sources"] == [{"file_name": "材料A.txt", "content": "正文"}]
+
+
+# ============================================================================
+# chunk 间协作取消【SSE 流式改造批次步骤 6】
+# ============================================================================
+
+
+class _ClosableStreamProvider:
+    """带"取消注入点 + 关流观察口"的流式替身。
+
+    - ``flip_to_cancelled_after`` 个 delta 产出后、产出下一个事件前把仓储替身
+      状态翻转为 cancelled——模拟"消费循环进行中用户取消落库"的竞态时序；
+    - ``closed`` 由生成器 finally 置位：节点是否显式关闭上游流（close 触发
+      GeneratorExit → finally 执行）的确定性观察口，不依赖 GC 时机；
+    - ``yielded_after_cancel`` 记录翻转后仍被拉取的事件数：中止语义下必须
+      停止消费（拉取第 N+1 个事件即计入，随后节点在检查点抛出取消信号）。
+    """
+
+    def __init__(
+        self,
+        events: list[Any],
+        tasks: _MutableTaskRepository,
+        *,
+        flip_to_cancelled_after: int | None,
+    ) -> None:
+        self._events = events
+        self._tasks = tasks
+        self._flip_after = flip_to_cancelled_after
+        self.closed = False
+        self.yielded_after_cancel = 0
+        self._flipped = False
+
+    def structured_generate_stream(self, *, operation, payload, response_schema):
+        try:
+            produced = 0
+            for event in self._events:
+                if (
+                    self._flip_after is not None
+                    and produced >= self._flip_after
+                    and not self._flipped
+                ):
+                    # 消费方拿到前 N 个事件后、本事件产出前：取消落库
+                    self._tasks.status = STATUS_CANCELLED
+                    self._flipped = True
+                if self._flipped:
+                    self.yielded_after_cancel += 1
+                produced += 1
+                yield event
+        finally:
+            self.closed = True
+
+
+def _cancel_stream_events() -> list[Any]:
+    """五块 delta + final 的事件序列（充足的事件数保证中止点后仍有残留）。"""
+    return [
+        StreamDelta(text="第一行\n"),
+        StreamDelta(text="第二行\n"),
+        StreamDelta(text="第三行\n"),
+        StreamDelta(text="第四行\n"),
+        StreamDelta(text="第五行"),
+        StreamFinal(
+            result=WorkflowMarkdownResult(markdown="第一行\n第二行\n第三行\n第四行\n第五行")
+        ),
+    ]
+
+
+def test_stream_cancel_between_chunks_raises_and_closes_upstream(monkeypatch):
+    """chunk 间取消：下一个检查点抛取消信号，已转发增量止步、上游流被关闭。
+
+    - 节流窗口置 0（逐事件检查）获得确定性时序；
+    - 取消信号是 GenerationCancelledError（沿节点调用栈上抛，由 runner 的取消
+      分支完成 Provider 取消面登记 + cancelled 检查点——等价节点边界中止）；
+    - 信号不经过 _forward_delta 的吞错防御（本用例 sink 正常，防御面由
+      既有"坏 sink 不毁任务"用例单独锁定，二者互不掩盖）。
+    """
+    monkeypatch.setattr(generate_output_module, "CANCEL_CHECK_INTERVAL_SECONDS", 0.0)
+    tasks = _MutableTaskRepository()
+    provider = _ClosableStreamProvider(_cancel_stream_events(), tasks, flip_to_cancelled_after=2)
+    sink = _SpySink()
+    ctx = _run_context(provider, event_sink=sink, tasks=tasks)
+    node = build_generate_output_node(ctx)
+
+    with pytest.raises(GenerationCancelledError):
+        node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    # 取消落库前的两条增量已转发；取消生效后的增量一律不投放（进度不撒谎）
+    assert [data["text"] for _, data in sink.calls] == ["第一行\n", "第二行\n"]
+    # 上游流被显式关闭（finally 观察口），且中止后只多拉取了一个事件用于触发检查
+    assert provider.closed is True
+    assert provider.yielded_after_cancel == 1
+    # 中止路径不产出 markdown、不登记 delta 字数（captured 无产物语义字段）
+    assert "delta_character_count" not in ctx.captured
+
+
+def test_stream_cancel_check_first_event_before_any_delta(monkeypatch):
+    """首个事件前必查一次：流刚开始任务已取消时，任何增量都不投放。"""
+    monkeypatch.setattr(generate_output_module, "CANCEL_CHECK_INTERVAL_SECONDS", 0.0)
+    tasks = _MutableTaskRepository(STATUS_CANCELLED)
+    provider = _ClosableStreamProvider(_cancel_stream_events(), tasks, flip_to_cancelled_after=None)
+    sink = _SpySink()
+    node = build_generate_output_node(_run_context(provider, event_sink=sink, tasks=tasks))
+
+    with pytest.raises(GenerationCancelledError):
+        node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    assert sink.calls == []
+    assert provider.closed is True
+
+
+def test_stream_cancel_check_throttled_within_time_slice(monkeypatch):
+    """时间片节流锁定：窗口内不重复查库，取消只在窗口边界生效。
+
+    节流窗口拉满（1 小时）后，首查（首个事件前必查）通过、随后取消落库，
+    剩余 chunk 全部照常转发并以 final 正常完成——这是"每 N 秒最多一次主键
+    读"取舍的行为锁定：取消检测延迟上界 = 节流窗口 + 下一个 chunk 间隔。
+    """
+    monkeypatch.setattr(generate_output_module, "CANCEL_CHECK_INTERVAL_SECONDS", 3600.0)
+    tasks = _MutableTaskRepository()
+    provider = _ClosableStreamProvider(_cancel_stream_events(), tasks, flip_to_cancelled_after=1)
+    sink = _SpySink()
+    node = build_generate_output_node(_run_context(provider, event_sink=sink, tasks=tasks))
+
+    result = node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    # 窗口内未被取消打断：五条 delta 全部转发、final 正常产出
+    assert result == {"markdown": "第一行\n第二行\n第三行\n第四行\n第五行"}
+    assert len(sink.calls) == 5
+    assert provider.closed is True
+
+
+def test_stream_closed_after_normal_completion():
+    """正常完成路径同样确定性关闭上游流（耗尽后的 close 为幂等 no-op）。"""
+    provider = _ClosableStreamProvider(
+        _cancel_stream_events(), _MutableTaskRepository(), flip_to_cancelled_after=None
+    )
+    node = build_generate_output_node(_run_context(provider, event_sink=_SpySink()))
+
+    result = node({"adapted_files": [_Adapted("材料A.txt", "正文")]})
+
+    assert result["markdown"].startswith("第一行")
+    assert provider.closed is True

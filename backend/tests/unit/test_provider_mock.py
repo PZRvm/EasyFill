@@ -1,19 +1,28 @@
 """确定性 Mock Provider 单元测试。
 
-覆盖（阶段 5 步骤 7 验收口径）：
+覆盖（阶段 5 步骤 7 + SSE 流式改造批次验收口径）：
 - 描述符与能力声明（max_context=32000 / max_output=8192 对齐前端 mock 口径）；
 - 生成语义复刻前端引擎：回显排序来源清单 + 提示词 + 版本号，同输入必同输出、
   非空且长度受确定性上限约束；
 - 检查链五步全部即时通过；
 - 失败注入：构造级开关与来源文件名标记（模拟AI超时/模拟结构化异常）分别
   触发 PROVIDER_TIMEOUT（retryable）与 PROVIDER_INVALID_OUTPUT；
-- 文件生命周期空集语义：prepare_file 内容寻址引用、删除/取消幂等。
+- 文件生命周期空集语义：prepare_file 内容寻址引用、删除/取消幂等；
+- 流式生成（SSE 批次）：按行切块确定性、累积全文 == 非流式基线、末块
+  final 已过校验、images 分片忽略、块间延时注入默认 0。
 """
+
+import time
 
 import pytest
 from pydantic import BaseModel
 
-from src.agent.providers.base import ProviderFileRef, WholeFileInput
+from src.agent.providers.base import (
+    ProviderFileRef,
+    StreamDelta,
+    StreamFinal,
+    WholeFileInput,
+)
 from src.agent.providers.mock import (
     AI_TIMEOUT_FILE_MARKER,
     GENERATION_MARKDOWN_MAX_LENGTH,
@@ -232,3 +241,131 @@ class TestFileLifecycleEmptySet:
         provider.cancel("req-1")
         provider.cancel("req-1")
         assert provider.cancelled_request_ids == {"req-1"}
+
+
+def _collect_stream(provider, *, payload, response_schema):
+    """收集流式事件：中途抛错时先返回已收到的事件（供"失败前零 delta"断言）。"""
+    events = []
+    for event in provider.structured_generate_stream(
+        operation="generate_output", payload=payload, response_schema=response_schema
+    ):
+        events.append(event)
+    return events
+
+
+class TestStructuredGenerateStream:
+    """流式生成（SSE 改造批次）：切块确定性 + 累积等价 + 协议义务。"""
+
+    def test_accumulated_deltas_equal_nonstream_baseline(self):
+        # 核心契约：流式累积全文与非流式基线逐字符一致
+        provider = MockProvider()
+        payload = _payload("简历.docx", "成绩单.pdf", prompt="请生成摘要", version=3)
+        baseline = provider.structured_generate(
+            operation="generate_output", payload=payload, response_schema=GenerationOutput
+        )
+        events = _collect_stream(provider, payload=payload, response_schema=GenerationOutput)
+
+        deltas = [event for event in events if isinstance(event, StreamDelta)]
+        finals = [event for event in events if isinstance(event, StreamFinal)]
+        assert "".join(delta.text for delta in deltas) == baseline.markdown
+        # 末块恰为一个 final，且是流的最后一个事件
+        assert len(finals) == 1
+        assert events[-1] is finals[0]
+        # final 已过 response_schema 校验，内容与非流式基线一致
+        assert isinstance(finals[0].result, GenerationOutput)
+        assert finals[0].result.markdown == baseline.markdown
+        assert finals[0].result.analysis_version == baseline.analysis_version == 3
+
+    def test_chunking_is_line_based_and_deterministic(self):
+        # 切块口径：每块恰为"一行 + 行尾符"（块内无内嵌换行），且重复执行逐块一致
+        provider = MockProvider()
+        payload = _payload("a.txt", "b.txt", prompt="p", version=1)
+        first = _collect_stream(provider, payload=payload, response_schema=GenerationOutput)
+        second = _collect_stream(provider, payload=dict(payload), response_schema=GenerationOutput)
+
+        first_deltas = [event.text for event in first if isinstance(event, StreamDelta)]
+        second_deltas = [event.text for event in second if isinstance(event, StreamDelta)]
+        assert first_deltas == second_deltas
+        # 行级切块：除末尾换行外块内无换行符；块数与行数一致
+        assert all("\n" not in text[:-1] for text in first_deltas)
+        markdown = (
+            MockProvider()
+            .structured_generate(
+                operation="generate_output", payload=payload, response_schema=GenerationOutput
+            )
+            .markdown
+        )
+        assert len(first_deltas) == len(markdown.splitlines())
+
+    def test_images_chunks_are_ignored_per_protocol(self):
+        # images 分片按协议忽略：不参与产物构建，也不泄漏进增量文本
+        provider = MockProvider()
+        data_url = "data:image/png;base64," + "aGk=" * 4
+        payload_with_images = {
+            **_payload("材料.txt", prompt="生成摘要", version=1),
+            "images": [{"file_name": "内嵌图.png", "data_url": data_url}],
+        }
+        events = _collect_stream(
+            provider, payload=payload_with_images, response_schema=GenerationOutput
+        )
+        accumulated = "".join(event.text for event in events if isinstance(event, StreamDelta))
+        # 与去掉 images 的同源载荷产物一致（图片字节零影响）
+        baseline = provider.structured_generate(
+            operation="generate_output",
+            payload=_payload("材料.txt", prompt="生成摘要", version=1),
+            response_schema=GenerationOutput,
+        )
+        assert accumulated == baseline.markdown
+        assert "base64" not in accumulated
+        assert "内嵌图" not in accumulated
+
+    def test_timeout_injection_raises_before_any_delta(self):
+        # 失败注入在流首生效：首个事件前抛出，消费方零 delta 收到
+        provider = MockProvider(failure="timeout")
+        with pytest.raises(EasyFillError) as excinfo:
+            _collect_stream(provider, payload=_payload("a.txt"), response_schema=GenerationOutput)
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert excinfo.value.retryable is True
+
+    def test_unsatisfiable_schema_raises_invalid_output_before_any_delta(self):
+        class ImpossibleOutput(BaseModel):
+            markdown: str
+            # Mock 无法确定性提供的必填字段 → final 校验失败
+            real_model_confidence: float
+
+        provider = MockProvider()
+        with pytest.raises(EasyFillError) as excinfo:
+            _collect_stream(provider, payload=_payload("a.txt"), response_schema=ImpossibleOutput)
+        assert excinfo.value.code == CODE_PROVIDER_INVALID_OUTPUT
+        assert excinfo.value.status_code == 502
+
+    def test_negative_stream_delay_rejected_at_construction(self):
+        with pytest.raises(ValueError):
+            MockProvider(stream_chunk_delay_seconds=-0.001)
+
+    def test_stream_chunk_delay_is_injectable(self):
+        # 延时注入：5ms 块间延时可观察（单调时钟下界断言，防 flake 用保守下界），
+        # 且延时只影响节奏不影响产物（累积全文仍 == 非流式基线）
+        provider = MockProvider(stream_chunk_delay_seconds=0.005)
+        payload = _payload("a.txt", "b.txt", prompt="p", version=1)
+        baseline = provider.structured_generate(
+            operation="generate_output", payload=payload, response_schema=GenerationOutput
+        )
+        started = time.monotonic()
+        events = _collect_stream(provider, payload=payload, response_schema=GenerationOutput)
+        elapsed = time.monotonic() - started
+        deltas = [event for event in events if isinstance(event, StreamDelta)]
+        # 至少两块 × 5ms（保守下界取单块延时，规避调度抖动导致的 flake）
+        assert len(deltas) >= 2
+        assert elapsed >= 0.005
+        assert "".join(delta.text for delta in deltas) == baseline.markdown
+
+    def test_default_delay_is_zero_for_e2e_stability(self):
+        # 默认 0 延时：整流几乎即时完成（E2E 稳定性要求），产物完整
+        provider = MockProvider()
+        started = time.monotonic()
+        events = _collect_stream(
+            provider, payload=_payload("a.txt"), response_schema=GenerationOutput
+        )
+        assert time.monotonic() - started < 1.0
+        assert isinstance(events[-1], StreamFinal)

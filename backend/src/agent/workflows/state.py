@@ -15,6 +15,7 @@
 状态机的词汇表，graph.py 的组装与检查点的 workflow_state 都引用本来源。
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -118,7 +119,13 @@ class WorkflowRunContext:
       骨架 §5"重试时文件集合、Hash 保持不变"约束的落地检查位）；
     - current_node / captured：编排追踪。current_node 在每个节点执行前登记
       （异常时的失败定位）；captured 汇总各节点返回的非敏感增量（供异常
-      路径构造检查点摘要；prompt 永不进入 captured）。
+      路径构造检查点摘要；prompt 永不进入 captured）；
+    - event_sink【SSE 流式改造批次步骤 4】：可选的事件出口——非 None 时
+      节点守卫在真实到达节点前发布 status 事件、generate_output 改走流式
+      方法逐 delta 转发（见 nodes/generate_output.py）。安全口径：delta
+      原文与 prompt / markdown / adapted_files 同列，只允许经 sink 出栈，
+      禁止进入 captured / 检查点摘要（摘要只记字数等元信息）；sink 为 None
+      时全部节点保持既有非流式行为（默认注入即无消费方，产物逐字节不变）。
     """
 
     context: "GenerationContext"
@@ -132,3 +139,6 @@ class WorkflowRunContext:
     capabilities: "ProviderCapabilities | None" = None
     current_node: str = ""
     captured: dict[str, Any] = field(default_factory=dict)
+    # 事件出口回调（event 名 + data 载荷）：由执行服务把任务总线适配注入，
+    # 出口异常由调用侧捕获告警（坏 sink 不毁任务）；None = 无事件消费方
+    event_sink: Callable[[str, dict[str, Any]], None] | None = None

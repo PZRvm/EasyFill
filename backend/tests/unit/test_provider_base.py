@@ -1,10 +1,13 @@
 """Provider 抽象基座单元测试：契约模型形状与 Protocol 结构化满足。
 
 覆盖：能力/描述符/检查结果/文件输入与引用模型的取值域校验、
-三个适配器（Mock/百炼/School）对 LLMProvider Protocol 的结构化满足、
+三个适配器（Mock/百炼/School）对 LLMProvider Protocol 的结构化满足
+（SSE 批次起为十一方法，含 structured_generate_stream）、
+流式事件标签联合 StreamDelta/StreamFinal 的形状与模式匹配、
 能力未定稿标记语义。
 """
 
+from dataclasses import FrozenInstanceError
 from datetime import datetime
 
 import pytest
@@ -18,6 +21,9 @@ from src.agent.providers.base import (
     ProviderCheckResult,
     ProviderDescriptor,
     ProviderFileRef,
+    StreamDelta,
+    StreamEvent,
+    StreamFinal,
     WholeFileInput,
 )
 from src.agent.providers.mock import MockProvider
@@ -196,9 +202,55 @@ class TestProtocolConformance:
     def test_school_satisfies_protocol(self):
         assert isinstance(SchoolProvider(), LLMProvider)
 
+    def test_all_adapters_expose_stream_method(self):
+        # SSE 批次：十一方法协议含 structured_generate_stream，三适配器齐备
+        providers = (
+            MockProvider(),
+            BailianProvider(ApiKeyMaterial("easyfill-test-only-key")),
+            SchoolProvider(),
+        )
+        for provider in providers:
+            assert callable(provider.structured_generate_stream)
+
     def test_api_key_material_never_leaks_in_repr(self):
         material = ApiKeyMaterial("sk-live-confidential-value-000000")
         # repr/str 只暴露 configured 与引用名，Key 原值绝不出现
         assert "sk-live-confidential-value-000000" not in repr(material)
         assert "sk-live-confidential-value-000000" not in str(material)
         assert material.configured is True
+
+
+class TestStreamEvent:
+    """流式事件标签联合（SSE 改造批次冻结）：轻量、不可变、可简单模式匹配。"""
+
+    def test_delta_and_final_construction(self):
+        delta = StreamDelta(text="增量原文")
+        final = StreamFinal(result=ProviderCheckResult(provider_id="p1"))
+        assert delta.text == "增量原文"
+        assert isinstance(final.result, ProviderCheckResult)
+
+    def test_stream_event_union_accepts_both_variants(self):
+        events: list[StreamEvent] = [
+            StreamDelta(text="第一块"),
+            StreamFinal(result=ProviderCheckResult(provider_id="p1")),
+        ]
+        assert isinstance(events[0], StreamDelta)
+        assert isinstance(events[1], StreamFinal)
+
+    def test_match_statement_dispatch(self):
+        # 消费方约定：match 类模式即可分派（dataclass 位置/关键字模式均可用）
+        def render(event: StreamEvent) -> str:
+            match event:
+                case StreamDelta(text=text):
+                    return f"delta:{text}"
+                case StreamFinal():
+                    return "final"
+
+        assert render(StreamDelta(text="片段")) == "delta:片段"
+        assert render(StreamFinal(result=ProviderCheckResult(provider_id="p1"))) == "final"
+
+    def test_stream_events_are_immutable(self):
+        # frozen dataclass：事件信封不允许就地改写（跨线程转发安全）
+        delta = StreamDelta(text="原文")
+        with pytest.raises(FrozenInstanceError):
+            delta.text = "改写"  # type: ignore[misc]

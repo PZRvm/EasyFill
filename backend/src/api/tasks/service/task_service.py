@@ -10,9 +10,11 @@
   磁盘目录兜底防大文件常驻内存），不落库、不写任何 path 列（零结构变更纪律）；
 - 状态机是纯函数转移表（``ALLOWED_TRANSITIONS``）：非法迁移统一 409
   TASK_INVALID_STATE，方向校验与单测在此冻结；
-- 生成执行经注入的 ``GenerationRunner`` 协议：本波次默认包装 Mock Provider
-  的确定性生成（输出自明"Mock 演示口径"，不冒充真实模型），步骤 8 以
-  LangGraph 工作流实现替换注入；产物 Markdown 只经响应返回，服务端不留档；
+- 生成触发为 202 受理（SSE 流式改造批次步骤 2）：trigger_generation 的同步
+  段只做三重校验、置 generating 与提交执行体；执行段（适配 → runner.run →
+  产物一致性校验 → 终态落库 → 清暂存）在 generation_execution 的 easyfill-gen
+  后台线程运行；产物 Markdown 经 SSE done 事件携带（与旧同步响应
+  GenerationResultData 同构），服务端不留档；
 - 容量精算（capacity-check 端点）已按产品决策移除（2026-09：1M 上下文
   模型下容量门禁不再有意义，图片类材料也无法估算），files_received 后
   直接进入 generate。
@@ -23,8 +25,8 @@ import logging
 import re
 import shutil
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -43,15 +45,22 @@ from src.agent.providers.registry import ProviderBinding
 from src.api.provider.service import load_active_status
 from src.api.tasks.schema.generation import GenerationArtifactMeta
 from src.api.tasks.schema.task_io import TASK_TYPE_GENERATE
+from src.api.tasks.service.generation_execution import (
+    GenerationEventBus,
+    GenerationExecutionService,
+    is_generation_cancelled,
+)
 from src.config import BACKEND_ROOT
 from src.errors import (
     CODE_FILE_UNREADABLE,
     CODE_FILE_UNSUPPORTED,
     CODE_FORBIDDEN,
+    CODE_INTERNAL_ERROR,
     CODE_INVALID_REQUEST,
     CODE_PROVIDER_INVALID_OUTPUT,
     CODE_TASK_INVALID_STATE,
     CODE_TASK_NOT_FOUND,
+    INTERNAL_ERROR_MESSAGE,
     EasyFillError,
 )
 from src.persistence.models import RemoteTask
@@ -438,6 +447,11 @@ class GenerationContext:
 
     prompt 为提示词原文——只存在于请求处理栈内存并随本上下文传递给执行器；
     执行器契约禁止将其写入任何日志/检查点/持久层。
+
+    event_sink【SSE 流式改造批次步骤 4】：可选事件出口——由后台执行段把
+    任务总线适配注入（status/delta 经工作流转发进事件流）；回调对象只在
+    执行线程栈内存中传递，与 prompt 同列禁止写入任何日志/检查点/持久层。
+    默认 None 表示无事件消费方，执行器保持非流式行为。
     """
 
     task_id: str
@@ -446,6 +460,7 @@ class GenerationContext:
     prompt: str
     provider_binding: dict[str, str]
     request_id: str
+    event_sink: Callable[[str, dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -639,7 +654,10 @@ class TaskService:
     依赖注入（可脱离 Flask 单测）：
     - session_factory：持久层会话工厂（router 从应用配置解析）；
     - file_store：任务文件暂存（默认进程级共享单例）；
-    - runner：GenerationRunner（None → generate 时惰性取默认 Mock 执行器）。
+    - runner：GenerationRunner（None → 执行段惰性取默认 Mock 执行器）；
+    - execution：进程级 GenerationExecutionService（router 从 app.extensions
+      注入——TaskService 每请求构造，执行器表/总线表必须进程级单例；trigger
+      同步段触达执行服务前会显式校验非空，防"每请求各建一套"的静默退化）。
     """
 
     def __init__(
@@ -648,10 +666,12 @@ class TaskService:
         *,
         file_store: TaskFileStore | None = None,
         runner: GenerationRunner | None = None,
+        execution: GenerationExecutionService | None = None,
     ) -> None:
         self._tasks = RemoteTaskRepository(session_factory)
         self._file_store = file_store if file_store is not None else get_task_file_store()
         self._runner = runner
+        self._execution = execution
 
     # ---- 创建（含幂等与重跑版本语义） ---------------------------------------
 
@@ -760,19 +780,24 @@ class TaskService:
             ],
         }
 
-    # ---- 生成触发 -----------------------------------------------------------
+    # ---- 生成触发（202 受理 + 后台执行，SSE 流式改造批次步骤 2） ----------------
 
     def trigger_generation(
         self, user_id: str, task_id: str, *, prompt: str, request_id: str
     ) -> dict[str, Any]:
-        """触发生成：类型/指纹/状态三重校验 → 执行器 → completed（含 Markdown）。
+        """触发生成：三重校验 → 置 generating → 提交后台执行体 → 返回 202 载荷。
 
         - 仅服务 task_type=generate（form_fill → 409，填表链路阶段 6 落地）；
         - 服务端不存提示词原文：本请求重新提交的 prompt trim 后 hash 须与
           创建时落库的 prompt_hash 一致，不一致 400（reason=prompt_mismatch）；
         - 状态机要求 files_received（容量复核已移除，上传完成即可生成）；
-        - 执行器抛 EasyFillError → 任务转 failed（error_code 落库）后透传；
-          成功 → completed、清空暂存文件，Markdown 与产物元数据经响应返回。
+        - 受理后立即返回 GenerationAcceptedData 同构载荷（router 以 202 返回），
+          执行段（适配 → runner.run → 产物校验 → 终态落库 → 清暂存）在
+          easyfill-gen 后台线程运行，产物经 SSE done 事件推送；
+        - 幂等口径（主会话裁决）：任务在 generating 且执行器确实在跑 → 重复
+          触发幂等返回同一 202 载荷（不派生新版本/新执行）；completed 再触发
+          仍 409——"重新执行"走任务重建的 restart_version 路径（创建端既有
+          语义），ensure_transition 终态封闭保证本口径，本步骤不开新迁移。
         """
         task = self._owned_task(task_id, user_id)
         if task.task_type != TASK_TYPE_GENERATE:
@@ -801,33 +826,99 @@ class TaskService:
                 retryable=False,
                 details={"reason": "prompt_mismatch"},
             )
+
+        # 执行服务必须由 router 注入进程级单例：缺失即编程错误，fail-fast
+        # 好过"每请求各建一套执行器表"的静默退化（幂等语义会悄然失效）
+        if self._execution is None:
+            raise RuntimeError(
+                "GenerationExecutionService 未注入：trigger_generation 需要"
+                "进程级执行服务（由 router 从 app.extensions 注入）"
+            )
+
+        # 幂等受理：任务已在 generating 且执行器在跑 → 直接返回同一 202 载荷。
+        # generating 但执行器不在跑（如进程崩溃遗留）不在此列，落到下方状态机
+        # generating→generating 非法迁移按 409 拒绝（重启恢复随步骤 6 落地）。
+        if task.status == STATUS_GENERATING and self._execution.is_running(task_id):
+            return _accepted_payload(task)
+
         # 容量复核已移除：error_code 未恢复失败的守卫随容量失败态一并退役
         # （failed 为终态仅可取消，非终态任务不再携带未恢复错误码）。
         ensure_transition(task.status, STATUS_GENERATING)
         self._tasks.update_status(task_id, status=STATUS_GENERATING, error_code=None)
 
+        # 原文只随本上下文进入执行线程栈（闭包持有至执行结束），任何日志/
+        # 检查点/持久层都不得出现原文
+        context = GenerationContext(
+            task_id=task.id,
+            task_type=task.task_type,
+            analysis_version=task.analysis_version,
+            prompt=normalized_prompt,
+            provider_binding={
+                "provider_id": task.provider_id,
+                "model_id": task.model_id,
+                "adapter_version": task.adapter_version,
+                "capability_version": task.capability_version,
+            },
+            request_id=request_id,
+        )
+        # meta 事件载荷：replayed 是订阅投递期属性（SSE 层步骤 5 在回放投递时
+        # 覆写为 True），入缓冲时固定 False 保证载荷自 birth 即契约合规
+        meta_payload = {
+            "request_id": request_id,
+            "task_id": task.id,
+            "analysis_version": task.analysis_version,
+            "provider": {"provider_id": task.provider_id, "model_id": task.model_id},
+            "replayed": False,
+        }
+        self._execution.submit(
+            task_id=task.id,
+            meta_payload=meta_payload,
+            segment=lambda bus: self._execute_generation_segment(bus, context=context),
+        )
+        return _accepted_payload(task)
+
+    def _execute_generation_segment(
+        self, bus: GenerationEventBus, *, context: GenerationContext
+    ) -> dict[str, Any]:
+        """后台执行段（在 easyfill-gen 线程运行，非 HTTP 请求栈）。
+
+        原 trigger_generation 的内联执行段整体搬入：适配 → runner.run →
+        产物一致性校验 → failed/completed 落库 → 清空暂存 → 返回 done 事件
+        载荷（与旧同步响应 GenerationResultData 同构）。
+
+        异常口径（执行服务把异常包装为终态事件）：
+        - EasyFillError → 任务转 failed（error_code 落库）后原样抛出 → error 事件；
+        - 协作取消信号（GenerationCancelledError）→ 直接穿透（cancelled 终态
+          已由取消端点落库，执行段不改写）→ cancelled 事件；
+        - 未归一异常 → 任务转 failed(INTERNAL_ERROR) 后归一为 EasyFillError
+          抛出 → error 事件。后台线程没有 HTTP 栈兜底，任何异常都必须转化为
+          可见失败，不允许任务卡死在 generating（计划 §2.3 失败可见）。
+
+        bus 参数是步骤 4 的 event_sink 注入点：本方法把 bus 的发布函数适配为
+        工作流事件出口——四节点 status 与模型 delta 经它进入任务总线（status
+        在工作流真实到达节点时发布；delta 的 seq 由总线按分配序号填充）。
+        注入只增加事件流，三重校验/状态流转/产物校验等既有逻辑零变更。
+        """
         runner = self._runner if self._runner is not None else build_default_generation_runner()
+
+        def _sink(event: str, data: dict[str, Any]) -> None:
+            # 事件出口 → 任务总线适配：delta 走 publish_delta 专用通道（seq 由
+            # 总线分配，调用方无法预知），其余事件经通用 publish 按冻结模型
+            # fail-fast 校验。出口异常由工作流侧（节点/守卫钩子）捕获告警，
+            # 这里不做二次吞错——保持适配层薄且可观测。
+            if event == "delta":
+                bus.publish_delta(data["text"])
+            else:
+                bus.publish(event, data)
+
         try:
             # 适配也纳入失败保护【容量复核移除后】：FILE_* 适配失败（空白/损坏
-            # 文件）会把任务转 failed 并落错误码——此前适配在容量复核阶段完成，
-            # 失败落在 files_received 可重传；复核移除后适配挪入生成，若不加
-            # 保护任务会卡死在 generating（终态不可达）。
-            adapted = self._adapt_stored_files(task_id)
-            context = GenerationContext(
-                task_id=task.id,
-                task_type=task.task_type,
-                analysis_version=task.analysis_version,
-                # 原文只随本上下文进入执行器请求栈，出栈即回收
-                prompt=normalized_prompt,
-                provider_binding={
-                    "provider_id": task.provider_id,
-                    "model_id": task.model_id,
-                    "adapter_version": task.adapter_version,
-                    "capability_version": task.capability_version,
-                },
-                request_id=request_id,
-            )
-            output = runner.run(context, adapted)
+            # 文件）会把任务转 failed 并落错误码——复核移除后适配在生成期执行，
+            # 若不加保护任务会卡死在 generating（终态不可达）。
+            adapted = self._adapt_stored_files(context.task_id)
+            # 事件出口只随执行线程栈进入 runner（闭包持有 bus 至执行结束），
+            # 不落入任何日志/检查点/持久层
+            output = runner.run(replace(context, event_sink=_sink), adapted)
             # 输出校验（最小口径）：产物非空 + 元数据与正文一致，防御执行器缺陷
             if not output.markdown.strip():
                 raise EasyFillError(
@@ -848,19 +939,38 @@ class TaskService:
                     retryable=False,
                 )
         except EasyFillError as error:
-            # 生成失败：任务转 failed 并落脱敏错误码，异常透传给错误处理器
-            self._tasks.update_status(task_id, status=STATUS_FAILED, error_code=error.code)
+            # 生成失败：任务转 failed 并落脱敏错误码（状态写库经仓储按调用开
+            # 独立 session，不复用请求栈会话）
+            self._tasks.update_status(context.task_id, status=STATUS_FAILED, error_code=error.code)
             raise
+        except Exception as error:
+            if is_generation_cancelled(error):
+                # 协作取消穿透：cancelled 终态由取消端点保证，不在此改写状态
+                raise
+            # 未归一异常（执行器契约之外的缺陷）：如实记录堆栈（日志不含提示词
+            # 原文与产物正文）并归一为 INTERNAL_ERROR——任务必须落终态
+            _logger.exception("生成执行段未归一异常：task=%s", context.task_id)
+            self._tasks.update_status(
+                context.task_id, status=STATUS_FAILED, error_code=CODE_INTERNAL_ERROR
+            )
+            raise EasyFillError(
+                CODE_INTERNAL_ERROR,
+                INTERNAL_ERROR_MESSAGE,
+                status_code=500,
+                retryable=True,
+            ) from error
 
-        self._tasks.update_status(task_id, status=STATUS_COMPLETED, error_code=None)
+        self._tasks.update_status(context.task_id, status=STATUS_COMPLETED, error_code=None)
         # 生成完成后来源文件不再需要：清空暂存（内存 + 磁盘兜底目录）
-        self._file_store.remove(task_id)
+        self._file_store.remove(context.task_id)
         return {
-            "task_id": task.id,
-            "status": STATUS_COMPLETED,
-            "analysis_version": task.analysis_version,
-            "markdown": output.markdown,
-            "artifact_meta": output.artifact_meta.model_dump(),
+            "result": {
+                "task_id": context.task_id,
+                "status": STATUS_COMPLETED,
+                "analysis_version": context.analysis_version,
+                "markdown": output.markdown,
+                "artifact_meta": output.artifact_meta.model_dump(),
+            }
         }
 
     # ---- 状态查询 / 取消 ----------------------------------------------------
@@ -929,6 +1039,20 @@ def _binding_payload(task: RemoteTask) -> dict[str, str]:
         "model_id": task.model_id,
         "adapter_version": task.adapter_version,
         "capability_version": task.capability_version,
+    }
+
+
+def _accepted_payload(task: RemoteTask) -> dict[str, Any]:
+    """POST /api/tasks/{id}/generate 的 202 受理载荷（GenerationAcceptedData 同构）。
+
+    只表示"生成已受理并在后台执行"；正文与产物元数据改由 stream_path 指向的
+    SSE 端点以 done 事件携带（SSE 流式改造批次冻结契约）。
+    """
+    return {
+        "task_id": task.id,
+        "status": STATUS_GENERATING,
+        "stream_path": f"/api/tasks/{task.id}/events",
+        "analysis_version": task.analysis_version,
     }
 
 

@@ -43,6 +43,12 @@ CODE_PROVIDER_TIMEOUT = "PROVIDER_TIMEOUT"  # 504：Provider 超时（retryable�
 CODE_PROVIDER_INVALID_OUTPUT = "PROVIDER_INVALID_OUTPUT"  # 502：模型输出未过校验
 CODE_PROVIDER_TASK_BINDING_UNAVAILABLE = "PROVIDER_TASK_BINDING_UNAVAILABLE"  # 503：绑定不可用
 
+# SSE 流式改造批次（2026-09-05）启用的业务错误码：生成被服务侧打断——
+# 服务重启导致遗留 generating 任务恢复失败、或 SSE 事件缓冲已淘汰无法续传时
+# 使用；retryable=true（重新触发 generate 即可重试）。只出现在 SSE error 事件
+# 与任务 failed 落库的 error_code，不新增任何 HTTP 状态语义（spec §4.13 已同步）。
+CODE_GENERATION_INTERRUPTED = "GENERATION_INTERRUPTED"
+
 # 未捕获异常对外的固定脱敏文案
 INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 

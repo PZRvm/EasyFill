@@ -11,6 +11,14 @@
   （鉴权失败 → PROVIDER_TASK_BINDING_UNAVAILABLE；限流/5xx/网络不可达 →
   PROVIDER_TIMEOUT，语义为"上游暂不可用，可重试同一输入"）。
 
+SSE 流式改造批次（2026-09-05）新增 ``structured_generate_stream``：
+- ``httpx.Client.stream`` + 请求体 ``stream: true``，逐行解析上游 SSE
+  ``choices[0].delta.content`` 累积并转发 delta，流毕按非流式同口径校验后
+  yield final（payload 形状与 ``structured_generate`` 完全一致，多模态
+  images 分片仍为 ``image_url`` 内容分片数组原样携带）；
+- 错误归一沿用 ``_request`` 口径：读超时 = chunk 间空闲 60s，连接/传输
+  错误与流中断同样归一，不裸抛 httpx 异常。
+
 安全规则：
 - API Key 经 auth/api_key.py 从服务端配置读取，仅内存持有；请求头组装是
   唯一取值出口，Key 永不出现在日志、异常文本与错误载荷中；
@@ -19,7 +27,7 @@
 
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -32,6 +40,9 @@ from src.agent.providers.base import (
     ProviderCheckResult,
     ProviderDescriptor,
     ProviderFileRef,
+    StreamDelta,
+    StreamEvent,
+    StreamFinal,
     WholeFileInput,
 )
 from src.errors import (
@@ -60,6 +71,14 @@ BAILIAN_DEFAULT_MAX_OUTPUT = 8_192
 # 生成任务（多模态大载荷 + 长正文）实测约 50s，60s 贴边导致偶发 504；
 # 120s 为非流式通道的保守上限。
 BAILIAN_DEFAULT_TIMEOUT_SECONDS = 120.0
+# 流式通道读超时口径（SSE 改造批次冻结）：httpx read timeout 作用于"两次
+# chunk 之间"的空闲等待——流式生成整体可远超非流式上限，但相邻增量之间
+# 不应静默超过 60s，超时按 PROVIDER_TIMEOUT 归一。连接/写入/池等待仍沿用
+# 非流式保守上限（timeout_seconds）。
+BAILIAN_STREAM_READ_TIMEOUT_SECONDS = 60.0
+# SSE 上游终止标记（OpenAI 兼容流式协议约定）
+_SSE_DONE_MARKER = "[DONE]"
+_SSE_DATA_PREFIX = "data:"
 # 文本通道支持的 MIME（内容经 MarkItDown 适配为 full_text 后进入请求）
 BAILIAN_SUPPORTED_MIME_TYPES = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -108,6 +127,54 @@ class BailianProvider:
 
     # ---- 内部：请求执行与错误归一 ------------------------------------------
 
+    def _normalize_transport_error(
+        self, method: str, path: str, error: httpx.TransportError
+    ) -> EasyFillError:
+        """httpx 超时/传输异常 → PROVIDER_TIMEOUT（非流式/流式共用同一脱敏口径）。
+
+        TimeoutException 细分超时文案，其余 TransportError（连接失败/流中断/
+        协议错误）按"上游暂不可用"文案；两者均 retryable。
+        """
+        if isinstance(error, httpx.TimeoutException):
+            _logger.warning("百炼请求超时：%s %s（%s）", method, path, type(error).__name__)
+            return EasyFillError(
+                CODE_PROVIDER_TIMEOUT, TIMEOUT_MESSAGE, status_code=504, retryable=True
+            )
+        _logger.warning("百炼网络不可达：%s %s（%s）", method, path, type(error).__name__)
+        return EasyFillError(
+            CODE_PROVIDER_TIMEOUT, UNAVAILABLE_MESSAGE, status_code=504, retryable=True
+        )
+
+    def _raise_for_status(self, method: str, path: str, response: httpx.Response) -> None:
+        """按骨架 §11 归一非 2xx 应答（非流式请求与流式响应共用同一口径）。
+
+        - 401/403 → PROVIDER_TASK_BINDING_UNAVAILABLE（凭据失效，绑定不可服务）；
+        - 429/5xx → PROVIDER_TIMEOUT（上游暂不可用或需要稍后重试）；
+        - 其余 4xx → PROVIDER_INVALID_OUTPUT（请求被上游拒绝）。
+        日志仅记录方法/路径/状态码，不含请求体与响应体。
+        """
+        if response.status_code in (401, 403):
+            _logger.warning("百炼鉴权失败：%s %s -> %d", method, path, response.status_code)
+            raise EasyFillError(
+                CODE_PROVIDER_TASK_BINDING_UNAVAILABLE,
+                AUTH_FAILED_MESSAGE,
+                status_code=503,
+                retryable=False,
+            )
+        if response.status_code == 429 or response.status_code >= 500:
+            _logger.warning("百炼上游暂不可用：%s %s -> %d", method, path, response.status_code)
+            raise EasyFillError(
+                CODE_PROVIDER_TIMEOUT, UNAVAILABLE_MESSAGE, status_code=504, retryable=True
+            )
+        if response.status_code >= 400:
+            _logger.warning("百炼拒绝请求：%s %s -> %d", method, path, response.status_code)
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                REQUEST_REJECTED_MESSAGE,
+                status_code=502,
+                retryable=False,
+            )
+
     def _request(
         self, method: str, path: str, *, json_body: dict[str, Any] | None
     ) -> httpx.Response:
@@ -132,38 +199,11 @@ class BailianProvider:
                     json=json_body,
                     headers=self._api_key_material.authorization_header(),
                 )
-        except httpx.TimeoutException as error:
-            _logger.warning("百炼请求超时：%s %s（%s）", method, path, type(error).__name__)
-            raise EasyFillError(
-                CODE_PROVIDER_TIMEOUT, TIMEOUT_MESSAGE, status_code=504, retryable=True
-            ) from error
         except httpx.TransportError as error:
-            _logger.warning("百炼网络不可达：%s %s（%s）", method, path, type(error).__name__)
-            raise EasyFillError(
-                CODE_PROVIDER_TIMEOUT, UNAVAILABLE_MESSAGE, status_code=504, retryable=True
-            ) from error
+            # TimeoutException 是 TransportError 子类：细分文案在助手内判定
+            raise self._normalize_transport_error(method, path, error) from error
 
-        if response.status_code in (401, 403):
-            _logger.warning("百炼鉴权失败：%s %s -> %d", method, path, response.status_code)
-            raise EasyFillError(
-                CODE_PROVIDER_TASK_BINDING_UNAVAILABLE,
-                AUTH_FAILED_MESSAGE,
-                status_code=503,
-                retryable=False,
-            )
-        if response.status_code == 429 or response.status_code >= 500:
-            _logger.warning("百炼上游暂不可用：%s %s -> %d", method, path, response.status_code)
-            raise EasyFillError(
-                CODE_PROVIDER_TIMEOUT, UNAVAILABLE_MESSAGE, status_code=504, retryable=True
-            )
-        if response.status_code >= 400:
-            _logger.warning("百炼拒绝请求：%s %s -> %d", method, path, response.status_code)
-            raise EasyFillError(
-                CODE_PROVIDER_INVALID_OUTPUT,
-                REQUEST_REJECTED_MESSAGE,
-                status_code=502,
-                retryable=False,
-            )
+        self._raise_for_status(method, path, response)
         return response
 
     # ---- 描述与能力 ---------------------------------------------------------
@@ -274,7 +314,7 @@ class BailianProvider:
         try:
             content = self._chat_completion_content(
                 system_instruction="你是结构化输出探针：只输出 JSON。",
-                user_content=_PROBE_OPERATION,
+                user_message_content=_PROBE_OPERATION,
                 force_json_mode=True,
             )
             self._parse_json_content(content)
@@ -349,20 +389,35 @@ class BailianProvider:
 
     # ---- 结构化生成 ---------------------------------------------------------
 
-    def _chat_completion_content(
+    def _build_generation_messages(
         self,
         *,
-        system_instruction: str,
-        user_content: str,
-        force_json_mode: bool,
-        image_data_urls: Sequence[str] = (),
-    ) -> str:
-        """调用 chat completions 并取回首条应答文本；上游失败已在 _request 归一。
+        operation: str,
+        payload: Mapping[str, Any],
+        response_schema: type[BaseModel],
+    ) -> tuple[str, str | list[dict[str, Any]], bool]:
+        """构建 system 提示与用户消息内容（流式/非流式共用，载荷形状零变更）。
 
-        image_data_urls 非空时（多模态【2026-09】）用户消息改为 content 分片数组：
-        文本分片在前、图片分片（base64 data URL）随后——OpenAI 兼容多模态格式，
-        与官方视觉文档示例同形；纯文本路径保持 content 为字符串不变。
+        返回 (system_instruction, user_message_content, raw_text_mode)：
+        - raw_text_mode（schema 含 markdown 字段）→ 应答即 Markdown 的原文
+          模式提示词（含图片占位符关联口径），否则为 JSON 模式提示词；
+        - 图片分片【2026-09 多模态】：payload.images 由生成节点组装（file_name
+          + base64 data URL），不进入文本 JSON（避免 base64 撑爆文本分片），
+          改为独立 image_url 内容分片随请求进入模型——文本分片在前、图片
+          分片随后；纯文本载荷 content 保持字符串（既有契约不回归）。
         """
+        raw_text_mode = "markdown" in response_schema.model_fields
+        system_instruction = (
+            f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
+            "材料文本中的 [图片k：…] 占位符对应随请求附上的同名图片分片，图片内容与其所在文档相关，"
+            "请结合两者理解后作答。"
+            if raw_text_mode
+            else f"你是结构化数据助手，执行操作 {operation}：只输出一个 JSON 对象，不输出解释文本。"
+        )
+        images = payload.get("images") or []
+        image_data_urls = [item["data_url"] for item in images if isinstance(item, dict)]
+        text_payload = {key: value for key, value in payload.items() if key != "images"}
+        user_content = json.dumps(text_payload, ensure_ascii=False, sort_keys=True)
         if image_data_urls:
             user_message_content: str | list[dict[str, Any]] = [
                 {"type": "text", "text": user_content},
@@ -373,6 +428,17 @@ class BailianProvider:
             ]
         else:
             user_message_content = user_content
+        return system_instruction, user_message_content, raw_text_mode
+
+    def _chat_request_body(
+        self,
+        *,
+        system_instruction: str,
+        user_message_content: str | list[dict[str, Any]],
+        force_json_mode: bool,
+        stream: bool,
+    ) -> dict[str, Any]:
+        """组装 chat completions 请求体（流式/非流式共用，仅 stream 位不同）。"""
         body: dict[str, Any] = {
             "model": self._model_id,
             "messages": [
@@ -380,14 +446,36 @@ class BailianProvider:
                 {"role": "user", "content": user_message_content},
             ],
         }
+        if stream:
+            # OpenAI 兼容流式开关：应答改为 SSE 分片（data: {...} … data: [DONE]）
+            body["stream"] = True
         if force_json_mode:
             # OpenAI 兼容 JSON 模式：要求应答为可解析 JSON 对象
             body["response_format"] = {"type": "json_object"}
-        # 混合思考模型（qwen3.x 系列）默认开启思维链：非流式直连下推理耗时显著
-        # 拉长并触发超时；生成任务只消费正文，显式关闭思考（非 OpenAI 标准参数，
+        # 混合思考模型（qwen3.x 系列）默认开启思维链：直连下推理耗时显著拉长
+        # 并触发超时；生成任务只消费正文，显式关闭思考（非 OpenAI 标准参数，
         # DashScope 兼容端点按顶层 body 字段接受；旧文本模型忽略该参数）。
         if self._model_id.startswith("qwen3"):
             body["enable_thinking"] = False
+        return body
+
+    def _chat_completion_content(
+        self,
+        *,
+        system_instruction: str,
+        user_message_content: str | list[dict[str, Any]],
+        force_json_mode: bool,
+    ) -> str:
+        """调用 chat completions 并取回首条应答文本；上游失败已在 _request 归一。
+
+        user_message_content 已按多模态口径组装完毕（分片数组或纯字符串）。
+        """
+        body = self._chat_request_body(
+            system_instruction=system_instruction,
+            user_message_content=user_message_content,
+            force_json_mode=force_json_mode,
+            stream=False,
+        )
         response = self._request("POST", "/chat/completions", json_body=body)
         try:
             content = response.json()["choices"][0]["message"]["content"]
@@ -429,43 +517,43 @@ class BailianProvider:
             )
         return parsed
 
-    def structured_generate(
+    @staticmethod
+    def _extract_sse_delta(line: str) -> str | None:
+        """从上游 SSE 单行提取本块增量文本；非增量行返回 None。
+
+        容忍口径（OpenAI 兼容流式协议）：空行与 ``:`` 注释行（保活）跳过；
+        仅识别 ``data:`` 前缀行；``[DONE]`` 终止标记与无 content 的分片
+        （首块 role 声明 / finish_reason / usage 汇总等）以及形状异常的行一律
+        返回 None——单行异常不中断整流，整体无效由流毕的空文/校验裁决。
+        """
+        stripped = line.strip()
+        if not stripped or stripped.startswith(":"):
+            return None
+        if not stripped.startswith(_SSE_DATA_PREFIX):
+            return None
+        data_text = stripped[len(_SSE_DATA_PREFIX) :].strip()
+        if data_text == _SSE_DONE_MARKER:
+            return None
+        try:
+            delta = json.loads(data_text)["choices"][0]["delta"].get("content")
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+        if not isinstance(delta, str) or not delta:
+            return None
+        return delta
+
+    def _validated_model(
         self,
         *,
-        operation: str,
-        payload: dict[str, Any],
+        content: str,
+        payload: Mapping[str, Any],
         response_schema: type[BaseModel],
+        raw_text_mode: bool,
     ) -> BaseModel:
-        """结构化生成：chat completions + response_schema 校验。
+        """按模式构建候选载荷并做 response_schema 校验（流式/非流式共用）。
 
-        - response_schema 含 markdown 字段 → 按原文模式（应答文本即 Markdown，
-          对齐生成任务的产物语义）；否则按 JSON 模式（json_object + 解析）。
-        - 校验失败统一归一 PROVIDER_INVALID_OUTPUT（502），不透出厂商文本。
+        校验失败统一归一 PROVIDER_INVALID_OUTPUT（502），不透出厂商文本。
         """
-        raw_text_mode = "markdown" in response_schema.model_fields
-        # 原文模式追加图片关联口径【2026-09 多模态】：适配文本中的 [图片k：…]
-        # 占位符与随请求附上的同名图片分片一一对应，提示模型图文结合理解。该口径
-        # 通用成立——纯文本请求没有占位符时自然不生效，故无需按 images 分支。
-        system_instruction = (
-            f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
-            "材料文本中的 [图片k：…] 占位符对应随请求附上的同名图片分片，图片内容与其所在文档相关，"
-            "请结合两者理解后作答。"
-            if raw_text_mode
-            else f"你是结构化数据助手，执行操作 {operation}：只输出一个 JSON 对象，不输出解释文本。"
-        )
-        # 图片分片【2026-09 多模态】：payload.images 由生成节点组装（file_name +
-        # base64 data URL），不进入文本 JSON（避免 base64 撑爆文本分片），改为
-        # 独立 image_url 内容分片随请求进入模型。
-        images = payload.get("images") or []
-        image_data_urls = [item["data_url"] for item in images if isinstance(item, dict)]
-        text_payload = {key: value for key, value in payload.items() if key != "images"}
-        user_content = json.dumps(text_payload, ensure_ascii=False, sort_keys=True)
-        content = self._chat_completion_content(
-            system_instruction=system_instruction,
-            user_content=user_content,
-            force_json_mode=not raw_text_mode,
-            image_data_urls=image_data_urls,
-        )
         if raw_text_mode:
             # 原文模式：应答即 Markdown；schema 声明的其余确定性字段（版本/任务
             # 标识等）从载荷回填，与 Mock Provider 的候选口径保持一致
@@ -490,3 +578,109 @@ class BailianProvider:
                 status_code=502,
                 retryable=False,
             ) from error
+
+    def structured_generate(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[BaseModel],
+    ) -> BaseModel:
+        """结构化生成：chat completions + response_schema 校验。
+
+        - response_schema 含 markdown 字段 → 按原文模式（应答文本即 Markdown，
+          对齐生成任务的产物语义）；否则按 JSON 模式（json_object + 解析）。
+        - 校验失败统一归一 PROVIDER_INVALID_OUTPUT（502），不透出厂商文本。
+        """
+        system_instruction, user_message_content, raw_text_mode = self._build_generation_messages(
+            operation=operation, payload=payload, response_schema=response_schema
+        )
+        content = self._chat_completion_content(
+            system_instruction=system_instruction,
+            user_message_content=user_message_content,
+            force_json_mode=not raw_text_mode,
+        )
+        return self._validated_model(
+            content=content,
+            payload=payload,
+            response_schema=response_schema,
+            raw_text_mode=raw_text_mode,
+        )
+
+    def structured_generate_stream(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[BaseModel],
+    ) -> Iterator[StreamEvent]:
+        """流式结构化生成：stream=true 逐增量转发，流毕校验后 yield final。
+
+        - 请求体与非流式同形（payload 含多模态 images 分片时，用户消息仍为
+          ``image_url`` 内容分片数组原样携带），仅追加 ``stream: true``；
+        - 逐行解析上游 SSE，``choices[0].delta.content`` 逐块累积并转发
+          delta（增量原文不预制不加工），拼接即完整应答；
+        - 错误归一沿用 ``_request`` 口径：读超时 = chunk 间空闲 60s；连接
+          建立、读取等待与流中途断开的任何 httpx 传输异常归一
+          PROVIDER_TIMEOUT（不裸抛 httpx 异常）；上游非 200 同口径归一；
+        - 流毕：累积全文与非流式同口径构建候选并校验，final 事件携带已过
+          response_schema 校验的模型实例；累积为空或校验失败归一
+          PROVIDER_INVALID_OUTPUT。
+        """
+        system_instruction, user_message_content, raw_text_mode = self._build_generation_messages(
+            operation=operation, payload=payload, response_schema=response_schema
+        )
+        body = self._chat_request_body(
+            system_instruction=system_instruction,
+            user_message_content=user_message_content,
+            force_json_mode=not raw_text_mode,
+            stream=True,
+        )
+        accumulated: list[str] = []
+        # 流式超时口径：read 单独收紧为 chunk 间空闲上限，连接/写入/池等待
+        # 沿用非流式保守上限（timeout_seconds）
+        stream_timeout = httpx.Timeout(
+            connect=self._timeout_seconds,
+            read=BAILIAN_STREAM_READ_TIMEOUT_SECONDS,
+            write=self._timeout_seconds,
+            pool=self._timeout_seconds,
+        )
+        try:
+            with httpx.Client(
+                transport=self._transport,
+                base_url=self._base_url,
+                timeout=stream_timeout,
+            ) as client:
+                with client.stream(
+                    "POST",
+                    "/chat/completions",
+                    json=body,
+                    headers=self._api_key_material.authorization_header(),
+                ) as response:
+                    self._raise_for_status("POST", "/chat/completions", response)
+                    for line in response.iter_lines():
+                        delta_text = self._extract_sse_delta(line)
+                        if delta_text is None:
+                            continue
+                        accumulated.append(delta_text)
+                        yield StreamDelta(text=delta_text)
+        except httpx.TransportError as error:
+            # 连接建立/读取等待/流中途断开：与非流式同口径归一，绝不裸抛 httpx 异常
+            raise self._normalize_transport_error("POST", "/chat/completions", error) from error
+
+        content = "".join(accumulated)
+        if not content.strip():
+            # 与非流式空应答同口径：无有效内容，无法产出目标结构
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                INVALID_OUTPUT_MESSAGE,
+                status_code=502,
+                retryable=False,
+            )
+        final_model = self._validated_model(
+            content=content,
+            payload=payload,
+            response_schema=response_schema,
+            raw_text_mode=raw_text_mode,
+        )
+        yield StreamFinal(result=final_model)

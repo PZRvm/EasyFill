@@ -17,7 +17,12 @@
   时保存一行 ``workflow_checkpoint``，version 按既有最大序号递增。JSON 列
   只存恢复必需字段：Binding 快照 + 脱敏请求摘要（request_id/节点/文件数/
   输入 token/产物指纹）；**不含提示词原文、不含 Markdown 正文**（负向断言
-  由集成测试守卫）。
+  由集成测试守卫）；
+- 事件出口【SSE 流式改造批次步骤 4】：``WorkflowRunContext.event_sink``
+  非 None 时，守卫包装器在节点真实进入（取消检查通过）后发布四节点 status
+  事件，``generate_output`` 改走流式方法逐 delta 转发；delta 原文与
+  prompt/markdown/adapted_files 同列禁入检查点摘要（captured 只记字数）。
+  sink 为 None 时全部行为与非流式现状一致。
 
 依赖方向：本模块只读复用冻结契约方（task_service 的协议类型与公共常量、
 adaptation、providers、persistence 仓储），不反向修改（capacity_service 已移除）。
@@ -58,6 +63,7 @@ from src.api.tasks.service.task_service import (
 from src.config import BaseConfig, DevConfig
 from src.errors import EasyFillError
 from src.persistence.db import create_database_engine, create_session_factory
+from src.persistence.models import beijing_now
 from src.persistence.repositories import (
     RemoteTaskRepository,
     WorkflowCheckpointRepository,
@@ -69,6 +75,16 @@ _logger = logging.getLogger(__name__)
 CHECKPOINT_COMPLETED = "completed"
 _CHECKPOINT_FAILED_PREFIX = "failed@"
 _CHECKPOINT_CANCELLED_PREFIX = "cancelled@"
+
+# 节点名 → status 事件 phase（SSE 流式改造批次步骤 4）：与冻结契约
+# GenerationStreamPhase 的四节点枚举一一对应；映射表之外的名字不发布——
+# 不伪造节点事实（进度不撒谎），总线侧按冻结模型 fail-fast 复核载荷。
+_NODE_STATUS_PHASES: dict[str, str] = {
+    NODE_VERIFY_TASK_FILES: "verify_files",
+    NODE_ADAPT_SOURCE_FILES: "adapt_inputs",
+    NODE_GENERATE_OUTPUT: "generate_output",
+    NODE_VALIDATE_MODEL_OUTPUT: "validate",
+}
 
 
 class GenerationCancelledError(HTTPException):
@@ -95,6 +111,24 @@ def _raise_if_cancelled(ctx: WorkflowRunContext) -> None:
         raise GenerationCancelledError()
 
 
+def _publish_node_status(ctx: WorkflowRunContext, name: str) -> None:
+    """节点真实进入时发布 status 事件（SSE 步骤 4 的事件出口钩子）。
+
+    - 只在守卫包装器确认节点即将执行（取消检查已通过）后调用——取消中止
+      的节点不发布（节点并未真实到达，进度不撒谎）；
+    - started_at 取服务端时钟 ISO-8601（全库统一的 CST naive 口径）；
+    - 出口异常只记告警不阻断（与 delta 出口同一红线：坏 sink 不能毁掉任务）。
+    """
+    sink = ctx.event_sink
+    phase = _NODE_STATUS_PHASES.get(name)
+    if sink is None or phase is None:
+        return
+    try:
+        sink("status", {"phase": phase, "started_at": beijing_now().isoformat()})
+    except Exception:
+        _logger.warning("生成 status 事件出口异常，已跳过：node=%s", name)
+
+
 def _wrap_with_cancel_guard(
     ctx: WorkflowRunContext, name: str, node_fn: Callable[[dict[str, Any]], dict[str, Any]]
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -102,6 +136,7 @@ def _wrap_with_cancel_guard(
 
     - 先登记 ``current_node`` 再执行节点逻辑：节点内抛错时该值即失败定位
       （检查点 workflow_state 的 failed@<node> 来源）；
+    - 取消检查通过后、节点函数调用前发布 status 事件（真实到达才发布）；
     - 节点返回增量合并 ``current_node`` 后写回图状态；
     - ``captured`` 汇总各节点增量供异常路径构造检查点摘要——显式排除
       prompt 与 markdown 正文（只进内存态，不进任何汇总/持久化路径）。
@@ -110,6 +145,7 @@ def _wrap_with_cancel_guard(
     def wrapped(state: dict[str, Any]) -> dict[str, Any]:
         ctx.current_node = name
         _raise_if_cancelled(ctx)
+        _publish_node_status(ctx, name)
         updates = node_fn(state) or {}
         for key, value in updates.items():
             if key in ("prompt", "markdown", "adapted_files"):
@@ -211,6 +247,8 @@ class LangGraphGenerationRunner:
             file_store=self._file_store if self._file_store is not None else get_task_file_store(),
             tasks=RemoteTaskRepository(session_factory),
             checkpoints=WorkflowCheckpointRepository(session_factory),
+            # 事件出口随请求上下文透传（默认 None：无消费方，全节点非流式）
+            event_sink=context.event_sink,
         )
         graph = build_generation_graph(ctx)
         try:

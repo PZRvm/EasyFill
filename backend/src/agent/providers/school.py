@@ -5,8 +5,11 @@
 占位（max_context/max_output=0 表示"能力未定稿"，容量精算会拒绝其参与）；
 全部行为方法抛 NotImplementedError，激活检查链对其必然失败，
 保证占位 Provider 不会被误激活或误调用（阶段 6+ 校级 API 接入时再实现）。
+流式方法（SSE 改造批次）为协议占位：委托 structured_generate 退化为单块
+final，当前同样维持 NotImplementedError 口径。
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 from pydantic import BaseModel
@@ -16,6 +19,8 @@ from src.agent.providers.base import (
     ProviderCheckResult,
     ProviderDescriptor,
     ProviderFileRef,
+    StreamEvent,
+    StreamFinal,
     WholeFileInput,
 )
 
@@ -101,6 +106,27 @@ class SchoolProvider:
         response_schema: type[BaseModel],
     ) -> BaseModel:
         raise _not_implemented()
+
+    def structured_generate_stream(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[BaseModel],
+    ) -> Iterator[StreamEvent]:
+        """流式占位（SSE 改造批次）：不可流式的实现退化为单块 final。
+
+        直接委托 ``structured_generate`` 并以单一 ``StreamFinal`` 事件包装——
+        协议义务不变（final 必须已过 response_schema 校验，由被委托方承担），
+        校级 API 接入后本方法无需改动即自动获得"单块 final（不流式但协议
+        可用）"形态；当前与 ``structured_generate`` 一致抛 NotImplementedError。
+        """
+        result = self.structured_generate(
+            operation=operation,
+            payload=payload,
+            response_schema=response_schema,
+        )
+        yield StreamFinal(result=result)
 
     def cancel(self, request_id: str) -> None:
         raise _not_implemented()

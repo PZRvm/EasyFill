@@ -299,6 +299,33 @@ class RemoteTaskRepository(_Repository):
             task.error_code = None
         return task
 
+    def fail_all_generating(
+        self, *, error_code: str, session: Session | None = None
+    ) -> list[RemoteTask]:
+        """批量把遗留 generating 任务置 failed（服务重启恢复专用，SSE 批次步骤 6）。
+
+        语义与边界：
+        - 只命中 ``status = 'generating'`` 的行——进程崩溃/重启后执行线程已
+          不存在，这些任务永远无法自行到达终态，恢复为 failed(GENERATION_
+          INTERRUPTED) 后可经任务重建（restart_version）重跑全链路；
+        - 状态值 "generating"/"failed" 是 task_service 状态机的冻结值域：
+          本模块被 task_service 依赖（导入方向 task_service → repositories），
+          不能反向 import 常量，故以字面量 + 注释锚定（与模型列注释同口径）；
+        - ORM 逐行改属性、事务内一次提交（调用方自开 session 时由调用方事务
+          决定提交）：不用裸 UPDATE 语句，保证返回的行对象携带恢复方补写
+          检查点所需的全部字段（analysis_version / Binding 四元组）；
+        - 不做状态机方向校验（恢复路径的当前值已由 WHERE 语义锁定为
+          generating → failed，属状态机合法迁移），也不触碰其他状态的任务。
+        """
+        with self._session_scope(session, write=True) as active_session:
+            interrupted = list(
+                active_session.scalars(select(RemoteTask).where(RemoteTask.status == "generating"))
+            )
+            for task in interrupted:
+                task.status = "failed"
+                task.error_code = error_code
+        return interrupted
+
 
 class WorkflowCheckpointRepository(_Repository):
     """workflow_checkpoint 读写面：检查点保存与按任务版本读取。

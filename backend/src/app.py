@@ -1,4 +1,4 @@
-"""Flask 应用工厂：蓝图注册、请求 ID 中间件与统一 JSON 错误兜底。
+"""Flask 应用工厂：蓝图注册、请求 ID 中间件、统一 JSON 错误兜底与启动恢复。
 
 入口约定：
 - CLI/开发：`flask --app src.app run`（加载模块级 app 实例，默认 DevConfig）；
@@ -7,9 +7,16 @@
 错误兜底：EasyFillError、HTTPException（404/405 等）与未捕获异常统一输出
 { data, error, request_id } 信封；未捕获异常的堆栈只进服务端日志（带 request_id 上下文），
 对外文案固定脱敏，不含堆栈、内部路径与异常原文。
+
+启动恢复【SSE 流式改造批次步骤 6】：服务启动时把遗留 generating 任务批量置
+failed(GENERATION_INTERRUPTED)（经 generation_execution.recover_interrupted_
+generations，仓储方法 + 同事务补检查点）。恢复是尽力而为：失败只记警告不阻断
+启动，遗留任务下次启动仍会被收口。
 """
 
+import atexit
 import logging
+import sys
 import time
 
 from flask import Flask, g, has_request_context, jsonify, request
@@ -20,10 +27,19 @@ from src.api.auth import auth_blueprint
 from src.api.health.router import health_blueprint
 from src.api.provider.router import provider_blueprint
 from src.api.tasks import tasks_blueprint
+from src.api.tasks.service.generation_execution import (
+    GENERATION_EXECUTION_EXTENSION_KEY,
+    GenerationExecutionService,
+    recover_interrupted_generations,
+)
 from src.commands.provider import provider_cli
 from src.config import BaseConfig, DevConfig
 from src.errors import EasyFillError, http_status_error, internal_error
 from src.schemas.responses import build_error_envelope, generate_request_id
+
+# 启动恢复的显式开关属性名：配置实例可带 bool 属性覆写默认门控（测试与特殊
+# 部署用）。config.py 属本批次外契约文件，开关经实例属性注入而非新配置项。
+STARTUP_GENERATION_RECOVERY_FLAG = "RUN_STARTUP_GENERATION_RECOVERY"
 
 
 class RequestIdLogFilter(logging.Filter):
@@ -52,13 +68,67 @@ def create_app(config_object: BaseConfig | None = None) -> Flask:
     # 阶段 5 步骤 8：生成执行器注入 LangGraph 工作流实现（router 注入缝不变，
     # 测试仍可经同键覆盖；执行器惰性建连，应用工厂期无任何连接副作用）
     app.config["TASKS_GENERATION_RUNNER"] = build_langgraph_generation_runner(config)
+    # SSE 流式改造批次步骤 2：进程级生成执行服务单例（线程池 + 每任务事件总线
+    # 登记表）挂 extensions，router 每请求注入 TaskService——TaskService 每请求
+    # 构造，执行器表必须进程级共享；线程池惰性建线程，工厂期零线程副作用。
+    # atexit 尽力收尾：等已在跑的执行体结束后再退出（拒绝后续排队受理）。
+    execution_service = GenerationExecutionService()
+    app.extensions[GENERATION_EXECUTION_EXTENSION_KEY] = execution_service
+    atexit.register(execution_service.shutdown)
     _configure_logging(app)
     _register_blueprints(app)
     # CLI 注册：provider 占位命令组（flask provider list/status，真实实现阶段 4 落地）
     app.cli.add_command(provider_cli)
     _register_request_lifecycle(app)
     _register_error_handlers(app)
+    _run_startup_generation_recovery(app, config)
     return app
+
+
+def _startup_generation_recovery_enabled(config: BaseConfig) -> bool:
+    """判定本次 create_app 是否执行遗留 generating 任务的启动恢复。
+
+    门控规则（按优先级）：
+    1. 配置实例带显式开关 ``RUN_STARTUP_GENERATION_RECOVERY``（bool）：测试与
+       特殊部署的覆写口——create_app 只认配置对象，不引入模块级全局开关；
+    2. ``TESTING = True``（TestConfig 家族）：跳过——测试工厂保持"应用工厂期
+       零连接副作用"的既有不变量，多 app 并存的用例不得各自触发恢复写库；
+    3. pytest 已加载：跳过——测试进程 import src.app 会触发模块级
+       ``app = create_app()``（DevConfig 实例），pytest 运行绝不连接、更不
+       改写真实开发库的数据；
+    4. 其余（flask run / waitress-serve 加载模块级 DevConfig 实例，即真实
+       服务启动）：执行恢复。
+    """
+    explicit = getattr(config, STARTUP_GENERATION_RECOVERY_FLAG, None)
+    if explicit is not None:
+        return bool(explicit)
+    if config.TESTING:
+        return False
+    return "pytest" not in sys.modules
+
+
+def _run_startup_generation_recovery(app: Flask, config: BaseConfig) -> None:
+    """执行启动恢复钩子：遗留 generating 任务批量置 failed（SSE 批次步骤 6）。
+
+    尽力而为语义：恢复自身失败（如启动瞬间数据库暂不可用）只记警告，不阻断
+    服务启动——遗留任务仍停在 generating，下次启动会被再次收口；期间这些
+    任务也不会被执行两次（trigger 的幂等受理要求执行器在跑，重启后不在跑
+    即按状态机 generating→generating 非法迁移 409 拒绝）。
+    """
+    if not _startup_generation_recovery_enabled(config):
+        return
+    try:
+        recovered = recover_interrupted_generations(config.DATABASE_URL)
+    except Exception:
+        app.logger.warning(
+            "启动恢复遗留 generating 任务失败（已跳过，下次启动重试）", exc_info=True
+        )
+        return
+    if recovered:
+        app.logger.info(
+            "启动恢复：%d 个遗留 generating 任务已置 failed(GENERATION_INTERRUPTED)",
+            recovered,
+        )
 
 
 def _configure_logging(app: Flask) -> None:

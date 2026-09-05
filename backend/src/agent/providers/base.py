@@ -3,9 +3,13 @@
 权威来源：backend-structure.md §7 与 spec §4.12 AI Provider Contract。
 本模块是 Provider 层的单一契约出口：
 
-- ``LLMProvider`` Protocol（十个方法：descriptor / 五个检查 / prepare_file /
-  structured_generate / cancel / delete_temporary_file）——Mock、百炼、School
-  三个适配器与后续新增 Provider 都必须结构化满足本协议；
+- ``LLMProvider`` Protocol（十一个方法：descriptor / 五个检查 / prepare_file /
+  structured_generate / structured_generate_stream / cancel /
+  delete_temporary_file）——Mock、百炼、School 三个适配器与后续新增 Provider
+  都必须结构化满足本协议；
+- ``StreamDelta`` / ``StreamFinal``（SSE 流式改造批次 2026-09-05）：流式方法
+  的标签联合事件 ``StreamEvent``——delta 携带模型增量原文，final 携带已通过
+  ``response_schema`` 校验的模型实例，消费方用 isinstance / match 简单分派；
 - ``ProviderDescriptor`` + ``ProviderCapabilities``（骨架 §7 必含字段清单：
   Provider/模型/适配器与能力版本、上下文上限、最大输出与计量单位、MIME/
   大小/数量/图片能力、结构化输出/取消/临时文件删除能力、健康与认证状态）；
@@ -18,6 +22,8 @@
 鉴权模式声明位（api_key / service_token / delegated_user_token），不是密钥。
 """
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
@@ -43,6 +49,37 @@ ContentTransport = Literal["native_file", "full_text", "full_workbook", "image"]
 
 # 结构化生成的返回类型变量：response_schema 决定具体模型，返回同类型实例
 GeneratedModel = TypeVar("GeneratedModel", bound=BaseModel)
+
+
+# ---- 流式生成事件（SSE 流式改造批次 2026-09-05 冻结） ------------------------
+#
+# StreamEvent 是 delta | final 的标签联合：消费方按 isinstance（或 match 的
+# 类模式）分派，两种事件都只承载单一字段，保持事件信封轻量不可变。
+# 协议义务：
+# - delta.text 是模型增量原文，不预制、不加工（诚实性原则）；
+# - final.result 必须已通过 response_schema 校验（未校验/校验失败的载荷
+#   不得出现在 final 事件中，失败统一归一 PROVIDER_INVALID_OUTPUT 抛出）。
+
+
+@dataclass(frozen=True, slots=True)
+class StreamDelta:
+    """流式增量事件：模型本次产出的增量原文（拼接后应可还原完整输出）。"""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class StreamFinal:
+    """流式终态事件：已通过 response_schema 校验的最终模型实例。
+
+    一个完整的流以恰好一个 final 事件收尾；不可流式的实现允许退化为
+    不发 delta、只发单个 final（协议可用但不流式）。
+    """
+
+    result: BaseModel
+
+
+StreamEvent = StreamDelta | StreamFinal
 
 
 class ProviderCapabilities(BaseModel):
@@ -155,7 +192,7 @@ class ProviderFileRef(BaseModel):
 
 @runtime_checkable
 class LLMProvider(Protocol):
-    """LLM Provider 统一抽象（backend-structure §7 十方法协议）。
+    """LLM Provider 统一抽象（backend-structure §7 十一方法协议）。
 
     分层约束（骨架 §4）：Provider 层只做文件准备、模型调用、取消、临时文件
     删除与错误归一化，不包含业务状态机或 Excel 写入规则。实现方约定：
@@ -165,6 +202,13 @@ class LLMProvider(Protocol):
     - ``structured_generate`` 的返回值必须已通过 ``response_schema`` 校验，
       无法满足时抛 ``PROVIDER_INVALID_OUTPUT``；超时/上游不可达抛
       ``PROVIDER_TIMEOUT``（retryable）；
+    - ``structured_generate_stream`` 的 payload 形状与 ``structured_generate``
+      完全一致（含多模态 images 分片，实现方必须原样随流式请求携带，禁止
+      重新组装或裁剪）；delta 是模型增量原文，final 必须已通过
+      ``response_schema`` 校验；错误归一口径与非流式方法相同（校验失败 →
+      ``PROVIDER_INVALID_OUTPUT``，超时/传输错误/流中断 →
+      ``PROVIDER_TIMEOUT``，不允许裸抛 httpx 等传输层异常）；不可流式的
+      实现允许退化为单块 final（不发 delta，协议仍可用）；
     - ``prepare_file`` / ``cancel`` / ``delete_temporary_file`` 与临时文件登记
       状态机协作，具体生命周期见 file_lifecycle.py。
     """
@@ -190,6 +234,14 @@ class LLMProvider(Protocol):
         payload: dict[str, Any],
         response_schema: type[GeneratedModel],
     ) -> GeneratedModel: ...
+
+    def structured_generate_stream(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        response_schema: type[GeneratedModel],
+    ) -> Iterator[StreamEvent]: ...
 
     def cancel(self, request_id: str) -> None: ...
 

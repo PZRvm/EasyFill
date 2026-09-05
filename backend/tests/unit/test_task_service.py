@@ -1,8 +1,10 @@
 """task_service 单元测试：创建幂等、文件暂存、生成编排与守卫（容量复核已移除）。
 
 不依赖 Flask 应用上下文：service 依赖全部显式注入（每用例独立 MySQL schema
-的会话工厂、TaskFileStore 指向 tmp_path、FakeGenerationRunner）；ProviderRuntime
-走真实解析链（空 schema 无激活行 → Mock 兜底口径）。
+的会话工厂、TaskFileStore 指向 tmp_path、FakeGenerationRunner、
+GenerationExecutionService）；ProviderRuntime 走真实解析链（空 schema 无激活行
+→ Mock 兜底口径）。生成链路为 202 受理 + 后台执行（SSE 批次步骤 2）：断言
+受理载荷语义与执行体终态经 wait_for_terminal 确定性等待（不依赖固定 sleep）。
 
 安全断言约定（计划步骤 4 验收）：
 - 提示词原文不出现在任何表行（remote_task 全列扫描负向断言）；
@@ -25,7 +27,9 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.api.tasks.schema.generation import GenerationAcceptedData
 from src.api.tasks.service import task_service as svc
+from src.api.tasks.service.generation_execution import GenerationExecutionService
 from src.api.tasks.service.task_service import (
     GenerationContext,
     GenerationOutput,
@@ -143,6 +147,25 @@ def file_store(tmp_path: Path) -> TaskFileStore:
 
 
 @pytest.fixture
+def execution() -> Iterator[GenerationExecutionService]:
+    """进程级执行服务的用例级替身：默认 max_workers=2（与生产同参）。
+
+    teardown 等待收尾：用例内未终态的执行体会先被等待完成，防后台线程
+    跨用例触碰已被 DROP 的 schema。
+    """
+    executor = GenerationExecutionService()
+    yield executor
+    executor.shutdown(wait=True)
+
+
+def _wait_terminal(execution: GenerationExecutionService, task_id: str, *, timeout: float = 10.0):
+    """确定性等待任务执行终态（拒绝固定 sleep 依赖时序）。"""
+    terminal = execution.wait_for_terminal(task_id, timeout=timeout)
+    assert terminal is not None, f"任务 {task_id} 在 {timeout}s 内未达终态"
+    return terminal
+
+
+@pytest.fixture
 def runtime(mysql_schema: str) -> ProviderRuntime:
     """真实解析链的 Mock 兜底口径：空 schema（未建表）无激活行 → Mock Provider。
 
@@ -183,9 +206,10 @@ def test_resolve_runtime_with_active_provider_row(mysql_schema: str) -> None:
 def service(
     session_factory: sessionmaker[Session],
     file_store: TaskFileStore,
+    execution: GenerationExecutionService,
 ) -> TaskService:
     """被测服务：默认无 runner 注入（generate 用例自行构造带 Fake 的实例）。"""
-    return TaskService(session_factory, file_store=file_store)
+    return TaskService(session_factory, file_store=file_store, execution=execution)
 
 
 def _create_user(factory: sessionmaker[Session], login_name: str = "alice") -> str:
@@ -579,22 +603,35 @@ class TestTriggerGeneration:
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "材料内容")], runtime=runtime)
         return task_id
 
-    def test_generate_happy_path_returns_markdown(self, session_factory, file_store, runtime):
+    def test_generate_happy_path_accepts_then_completes(
+        self, session_factory, file_store, runtime, execution
+    ):
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner()
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = self._prepared(service, runtime, user_id)
 
         payload = service.trigger_generation(
             user_id, task_id, prompt=PROMPT, request_id="req_unit_test"
         )
 
-        assert payload["status"] == "completed"
+        # 202 受理语义：立即返回 generating（不等待执行完成），载荷与
+        # GenerationAcceptedData 同构，产物改由事件流 done 携带
+        GenerationAcceptedData.model_validate(payload)
+        assert payload["status"] == "generating"
+        assert payload["stream_path"] == f"/api/tasks/{task_id}/events"
         assert payload["analysis_version"] == 1
-        assert payload["markdown"] == runner._markdown
-        expected_hash = hashlib.sha256(payload["markdown"].encode("utf-8")).hexdigest()
-        assert payload["artifact_meta"]["content_hash"] == expected_hash
-        # 执行器收到了任务上下文与适配产物（提示词原文只在请求栈内传递）
+
+        terminal = _wait_terminal(execution, task_id)
+        assert terminal.event == "done"
+        result = terminal.data["result"]
+        assert result["status"] == "completed"
+        assert result["markdown"] == runner._markdown
+        expected_hash = hashlib.sha256(result["markdown"].encode("utf-8")).hexdigest()
+        assert result["artifact_meta"]["content_hash"] == expected_hash
+        # 执行器收到了任务上下文与适配产物（提示词原文只在执行线程栈内传递）
         context = runner.contexts[0]
         assert context.prompt == PROMPT
         assert context.task_id == task_id
@@ -657,36 +694,46 @@ class TestTriggerGeneration:
 
         assert exc_info.value.code == CODE_TASK_INVALID_STATE
 
-    def test_generate_from_files_received_allowed(self, session_factory, file_store, runtime):
+    def test_generate_from_files_received_allowed(
+        self, session_factory, file_store, runtime, execution
+    ):
         # 上传完成 → 直接生成（无容量复核中转），主链新口径的回归锚点
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner()
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "内容")], runtime=runtime)
 
         payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        assert payload["status"] == "completed"
+        assert payload["status"] == "generating"
+        assert _wait_terminal(execution, task_id).event == "done"
+        assert service.get_status(user_id, task_id)["status"] == "completed"
 
-    def test_generate_blank_file_adapt_failure_marks_failed(self, service, runtime):
-        # 纯空白文本：MIME 合法、上传通过，生成时适配产出为空 → FILE_UNREADABLE，
-        # 任务转 failed（恢复路径：调整材料/提示词后按新指纹重新创建）
+    def test_generate_blank_file_adapt_failure_marks_failed(self, service, runtime, execution):
+        # 纯空白文本：MIME 合法、上传通过，后台执行段适配产出为空 →
+        # FILE_UNREADABLE error 事件 + 任务 failed（恢复路径：调整材料/提示词
+        # 后按新指纹重新创建）
         user_id = _user(service)
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(
             user_id, task_id, uploads=[("blank.txt", "text/plain", b"   \n\t ")], runtime=runtime
         )
 
-        with pytest.raises(EasyFillError) as exc_info:
-            service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        assert exc_info.value.code == CODE_FILE_UNREADABLE
-        assert exc_info.value.details == {"file_name": "blank.txt"}
+        assert payload["status"] == "generating"
+        terminal = _wait_terminal(execution, task_id)
+        assert terminal.event == "error"
+        assert terminal.data["error"]["code"] == CODE_FILE_UNREADABLE
+        assert terminal.data["error"]["details"] == {"file_name": "blank.txt"}
         assert service.get_status(user_id, task_id)["status"] == "failed"
+        assert service.get_status(user_id, task_id)["error_code"] == CODE_FILE_UNREADABLE
 
     def test_generate_multimodal_sources_complete_with_lightweight_declaration(
-        self, session_factory, file_store, runtime
+        self, session_factory, file_store, runtime, execution
     ):
         """【R4 声明侧轻量适配】带图 docx + 纯扫描 pdf：任务仍 completed，
         runner 收到的声明产物 file_name/content_hash 与原始字节指纹逐一一致
@@ -694,7 +741,9 @@ class TestTriggerGeneration:
         空——页渲染与嵌入图提取由权威侧唯一执行，声明侧不再双跑。"""
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner()
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         docx_upload = _docx_with_image()
         pdf_upload = _scanned_pdf()
@@ -702,9 +751,10 @@ class TestTriggerGeneration:
 
         payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        # 成功路径不回归：轻量声明侧不改变 trigger_generation 的 completed 行为
+        # 成功路径不回归：轻量声明侧不改变生成链路的 completed 终态
         # （纯扫描件在默认 Mock 执行器链路本就以合成文本 completed）
-        assert payload["status"] == "completed"
+        assert payload["status"] == "generating"
+        assert _wait_terminal(execution, task_id).event == "done"
         assert service.get_status(user_id, task_id)["status"] == "completed"
         # 声明产物与权威侧守卫口径一致：文件名（含顺序）与原始字节指纹
         assert runner.adapted_names == [[docx_upload[0], pdf_upload[0]]]
@@ -717,7 +767,9 @@ class TestTriggerGeneration:
         # 声明侧零多模态产物（轻量模式生效的端到端证据）
         assert runner.adapted_image_counts == [[0, 0]]
 
-    def test_runner_failure_marks_task_failed(self, session_factory, file_store, runtime):
+    def test_runner_failure_marks_task_failed(
+        self, session_factory, file_store, runtime, execution
+    ):
         user_id = _create_user(session_factory)
         timeout = EasyFillError(
             CODE_PROVIDER_TIMEOUT,
@@ -726,35 +778,41 @@ class TestTriggerGeneration:
             retryable=True,
         )
         runner = FakeGenerationRunner(fail_with=timeout)
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = self._prepared(service, runtime, user_id)
 
-        with pytest.raises(EasyFillError) as exc_info:
-            service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        assert exc_info.value.code == CODE_PROVIDER_TIMEOUT
+        # 受理成功（202 语义），失败发生在后台执行段 → error 事件 + failed 落库
+        assert payload["status"] == "generating"
+        terminal = _wait_terminal(execution, task_id)
+        assert terminal.event == "error"
+        assert terminal.data["error"]["code"] == CODE_PROVIDER_TIMEOUT
         status = service.get_status(user_id, task_id)
         assert status["status"] == "failed"
         assert status["error_code"] == CODE_PROVIDER_TIMEOUT
 
     @pytest.mark.parametrize("bad_output", ["empty", "bad_meta"])
     def test_invalid_runner_output_normalized(
-        self, session_factory, file_store, runtime, bad_output
+        self, session_factory, file_store, runtime, execution, bad_output
     ):
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner(
             markdown="   " if bad_output == "empty" else "# 正常产物",
             bad_meta=bad_output == "bad_meta",
         )
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = self._prepared(service, runtime, user_id)
 
-        with pytest.raises(EasyFillError) as exc_info:
-            service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        error = exc_info.value
-        assert error.code == CODE_PROVIDER_INVALID_OUTPUT
-        assert error.status_code == 502
+        terminal = _wait_terminal(execution, task_id)
+        assert terminal.event == "error"
+        assert terminal.data["error"]["code"] == CODE_PROVIDER_INVALID_OUTPUT
         status = service.get_status(user_id, task_id)
         assert status["status"] == "failed"
         assert status["error_code"] == CODE_PROVIDER_INVALID_OUTPUT
@@ -776,12 +834,16 @@ class TestCancelAndGuards:
         assert payload == {"task_id": task_id, "status": "cancelled"}
         assert file_store.load(task_id) == []  # 取消即清暂存
 
-    def test_cancel_completed_rejected(self, session_factory, file_store, runtime):
+    def test_cancel_completed_rejected(self, session_factory, file_store, runtime, execution):
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner()
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = TestTriggerGeneration._prepared(service, runtime, user_id)
         service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        # 等待后台执行终态后再取消（completed 终态拒绝取消的口径不变）
+        assert _wait_terminal(execution, task_id).event == "done"
 
         with pytest.raises(EasyFillError) as exc_info:
             service.cancel_task(user_id, task_id)
@@ -847,13 +909,17 @@ class TestCancelAndGuards:
 
 
 class TestZeroSchemaChange:
-    def test_full_flow_adds_no_tables(self, session_factory, file_store, runtime):
-        # 全链路走完后模型元数据仍是 7 张 MVP 表：TaskFileStore 不落库（无 path 列）
+    def test_full_flow_adds_no_tables(self, session_factory, file_store, runtime, execution):
+        # 全链路走完后模型元数据仍是 7 张 MVP 表：TaskFileStore 不落库（无 path 列）；
+        # 事件总线只驻内存，同样不引入任何表结构
         user_id = _create_user(session_factory)
         runner = FakeGenerationRunner()
-        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        service = TaskService(
+            session_factory, file_store=file_store, runner=runner, execution=execution
+        )
         task_id = TestTriggerGeneration._prepared(service, runtime, user_id)
         service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        assert _wait_terminal(execution, task_id).event == "done"
 
         assert set(ModelBase.metadata.tables) == set(MVP_TABLE_NAMES)
         # remote_task 不存在任何 path 形态列（表边界负向断言）
