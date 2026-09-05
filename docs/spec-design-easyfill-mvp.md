@@ -462,8 +462,7 @@ interface FillReport {
 | GET    | `/api/health`                    | 健康检查                               |
 | POST   | `/api/tasks`                     | 创建远程任务并固定 Provider Binding    |
 | POST   | `/api/tasks/{id}/files`          | 整批上传任务来源文件（multipart）【3.10 冻结】 |
-| POST   | `/api/tasks/{id}/capacity-check` | 复核完整任务的 Context Budget          |
-| POST   | `/api/tasks/{id}/analyze`        | 提交目标表、Form Schema 和全部来源文件 |
+| POST   | `/api/tasks/{id}/analyze`        | 填表分析触发（202 受理，决策经 SSE done 事件携带）【阶段 6 冻结】 |
 | POST   | `/api/tasks/{id}/generate`       | 生成任务触发（Markdown 产物）【3.10 冻结】 |
 | GET    | `/api/tasks/{id}`                | 获取远程状态和字段结果                 |
 | POST   | `/api/tasks/{id}/resume`         | 提交用户处理结果并恢复工作流           |
@@ -473,9 +472,9 @@ interface FillReport {
 
 `GET /api/health` 的成功与失败响应示例见 [`docs/api/health.md`](./api/health.md)（阶段 3 已落地；各端点的请求/响应契约自阶段 5 起在 `docs/api/` 逐域补充）。
 
-端点落地顺序【3.10 重排口径】：阶段 5 落地 auth 三端点、`POST /api/tasks`、`files`、`capacity-check`、`generate`、`GET /api/tasks/{id}`、`cancel` 与 `provider/status` 真实化；`analyze`、`resume`、`validate` 属填表链路，阶段 6 落地。
+端点落地顺序【3.10 重排口径，2026-09-06 修订】：阶段 5 落地 auth 三端点、`POST /api/tasks`、`files`、`generate`、`GET /api/tasks/{id}`、`cancel` 与 `provider/status` 真实化（`capacity-check` 端点已随容量门禁移除，2026-09 产品决策，表格行同步删除）；`analyze` 属填表分析链路，**阶段 6** 落地（202 受理 + 后台执行 + SSE done 事件携带字段决策，与 generate 共用 `/events` 端点，填表流不发布 delta）；`resume`、`validate` 属人工审核与校验链路，**阶段 7** 落地。
 
-`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、预算和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。`generate` 与 `analyze` 共享同一整批原子语义与逐文件适配前置，但不接收 Form Schema、不产出字段决策【3.10 冻结】。
+`analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、Form Schema 和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。`generate` 与 `analyze` 共享同一整批原子语义与逐文件适配前置，但不接收 Form Schema、不产出字段决策【3.10 冻结】。
 
 ### 4.11 Preload API Surface
 

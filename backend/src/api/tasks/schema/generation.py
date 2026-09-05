@@ -92,9 +92,13 @@ class GenerationAcceptedData(BaseModel):
 
 
 # ---- SSE 事件模型（GET /api/tasks/{id}/events，data 载荷逐事件冻结） ----------
-# phase 取值与生成工作流四节点一一对应（容量精算节点已移除，2026-09 产品决策），
+# phase 取值与工作流节点一一对应（容量精算节点已移除，2026-09 产品决策），
 # status 事件只在工作流真实到达该节点时发布——进度不撒谎。
-GenerationStreamPhase = Literal["verify_files", "adapt_inputs", "generate_output", "validate"]
+# analyze_output【阶段 6 扩展】：填表分析流的唯一模型调用节点（同端点复用，
+# 生成流永不发布该 phase，填表流永不发布 generate_output/delta）。
+GenerationStreamPhase = Literal[
+    "verify_files", "adapt_inputs", "generate_output", "analyze_output", "validate"
+]
 
 
 class GenerationStreamProviderRef(BaseModel):

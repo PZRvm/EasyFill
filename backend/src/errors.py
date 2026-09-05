@@ -49,6 +49,14 @@ CODE_PROVIDER_TASK_BINDING_UNAVAILABLE = "PROVIDER_TASK_BINDING_UNAVAILABLE"  # 
 # 与任务 failed 落库的 error_code，不新增任何 HTTP 状态语义（spec §4.13 已同步）。
 CODE_GENERATION_INTERRUPTED = "GENERATION_INTERRUPTED"
 
+# 阶段 6（波次 1 契约冻结）启用的业务错误码：全部取自 spec §4.13 既有清单，
+# 服务填表 analyze 受理层——FORM_SCHEMA_INVALID（Form Schema/声明/目标引用
+# 非法）、TARGET_FILE_REQUIRED（目标表缺失或非 .xlsx）、SOURCE_FILE_REQUIRED
+# （来源声明为空或与暂存不对应）；后续波次只读本区常量（spec §4.13 已同步）。
+CODE_FORM_SCHEMA_INVALID = "FORM_SCHEMA_INVALID"  # 400：Form Schema 或声明非法
+CODE_TARGET_FILE_REQUIRED = "TARGET_FILE_REQUIRED"  # 400：目标表缺失/非 xlsx
+CODE_SOURCE_FILE_REQUIRED = "SOURCE_FILE_REQUIRED"  # 400：来源声明缺失或不对应
+
 # 未捕获异常对外的固定脱敏文案
 INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 

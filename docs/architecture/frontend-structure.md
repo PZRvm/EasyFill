@@ -160,7 +160,7 @@ frontend/
 | `backend-client/` | Flask URL、JWT Header、multipart/文件引用、超时、取消、错误映射和轮询 |
 | `library-file-store/` | 资料库文件副本的复制入库、Hash、存储键与删除清理；不读取文件内容【3.1 追加】 |
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
-| `form-schema/` | 目标字段、约束、不可识别区域和写入白名单 |
+| `form-schema/` | 目标字段、约束、不可识别区域和写入白名单【阶段 6 落地：exceljs 读取目标工作簿（Sheet/Cell/Merge/公式/已有值）+ 识别启发式构建 `form-schema-v1`（标签+相邻待填位、已有值快照、必填/长度初判、不可识别区域如实列举不猜测）；黄金夹具为脚本生成的场景1目标表（`fixtures/scenario1-target.xlsx`，合成表单入库），真实测试材料只存 gitignore 的仓库根 `testdata/`（隐私红线：身份证影像等不入库，仅 MANIFEST.md 白名单例外）】 |
 | `context-budget/` | 【已移除，2026-09】容量门禁退役（1M 上下文模型 + 图片材料无法估算），目录与组件不再存在 |
 | `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式 |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
@@ -357,6 +357,8 @@ export function FileRow({ failed }: { failed: boolean }) {
 - 不得自动生成摘要或相关片段。
 - Provider 返回的目标 Range 必须属于本地 Form Schema 白名单。
 - 重试必须复用相同 Analysis Version 的文件 Hash 集合。
+
+阶段 6 冻结口径（2026-09-06，填表分析真实链路）：目标表与来源文件经 `POST /files` **同批**上传（整批上限 8 文件，来源至多 7 份）；Form Schema 由客户端构建后随 `POST /analyze` 请求提交（服务端复核，不信任自述）；分析经 SSE done 事件携带字段决策（填表流无 delta），Main 落五表后进入 `awaiting_user_input`/`awaiting_confirmation`；real 模式审核页"确认完成审核"后的写入动作显式提示「Excel 写入将在阶段 7 接入」（诚实过渡，不伪造成功），mock 模式写入演示链路不变。
 
 ## 9. IPC API 约束
 

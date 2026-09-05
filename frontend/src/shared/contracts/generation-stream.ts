@@ -37,11 +37,14 @@ export const generationAcceptedDataSchema = z
   })
   .strict()
 
-/** 工作流节点枚举（四节点；容量精算节点已移除，2026-09 产品决策）。 */
+/** 工作流节点枚举（容量精算节点已移除，2026-09 产品决策；阶段 6 增 analyze_output：
+ * 填表分析流的唯一模型调用节点——生成流永不发布该 phase，填表流永不发布
+ * generate_output 与 delta）。 */
 export const generationStreamPhaseSchema = z.enum([
   'verify_files',
   'adapt_inputs',
   'generate_output',
+  'analyze_output',
   'validate'
 ])
 
@@ -161,6 +164,164 @@ export const generationWatchSnapshotSchema = z
   })
   .strict()
 
+// ===== 填表分析流契约（阶段 6 冻结，与 backend/src/api/tasks/schema/analysis.py
+// 的 Pydantic 模型逐字段对齐；线上 snake_case 原样，客户端 task-api 映射为既有
+// fieldDecisionSchema 消费形状）。同一 SSE 端点复用：meta/status/error/cancelled
+// 与生成流共用上方模型；填表流不发布 delta，done 的 result 为 AnalysisResultData。 =====
+
+/** DEC-005 上限（与后端 analysis.py 常量同源）。 */
+export const ANALYSIS_MAX_FORM_FIELDS = 500
+export const ANALYSIS_MAX_CANDIDATES_PER_FIELD = 10
+export const ANALYSIS_MAX_PROPOSED_VALUE_LENGTH = 2000
+
+export const analysisFieldStatusSchema = z.enum(['Confirmed', 'Inferred', 'Missing', 'Conflict'])
+
+/** 来源定位（spec §4.3 的 snake_case 线上形状；line_end 不得早于 line_start）。 */
+export const analysisSourceLocationSchema = z
+  .object({
+    page: z.number().int().positive().optional(),
+    sheet: z.string().min(1).optional(),
+    range: z.string().min(1).optional(),
+    section: z.string().min(1).optional(),
+    paragraph: z.number().int().nonnegative().optional(),
+    line_start: z.number().int().positive().optional(),
+    line_end: z.number().int().positive().optional(),
+    bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional()
+  })
+  .strict()
+  .superRefine((location, context) => {
+    if (
+      location.line_start !== undefined &&
+      location.line_end !== undefined &&
+      location.line_end < location.line_start
+    ) {
+      context.addIssue({ code: 'custom', message: '来源结束行不能早于开始行' })
+    }
+  })
+
+/** 来源引用：决策/候选指向本任务来源文件与位置。 */
+export const analysisSourceReferenceSchema = z
+  .object({
+    source_id: z.string().min(1),
+    file_name: z.string().min(1),
+    location: analysisSourceLocationSchema.optional(),
+    excerpt: z.string().trim().min(1).max(500).optional()
+  })
+  .strict()
+
+/** 冲突候选（DEC-002：全量返回，含各自来源）。 */
+export const analysisAlternativeSchema = z
+  .object({
+    value: z.string().min(1).max(ANALYSIS_MAX_PROPOSED_VALUE_LENGTH),
+    sources: z.array(analysisSourceReferenceSchema).min(1)
+  })
+  .strict()
+
+/** 决策候选值（Conflicted 候选按稳定顺序全量返回）。 */
+export const analysisCandidateSchema = z
+  .object({
+    value: z.string().min(1).max(ANALYSIS_MAX_PROPOSED_VALUE_LENGTH),
+    sources: z.array(analysisSourceReferenceSchema).min(1),
+    confidence: z.number().min(0).max(1).optional()
+  })
+  .strict()
+
+/** 服务端决策条目（校验器产物；user_modified 服务端恒 false）。 */
+export const analysisFieldDecisionSchema = z
+  .object({
+    field_id: z.string().min(1),
+    label: z.string().min(1),
+    required: z.boolean(),
+    status: analysisFieldStatusSchema,
+    proposed_value: z.string().max(ANALYSIS_MAX_PROPOSED_VALUE_LENGTH).nullable().optional(),
+    reason: z.string().min(1).max(500).nullable().optional(),
+    candidates: z.array(analysisCandidateSchema).max(ANALYSIS_MAX_CANDIDATES_PER_FIELD),
+    alternatives: z.array(analysisAlternativeSchema).nullable().optional(),
+    sources: z.array(analysisSourceReferenceSchema).nullable().optional(),
+    user_modified: z.boolean(),
+    requires_review: z.boolean()
+  })
+  .strict()
+  .superRefine((decision, context) => {
+    if (decision.status !== 'Confirmed') return
+    // Confirmed 的可信度只来自来源引用：直接来源、候选或备选均可（与客户端
+    // fieldDecisionSchema 的 superRefine 同语义，双端双保险）。
+    const hasDirectSource = (decision.sources?.length ?? 0) > 0
+    const hasAlternativeSource =
+      decision.alternatives?.some((alternative) => alternative.sources.length > 0) ?? false
+    const hasCandidateSource = decision.candidates.some((candidate) => candidate.sources.length > 0)
+    if (!hasDirectSource && !hasAlternativeSource && !hasCandidateSource) {
+      context.addIssue({ code: 'custom', message: 'Confirmed 字段必须包含至少一个来源引用' })
+    }
+  })
+
+/** 分析成功载荷：SSE done 事件 result 与 GET analysis_result 共用形状。 */
+export const analysisResultDataSchema = z
+  .object({
+    task_id: z.string().min(1),
+    status: z.literal('analyzed'),
+    analysis_version: z.number().int().positive(),
+    fields: z.array(analysisFieldDecisionSchema).min(1).max(ANALYSIS_MAX_FORM_FIELDS)
+  })
+  .strict()
+
+/** POST /api/tasks/{id}/analyze 202 受理载荷（与 GenerationAcceptedData 同构）。 */
+export const analysisAcceptedDataSchema = z
+  .object({
+    task_id: z.string().min(1),
+    status: z.literal('analyzing'),
+    stream_path: z.string().min(1),
+    analysis_version: z.number().int().positive()
+  })
+  .strict()
+
+/** 填表流的 done 事件 data：result 为 AnalysisResultData（与生成流的 done 分型）。 */
+export const analysisStreamDoneSchema = z
+  .object({
+    result: analysisResultDataSchema
+  })
+  .strict()
+
+/** 填表分析流的事件联合：六事件同 wire 形态，meta/status/error/cancelled 复用
+ * 生成流模型（同一端点），delta 不出现（填表流禁发），done 携带决策载荷。 */
+export const analysisStreamEventSchema = z.discriminatedUnion('event', [
+  z
+    .object({
+      event: z.literal('meta'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamMetaSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('status'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamStatusSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('done'),
+      id: z.number().int().nonnegative(),
+      data: analysisStreamDoneSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('error'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamErrorSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('cancelled'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamCancelledSchema
+    })
+    .strict()
+])
+
 export type GenerationArtifactMeta = z.infer<typeof generationArtifactMetaSchema>
 export type GenerationResultData = z.infer<typeof generationResultDataSchema>
 export type GenerationAcceptedData = z.infer<typeof generationAcceptedDataSchema>
@@ -168,3 +329,12 @@ export type GenerationStreamPhase = z.infer<typeof generationStreamPhaseSchema>
 export type GenerationStreamEventType = z.infer<typeof generationStreamEventTypeSchema>
 export type GenerationStreamEvent = z.infer<typeof generationStreamEventSchema>
 export type GenerationWatchSnapshot = z.infer<typeof generationWatchSnapshotSchema>
+export type AnalysisFieldStatus = z.infer<typeof analysisFieldStatusSchema>
+export type AnalysisSourceLocation = z.infer<typeof analysisSourceLocationSchema>
+export type AnalysisSourceReference = z.infer<typeof analysisSourceReferenceSchema>
+export type AnalysisAlternative = z.infer<typeof analysisAlternativeSchema>
+export type AnalysisCandidate = z.infer<typeof analysisCandidateSchema>
+export type AnalysisFieldDecision = z.infer<typeof analysisFieldDecisionSchema>
+export type AnalysisResultData = z.infer<typeof analysisResultDataSchema>
+export type AnalysisAcceptedData = z.infer<typeof analysisAcceptedDataSchema>
+export type AnalysisStreamEvent = z.infer<typeof analysisStreamEventSchema>

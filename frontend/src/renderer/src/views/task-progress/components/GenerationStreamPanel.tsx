@@ -21,12 +21,15 @@ interface GenerationStreamPanelProps {
 // 增量推送默认节流间隔：Mock 流 30ms 一块，合并渲染避免逐块 setState 抖动。
 const GENERATION_STREAM_FLUSH_MS = 200
 
-// 工作流四节点的中文阶段标签（与 AnalysisProgressPanel 的步骤文案口径独立：
-// 推送流的 phase 是后端工作流真实节点，非本地步骤条）。
+// 工作流节点的中文阶段标签（与 AnalysisProgressPanel 的步骤文案口径独立：
+// 推送流的 phase 是后端工作流真实节点，非本地步骤条）。analyze_output 是
+// 填表分析流节点【阶段 6 扩展】：生成面板永不收到该 phase，标签仅为类型
+// 完备性登记（填表进度由 AnalysisProgressPanel 表达）。
 const phaseLabels: Record<GenerationStreamPhase, string> = {
   verify_files: '校验文件',
   adapt_inputs: '适配材料',
   generate_output: '生成内容',
+  analyze_output: '执行分析',
   validate: '校验产物'
 }
 

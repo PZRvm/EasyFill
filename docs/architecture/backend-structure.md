@@ -335,16 +335,20 @@ cleanup_status
 }
 ```
 
-关键错误码（CONTEXT_CAPACITY_EXCEEDED 已随容量门禁移除，2026-09）：
+关键错误码（CONTEXT_CAPACITY_EXCEEDED 已随容量门禁移除，2026-09；FORM_SCHEMA_INVALID / TARGET_FILE_REQUIRED / SOURCE_FILE_REQUIRED 为阶段 6 启用，全部取自 spec §4.13 既有清单）：
 
 ```text
 AUTH_REQUIRED
 TOKEN_EXPIRED
 FORBIDDEN
+TASK_NOT_FOUND
 TASK_INVALID_STATE
 FILE_UNSUPPORTED
 FILE_UNREADABLE
 CONTEXT_CHECK_FAILED
+FORM_SCHEMA_INVALID
+TARGET_FILE_REQUIRED
+SOURCE_FILE_REQUIRED
 PROVIDER_TIMEOUT
 PROVIDER_INVALID_OUTPUT
 PROVIDER_TASK_BINDING_UNAVAILABLE
@@ -365,6 +369,15 @@ Renderer 不得解析供应商错误文本。
 - 流内协作取消（SSE 批次步骤 6）：`generate_output` 流式消费循环在 chunk 间检查任务状态（时间片节流 0.5s、首事件前必查），已 cancelled → 抛 `GenerationCancelledError` 中止并显式关闭上游流（生成器 close → Provider HTTP 连接确定性释放）；Provider 取消面登记与 cancelled 检查点经既有节点边界语义等价完成。`cancel_task` 语义不变（置 cancelled 即返回，执行线程协作感知）。
 - 服务重启恢复（SSE 批次步骤 6）：`create_app` 启动钩子把遗留 `generating` 任务批量置 `failed(GENERATION_INTERRUPTED)` 并为未终态版本补 `failed@interrupted` 检查点（经仓储方法，无裸 SQL）；恢复失败只记警告不阻断启动；测试进程（pytest/TESTING）默认跳过该钩子，保持应用工厂期零连接副作用。
 - 部署注记：开发入口 `flask --app src.app run`（threaded 默认开启）；生产 `waitress-serve` 默认 threads=4——SSE 长连接 + 生成线程会占用 worker，按并发上调 `--threads`，SSE 心跳 15s 保活可检测死连接；max_workers=2 限制并发生成。
+
+## 11A-6. 填表分析链路（阶段 6 冻结契约，2026-09-06）
+
+- **端点**：`POST /api/tasks/{id}/analyze`（202 受理）——body `{form_schema, target_file_name, sources: [{source_id, file_name}], prompt?, output_schema_version}`；目标表与来源已随 `POST /files` 同批上传（暂存无角色区分，analyze 以 file_name 引用声明，重名整批 400）；仅服务 `task_type=form_fill`（generate 任务 409）；幂等口径与 generate 一致。受理失败码：`FORM_SCHEMA_INVALID` / `TARGET_FILE_REQUIRED` / `SOURCE_FILE_REQUIRED`（均 400）。
+- **状态机扩展**：填表分支 `files_received → analyzing → analyzed | failed | cancelled`；`analyzed` 为非终态暂停点（阶段 7 resume 消费，可取消）；重启恢复钩子把遗留 `analyzing` 同口径置 `failed(GENERATION_INTERRUPTED)`，`analyzed` 为稳定暂停态不动。
+- **工作流分叉**：`task_type=form_fill` 走填表图（verify_task_files → adapt_source_files（复用生成适配管线含多模态 images 分片）→ analyze_direct_context（唯一模型调用：目标表完整适配表示 + Form Schema JSON + 全部来源 + 提示词）→ validate_model_output（消费独立校验器 `workflows/analysis_validation.py`））；生成图零改动。
+- **SSE 复用**：status.phase 枚举增 `analyze_output`（生成流永不发布该值）；填表流**禁发 delta**；done 的 result 为 `AnalysisResultData`（`schema/analysis.py` 冻结，与前端 `generation-stream.ts` 的 analysis 段对齐）。
+- **校验器规则**（`analysis_validation.py` 纯函数，输入声明 Schema + 模型输出）：字段集合与 Form Schema 完全一致（ANL-005，遗漏即非法不代填）；四状态合法；非空 Confirmed 至少一个来源引用（ANL-006）；Conflict alternatives ≥2 全量返回（DEC-002）；source_id 属于声明集合；location 形状与 number/date/boolean 可解析性；requiresReview 映射（Inferred/Missing/Conflict→true；Confirmed→false，generative 字段 Confirmed→true）；违规归一 `PROVIDER_INVALID_OUTPUT`（retryable）。
+- **决策留档**：校验通过的决策快照落该版本 analyzed 检查点 `workflow_checkpoint.field_decisions_json`（该列首个写入方；快照不含提示词原文与来源正文——"正文与凭据不入库"原则不变）；`GET /api/tasks/{id}` 对 analyzed 任务附加 `analysis_result`（从最近 analyzed 检查点读取，客户端恢复通道）。服务端不建决策表（零结构变更：决策五表只在客户端 SQLite）。
 
 ## 12. Apifox 接口文档与测试同步
 
