@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@shared/contracts/auth'
 import type { FillTaskState } from '@shared/contracts/task'
 import { StyleProvider } from './providers/StyleProvider'
@@ -39,9 +39,21 @@ const apiMocks = vi.hoisted(() => ({
 vi.mock('../services/easyfill-api', () => ({ easyfillApi: apiMocks }))
 
 import { SessionProvider } from './providers/SessionProvider'
+import { useSession } from './providers/session-context'
 import { SettingsView } from '../views/settings'
 import { TaskResultView } from '../views/task-result'
 import { TaskReviewView } from '../views/task-review'
+
+// 登录页占位：读取会话 notice，供保存设置用例同时断言跳转与顶部提示文案。
+function LoginNoticeStub(): React.JSX.Element {
+  const { notice } = useSession()
+  return (
+    <div>
+      <p>登录页</p>
+      {notice ? <p>{notice}</p> : null}
+    </div>
+  )
+}
 
 const mockSession: Session = {
   user: { id: 'user-1', account: 'demo@easyfill.local', displayName: '演示用户' },
@@ -144,6 +156,7 @@ function renderView(element: React.ReactNode, path: string, routePath: string): 
         <SessionProvider>
           <Routes>
             <Route path={routePath} element={element} />
+            <Route path="/login" element={<LoginNoticeStub />} />
             <Route path="/tasks/:taskId/progress" element={<p>分析进度页</p>} />
           </Routes>
         </SessionProvider>
@@ -166,8 +179,12 @@ describe('审核、结果与设置流程', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     apiMocks.auth.getSession.mockResolvedValue(mockSession)
+    apiMocks.auth.logout.mockResolvedValue(undefined)
     apiMocks.auth.clearSession.mockResolvedValue(undefined)
   })
+
+  // 两个设置用例各渲染一次设置页，需手动清理 DOM 避免同名"保存设置"按钮跨用例残留。
+  afterEach(() => cleanup())
 
   // 旧“模板选择 + 旧创建 API”与“Evidence 候选”两条流程用例已随直接上下文迁移退役：
   // 门禁分析流程由 views/task-create/index.test.tsx 覆盖，
@@ -234,9 +251,15 @@ describe('审核、结果与设置流程', () => {
     expect(apiMocks.tasks.export).toHaveBeenCalledWith('task-review', 'task-review-artifact-1')
   })
 
-  it('设置页只展示公开配置，并允许复制只读的本地存储位置', async () => {
-    const user = userEvent.setup()
-    apiMocks.system.copyText.mockResolvedValue(undefined)
+  // 设置页三个数据源（诊断 / 设置 / Provider）的统一 Mock，供展示与保存流程用例共用。
+  const settingsFixture = {
+    flaskBaseUrl: 'http://127.0.0.1:5000',
+    backendConnection: 'mock' as const,
+    localDataPath: '/Users/demo/Library/Application Support/EasyFill',
+    autoCheckUpdates: true
+  }
+
+  function mockSettingsPageApis(): void {
     // 步骤 9 契约切换：诊断为存储统计字段；localDataPath 为 Main 派生的真实数据根。
     apiMocks.system.getDiagnostics.mockResolvedValue({
       databaseSizeBytes: 8_912_896,
@@ -246,11 +269,8 @@ describe('审核、结果与设置流程', () => {
       schemaVersion: 'sqlite-v1',
       checkedAt: '2026-08-17T00:00:00.000Z'
     })
-    apiMocks.settings.get.mockResolvedValue({
-      flaskBaseUrl: 'http://127.0.0.1:5000',
-      localDataPath: '/Users/demo/Library/Application Support/EasyFill',
-      autoCheckUpdates: true
-    })
+    apiMocks.settings.get.mockResolvedValue(settingsFixture)
+    apiMocks.settings.update.mockResolvedValue(settingsFixture)
     apiMocks.provider.getStatus.mockResolvedValue({
       providerId: 'mock',
       displayName: 'Mock Provider',
@@ -276,6 +296,12 @@ describe('审核、结果与设置流程', () => {
       authStatus: 'valid',
       checkedAt: '2026-08-17T00:00:00.000Z'
     })
+  }
+
+  it('设置页只展示公开配置，并允许复制只读的本地存储位置', async () => {
+    const user = userEvent.setup()
+    apiMocks.system.copyText.mockResolvedValue(undefined)
+    mockSettingsPageApis()
 
     renderView(<SettingsView />, '/settings', '/settings')
     expect(await screen.findByRole('textbox', { name: '服务器地址' })).toBeInTheDocument()
@@ -289,5 +315,53 @@ describe('审核、结果与设置流程', () => {
     )
     expect(screen.getByText('已复制')).toBeInTheDocument()
     expect(screen.queryByLabelText(/Key|Token|密码/)).not.toBeInTheDocument()
+  })
+
+  it('仅修改自动更新开关时保存不打断会话，页内提示保存成功', async () => {
+    const user = userEvent.setup()
+    mockSettingsPageApis()
+
+    renderView(<SettingsView />, '/settings', '/settings')
+    // 连接配置保持加载基线（mock 模式 + 原服务地址），只切换自动检查更新。
+    const autoCheckToggle = await screen.findByRole('checkbox', { name: /自动检查应用更新/ })
+    await user.click(autoCheckToggle)
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+
+    // 自动更新开关随表单持久，连接配置与基线一致。
+    expect(apiMocks.settings.update).toHaveBeenCalledWith({
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'mock',
+      autoCheckUpdates: false
+    })
+    // 连接配置未变化：不清除会话、不跳登录页，仍停留在设置页并给出页内成功反馈。
+    expect(apiMocks.auth.logout).not.toHaveBeenCalled()
+    expect(await screen.findByText('设置已保存。')).toBeInTheDocument()
+    expect(screen.getByText('客户端配置')).toBeInTheDocument()
+    expect(screen.queryByText('登录页')).not.toBeInTheDocument()
+  })
+
+  it('后端连接并入客户端配置卡片，保存后清除会话并跳转登录页', async () => {
+    const user = userEvent.setup()
+    mockSettingsPageApis()
+
+    renderView(<SettingsView />, '/settings', '/settings')
+    // 后端连接与客户端配置共用同一张卡片：单选组出现在表单内，而非独立板块。
+    // Mock 选项的说明文字也含“真实后端”，用行首锚定只匹配真实模式单选框。
+    const realModeRadio = await screen.findByRole('radio', { name: /^真实后端/ })
+    expect(realModeRadio).toBeVisible()
+    await user.click(realModeRadio)
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+
+    // 连接模式随同一次"保存设置"提交持久。
+    expect(apiMocks.settings.update).toHaveBeenCalledWith({
+      flaskBaseUrl: 'http://127.0.0.1:5000',
+      backendConnection: 'real',
+      autoCheckUpdates: true
+    })
+    // 连接配置实际变化后当前会话对新后端不再可靠：清除会话并自动跳转登录页。
+    // notice 是 Renderer 会话状态（不经过 IPC），由登录页占位组件回读断言。
+    expect(apiMocks.auth.logout).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText('设置已保存，请重新登录。')).toBeInTheDocument()
+    expect(screen.getByText('登录页')).toBeInTheDocument()
   })
 })

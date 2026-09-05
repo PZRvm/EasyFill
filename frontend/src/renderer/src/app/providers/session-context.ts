@@ -11,7 +11,8 @@ export interface SessionContextValue {
   dismissNotice: () => void
   login: (input: LoginInput) => Promise<Session>
   register: (input: RegisterInput) => Promise<Session>
-  logout: () => Promise<void>
+  // notice 允许调用方按场景定制登录页顶部的退出提示（默认为"已安全退出当前账号"）。
+  logout: (notice?: string) => Promise<void>
   handleApiError: (error: unknown) => EasyFillError
 }
 

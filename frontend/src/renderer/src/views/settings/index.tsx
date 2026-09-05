@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { Settings2, ShieldCheck } from 'lucide-react'
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
-import type { AppSettings, BackendConnection } from '@shared/contracts/settings'
+import type { AppSettings } from '@shared/contracts/settings'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type { EasyFillError } from '@shared/errors'
 import { useSession } from '../../app/providers/session-context'
@@ -32,7 +33,6 @@ const Wrapper = styled.div`
   .settings-view__security-copy {
     margin: 0;
   }
-
   .settings-view__title {
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
     font-size: ${({ theme }) => theme.typography.sizeXl};
@@ -74,76 +74,6 @@ const Wrapper = styled.div`
     background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 
-  .settings-view__connection {
-    display: grid;
-    gap: ${({ theme }) => theme.spacing.md};
-    padding: ${({ theme }) => theme.spacing.lg};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.surface.raised};
-  }
-
-  .settings-view__connection-title,
-  .settings-view__connection-note,
-  .settings-view__connection-option-title,
-  .settings-view__connection-option-copy {
-    margin: 0;
-  }
-
-  .settings-view__connection-title {
-    font-size: ${({ theme }) => theme.typography.sizeMd};
-  }
-
-  .settings-view__connection-note {
-    margin-top: ${({ theme }) => theme.spacing.xs};
-    color: ${({ theme }) => theme.colors.text.secondary};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
-  .settings-view__connection-options {
-    display: grid;
-    /* 两张模式卡片并排等宽，窄屏退化为单列。 */
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: ${({ theme }) => theme.spacing.md};
-  }
-
-  .settings-view__connection-option {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: ${({ theme }) => theme.spacing.sm};
-    padding: ${({ theme }) => theme.spacing.md};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.md};
-    cursor: pointer;
-  }
-
-  .settings-view__connection-option--active {
-    border-color: ${({ theme }) => theme.colors.action.primary};
-  }
-
-  .settings-view__connection-radio {
-    width: 18px;
-    height: 18px;
-    margin: 0;
-    accent-color: ${({ theme }) => theme.colors.action.primary};
-  }
-
-  .settings-view__connection-radio:focus-visible {
-    outline: none;
-    box-shadow: ${({ theme }) => theme.shadows.focus};
-  }
-
-  .settings-view__connection-option-title {
-    font-size: ${({ theme }) => theme.typography.sizeSm};
-    font-weight: ${({ theme }) => theme.typography.weightMedium};
-  }
-
-  .settings-view__connection-option-copy {
-    margin-top: ${({ theme }) => theme.spacing.xs};
-    color: ${({ theme }) => theme.colors.text.secondary};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
   .settings-view__security-mark {
     width: 38px;
     height: 38px;
@@ -169,16 +99,17 @@ const Wrapper = styled.div`
     .settings-view__grid {
       grid-template-columns: 1fr;
     }
-
-    .settings-view__connection-options {
-      grid-template-columns: 1fr;
-    }
   }
 `
 
 // 设置页编排公开配置与 Provider 状态，密钥和 Token 从不进入 Renderer DTO。
+
+// 连接配置摘要：保存成功后与表单当前值比对，只有这两项实际变化才使会话失效。
+type ConnectionConfig = Pick<AppSettings, 'flaskBaseUrl' | 'backendConnection'>
+
 export function SettingsView(): React.JSX.Element {
-  const { handleApiError } = useSession()
+  const { handleApiError, logout } = useSession()
+  const navigate = useNavigate()
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [provider, setProvider] = useState<ProviderDescriptor | null>(null)
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null)
@@ -191,6 +122,10 @@ export function SettingsView(): React.JSX.Element {
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false)
   const [diagnosticsMessage, setDiagnosticsMessage] = useState('')
 
+  // 修改前的连接配置基线（首次加载/重试加载时快照）：保存时据此判断连接目标是否
+  // 变化。仅改自动更新等设置时保存不应打断会话，避免不必要的强制重新登录。
+  const connectionBaselineRef = useRef<ConnectionConfig | null>(null)
+
   const loadSettings = useCallback(async (): Promise<void> => {
     setLoading(true)
     setError(null)
@@ -201,6 +136,11 @@ export function SettingsView(): React.JSX.Element {
         easyfillApi.system.getDiagnostics()
       ])
       setSettings(nextSettings)
+      // 快照加载到的连接配置，作为保存时"是否变化"的比对基线。
+      connectionBaselineRef.current = {
+        flaskBaseUrl: nextSettings.flaskBaseUrl,
+        backendConnection: nextSettings.backendConnection
+      }
       setProvider(nextProvider)
       setDiagnostics(nextDiagnostics)
     } catch (caughtError) {
@@ -220,6 +160,11 @@ export function SettingsView(): React.JSX.Element {
       .then(([nextSettings, nextProvider, nextDiagnostics]) => {
         if (!active) return
         setSettings(nextSettings)
+        // 快照加载到的连接配置，作为保存时"是否变化"的比对基线。
+        connectionBaselineRef.current = {
+          flaskBaseUrl: nextSettings.flaskBaseUrl,
+          backendConnection: nextSettings.backendConnection
+        }
         setProvider(nextProvider)
         setDiagnostics(nextDiagnostics)
       })
@@ -261,6 +206,7 @@ export function SettingsView(): React.JSX.Element {
 
     setSaving(true)
     setError(null)
+    // 开始新的保存前清空上一次的页内成功提示，避免失败后残留过期反馈。
     setSavedMessage('')
     try {
       // 更新输入契约只接受三项可编辑设置（含阶段 5 的连接模式）；localDataPath 为
@@ -270,7 +216,22 @@ export function SettingsView(): React.JSX.Element {
         backendConnection: settings.backendConnection,
         autoCheckUpdates: settings.autoCheckUpdates
       })
-      setSavedMessage('公开客户端设置已保存')
+
+      // 仅当连接配置（服务器地址或连接模式）实际变化时，当前会话 Token 才可能对
+      // 新后端失效：此时清除会话并跳转登录页，让用户基于新配置重新登录（登出与
+      // AppShell 共用同一流程）。基线缺失时按"可能已变化"从严处理，保持旧行为。
+      // 其余设置（如自动更新开关）保存不打断当前会话，仅在页内提示保存成功。
+      const baseline = connectionBaselineRef.current
+      const connectionChanged =
+        baseline === null ||
+        baseline.flaskBaseUrl !== settings.flaskBaseUrl ||
+        baseline.backendConnection !== settings.backendConnection
+      if (connectionChanged) {
+        await logout('设置已保存，请重新登录。')
+        navigate('/login', { replace: true })
+        return
+      }
+      setSavedMessage('设置已保存。')
     } catch (caughtError) {
       setError(handleApiError(caughtError))
     } finally {
@@ -295,11 +256,8 @@ export function SettingsView(): React.JSX.Element {
   function updateSettings(nextSettings: AppSettings): void {
     setSettings(nextSettings)
     setUrlError('')
-  }
-
-  /** 切换后端连接模式【阶段 5 步骤 9】：只改本地表单态，经"保存设置"随表单持久。 */
-  function updateBackendConnection(connection: BackendConnection): void {
-    if (settings) updateSettings({ ...settings, backendConnection: connection })
+    // 表单再次被编辑后，上一次"保存成功"的提示不再准确，随之清空。
+    setSavedMessage('')
   }
 
   if (loading) return <LoadingState label="正在读取客户端设置" />
@@ -329,6 +287,8 @@ export function SettingsView(): React.JSX.Element {
       {error ? <ErrorPanel error={error} onRetry={() => void loadSettings()} /> : null}
 
       <div className="settings-view__grid">
+        {/* 客户端配置与后端连接共用左侧卡片，随同一次"保存设置"提交；仅连接配置
+            实际变化时才清除会话并跳转登录页，其余保存留在当前页并给出成功提示。 */}
         <ClientSettingsForm
           settings={settings}
           urlError={urlError}
@@ -339,69 +299,6 @@ export function SettingsView(): React.JSX.Element {
         />
         <ProviderStatusPanel provider={provider} checking={checking} onCheck={checkProvider} />
       </div>
-
-      {/* 后端连接模式选择【阶段 5 步骤 9】：与"保存设置"共用一次提交，切换后立即生效。 */}
-      <section className="settings-view__connection" aria-labelledby="backend-connection-title">
-        <div>
-          <h2 id="backend-connection-title" className="settings-view__connection-title">
-            后端连接
-          </h2>
-          <p className="settings-view__connection-note">
-            选择客户端的运行模式：修改后需点击“保存设置”生效；真实模式将连接左侧“服务器地址”指向的
-            Flask 后端，启动检查也会真实探测后端健康状态。
-          </p>
-        </div>
-        <div
-          className="settings-view__connection-options"
-          role="radiogroup"
-          aria-label="后端连接模式"
-        >
-          <label
-            className={`settings-view__connection-option${
-              settings.backendConnection === 'mock'
-                ? ' settings-view__connection-option--active'
-                : ''
-            }`}
-          >
-            <input
-              className="settings-view__connection-radio"
-              type="radio"
-              name="backend-connection"
-              value="mock"
-              checked={settings.backendConnection === 'mock'}
-              onChange={() => updateBackendConnection('mock')}
-            />
-            <span>
-              <span className="settings-view__connection-option-title">Mock 模式（默认）</span>
-              <span className="settings-view__connection-option-copy">
-                使用内置 Mock 数据运行全部功能，不连接真实后端；适合演示与离线使用。
-              </span>
-            </span>
-          </label>
-          <label
-            className={`settings-view__connection-option${
-              settings.backendConnection === 'real'
-                ? ' settings-view__connection-option--active'
-                : ''
-            }`}
-          >
-            <input
-              className="settings-view__connection-radio"
-              type="radio"
-              name="backend-connection"
-              value="real"
-              checked={settings.backendConnection === 'real'}
-              onChange={() => updateBackendConnection('real')}
-            />
-            <span>
-              <span className="settings-view__connection-option-title">真实后端</span>
-              <span className="settings-view__connection-option-copy">
-                连接上方服务器地址的真实 Flask 后端；连接失败时会如实展示错误，不会退回 Mock 数据。
-              </span>
-            </span>
-          </label>
-        </div>
-      </section>
 
       <SystemDiagnosticsPanel
         diagnostics={diagnostics}

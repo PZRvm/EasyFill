@@ -167,16 +167,36 @@ describe('createTaskFileStore 任务文件存储', () => {
       expect(existsSync(path.join(rootDir, 'tasks'))).toBe(false)
     })
 
-    it('来源角色拒绝白名单外扩展名与无扩展名文件', async () => {
+    it('来源角色拒绝白名单外扩展名与无扩展名文件，错误点名具体文件', async () => {
       const store = createTaskFileStore(rootDir)
       const exe = await writeSource('工具.exe', Buffer.from('exe'))
       const noExt = await writeSource('README', Buffer.from('none'))
       await expect(store.copyIntoTask('task-a1', exe, 'source')).rejects.toMatchObject({
-        code: 'FILE_UNSUPPORTED'
+        code: 'FILE_UNSUPPORTED',
+        // 点名【2026-09】：消息与 details 都携带文件名，调用方直接定位元凶
+        message: expect.stringContaining('工具.exe'),
+        details: { fileName: '工具.exe' }
       })
       await expect(store.copyIntoTask('task-a1', noExt, 'source')).rejects.toMatchObject({
         code: 'FILE_UNSUPPORTED'
       })
+    })
+
+    it('Markdown 来源按 text/plain 纳入白名单【2026-09】', async () => {
+      const store = createTaskFileStore(rootDir)
+      // 白名单映射：.md 与别名扩展名 .markdown 同为 text/plain
+      // （Markdown 本质纯文本，后端适配同口径）
+      expect(SOURCE_FILE_WHITELIST['.md']).toBe('text/plain')
+      expect(SOURCE_FILE_WHITELIST['.markdown']).toBe('text/plain')
+      const md = await writeSource('生成简历.md', Buffer.from('# 个人简历\n\n正文', 'utf8'))
+      const result = await store.copyIntoTask('task-a1', md, 'source')
+      expect(result.mimeType).toBe('text/plain')
+      expect(result.extension).toBe('.md')
+      // 别名扩展名走同一口径：MIME 归一为 text/plain，扩展名保留原样
+      const markdown = await writeSource('生成简历.markdown', Buffer.from('# 个人简历', 'utf8'))
+      const aliasResult = await store.copyIntoTask('task-a1', markdown, 'source')
+      expect(aliasResult.mimeType).toBe('text/plain')
+      expect(aliasResult.extension).toBe('.markdown')
     })
 
     it('空来源路径与未知角色按非法入参拒绝', async () => {

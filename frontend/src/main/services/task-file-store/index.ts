@@ -27,11 +27,17 @@ export const TARGET_WORKBOOK_WHITELIST: Readonly<Record<string, string>> = Objec
 // 来源文件白名单：与 Mock Provider 声明的六种 supportedMimeTypes 一一对应。
 // .xlsx/.docx/.pdf/.png 在任务与资料库夹具中均有实例；.txt 与 .jpg/.jpeg 仅出现在
 // Provider MIME 列表（text/plain、image/jpeg），一并纳入以保持口径完整。
+// .md【2026-09 追加】：Markdown 本质是纯文本，按 text/plain 提交（后端 MarkItDown
+// 适配已实测可完整提取内容），不引入新 MIME 语义。
+// .markdown【2026-09 追加】：与 .md 同口径的别名扩展名（两种写法在实践中混用），
+// 同样按 text/plain 提交，避免同一格式因扩展名差异被拒。
 export const SOURCE_FILE_WHITELIST: Readonly<Record<string, string>> = Object.freeze({
   '.xlsx': XLSX_MIME,
   '.docx': DOCX_MIME,
   '.pdf': 'application/pdf',
   '.txt': 'text/plain',
+  '.md': 'text/plain',
+  '.markdown': 'text/plain',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg'
@@ -163,9 +169,14 @@ export function createTaskFileStore(rootDir: string): TaskFileStore {
       const mimeType = whitelist[extension]
       if (!mimeType) {
         const allowed = Object.keys(whitelist).join(' / ')
+        // 点名具体文件【2026-09】：消息带文件名（basename），details 同步携带，
+        // 调用方（Renderer 错误面板/文件行）都能定位到是哪一份不符合格式。
+        const fileName = sourcePath.split(/[\\/]/).pop() ?? sourcePath
         throw createEasyFillError(
           'FILE_UNSUPPORTED',
-          `不支持的文件扩展名 ${extension || '(无扩展名)'}，该角色仅允许：${allowed}`
+          `「${fileName}」不支持的文件扩展名 ${extension || '(无扩展名)'}，该角色仅允许：${allowed}`,
+          false,
+          { fileName }
         )
       }
 

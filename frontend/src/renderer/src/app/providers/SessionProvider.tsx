@@ -55,11 +55,11 @@ export function SessionProvider({ children }: PropsWithChildren): React.JSX.Elem
     return nextSession
   }, [])
 
-  const logout = useCallback(async (): Promise<void> => {
+  const logout = useCallback(async (notice = '已安全退出当前账号。'): Promise<void> => {
     await easyfillApi.auth.logout()
     setSession(null)
     setStatus('unauthenticated')
-    setNotice('已安全退出当前账号。')
+    setNotice(notice)
   }, [])
 
   const dismissNotice = useCallback((): void => setNotice(null), [])
