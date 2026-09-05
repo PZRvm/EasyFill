@@ -250,6 +250,8 @@ frontend/
 
 生成任务不新增独立路由：复用任务域页面（`task-create` 类型切换、`task-progress`、`task-result` 的 Markdown 形态），由 `taskType` 驱动条件渲染——无目标表区块、结果区渲染 MarkdownPreview【3.7 修订】。
 
+唯一授权例外（SSE 流式改造批次，2026-09-05）：进度页 `task-progress` 的 `GenerationStreamPanel` 直引 `task-result/components/MarkdownPreview`——实时预览与结果页必须同一渲染实现，避免两份 Markdown 展示漂移；若后续出现第三个消费方，应把该组件提升到公共 `components/`。
+
 ### 6.2 公共组件
 
 建议公共组件：
@@ -382,7 +384,16 @@ window.easyfill = {
     confirm,
     reopenReview,
     export,
-    delete
+    delete,
+    // SSE 流式改造批次（2026-09-05）：订阅生成流。watchGeneration 为 Renderer
+    // invoke——返回运行中任务的流式快照 {task_id, phase, text, started_at} | null
+    // onGenerationStream 为 Main→Renderer 单向推送（首个推送
+    // 模式通道），负载 = SSE 事件 DTO 的 Zod 校验产物（generation-stream 契约，
+    // snake_case 原样），返回解绑函数，页面 unmount 必须调用防泄漏。
+    // 推送为全窗口广播（register-handlers 经 getAllWindows 转发），
+    // Renderer 回调按 taskId 过滤归属任务。
+    watchGeneration,
+    onGenerationStream
   },
   // 阶段 1.5 交付五方法；阶段 2 起入参 { tag?, keyword?, page, pageSize }，
   // 出参 PagedResult<LibraryEntry>（服务端筛选与分页）
@@ -404,6 +415,7 @@ window.easyfill = {
 - `system.copyText` 只接受短文本，由 Main 调用 Electron 剪贴板。
 - 文件选择方法不接收 Renderer 提供的任意路径。
 - `export` 只能导出任务已登记的产物 ID。
+- 推送模式（SSE 改造批次新增）：`tasks:generation-stream` 是 Main→Renderer 单向推送 Channel，Renderer 不可 invoke，只能经 `onGenerationStream` 注册回调；推送负载的完整 Zod 契约校验在 Main 侧（事件进入 StreamSession 前统一过 `generationStreamEventSchema`），sandbox Preload 边界只做手写结构守卫（taskId/event/id/data 外层形状，sandbox 禁第三方依赖、与 `isIpcResult` 同模式），形状不符记日志丢弃；SSE 消费（Authorization 头、心跳空闲超时、Last-Event-ID 重连）只在 Main 的 `backend-client` 完成，Renderer 永不直接触碰 HTTP。
 
 ## 10. Electron 安全约束
 

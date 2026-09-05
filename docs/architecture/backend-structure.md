@@ -229,9 +229,23 @@ class LLMProvider(Protocol):
         payload: dict,
         response_schema: type[BaseModel],
     ) -> BaseModel: ...
+    def structured_generate_stream(
+        self,
+        *,
+        operation: str,
+        payload: dict,
+        response_schema: type[BaseModel],
+    ) -> Iterator[StreamEvent]: ...  # SSE 流式改造批次（2026-09-05）新增，共十一方法
     def cancel(self, request_id: str) -> None: ...
     def delete_temporary_file(self, file_id: str) -> None: ...
 ```
+
+流式方法约束（SSE 改造批次冻结）：
+
+- `StreamEvent = delta(str) | final(GeneratedModel)`：`delta` 是模型增量原文（不预制不加工），`final` 必须已通过 `response_schema` 校验；
+- payload 形状与 `structured_generate` 完全一致（含多模态 images 分片，实现方必须原样随流式请求携带，冻结契约零变更）；
+- 不可流式的实现（如 School 占位）允许退化为单块 `final`（不流式但协议可用）；
+- Mock 按行切块流式输出；百炼经 `stream=True` 逐增量转发，读超时口径 = chunk 间空闲 60s。
 
 Provider Descriptor 必须包含：
 
@@ -334,9 +348,23 @@ CONTEXT_CHECK_FAILED
 PROVIDER_TIMEOUT
 PROVIDER_INVALID_OUTPUT
 PROVIDER_TASK_BINDING_UNAVAILABLE
+GENERATION_INTERRUPTED
 ```
 
+`GENERATION_INTERRUPTED`（SSE 改造批次启用，retryable=true）：生成被服务侧打断——服务重启遗留 generating 任务恢复失败、或 SSE 事件缓冲已淘汰无法续传；只出现在 SSE error 事件与任务 failed 落库，不新增 HTTP 状态语义。
+
 Renderer 不得解析供应商错误文本。
+
+## 11A. 生成执行线程模型与 SSE（SSE 流式改造批次）
+
+- `POST /api/tasks/{id}/generate` 是触发端点：三重校验（类型/prompt 指纹/状态）→ 置 generating → 提交执行体 → 立即返回 202（`GenerationAcceptedData`）；HTTP worker 不再被生成阻塞。
+- 执行体在进程内后台线程池运行（`ThreadPoolExecutor(max_workers=2, thread_name_prefix="easyfill-gen")`，事件总线/执行器收敛在 `generation_execution.py` 单文件，不进 Provider 层）；同任务在跑时重复触发幂等返回同一 202 载荷。
+- 每任务一条 `GenerationEventBus`：threading.Condition 发布/等待；事件环形缓冲默认上限 2000 条（delta 可淘汰、终态事件永存）仅为断线重传服务，不持久化任何 markdown 正文与图片字节。
+- `WorkflowRunContext` 新增可选 `event_sink`（默认 None 行为与现状完全一致）：四节点 status 事件在工作流真实到达节点时发布；`generate_output` 节点优先走 `structured_generate_stream`，逐 delta 转发 sink、累积后按既有 Schema 校验（校验语义零变更）。delta 原文与 prompt/markdown/adapted_files 同列禁入 checkpoint 摘要（captured 只记字数）。
+- SSE 端点 `GET /api/tasks/{id}/events`：`Last-Event-ID` 续传不丢不重；无事件 15s 发 `: ping` 心跳；终态事件后关流（事件表见 `docs/api/tasks.md`）。
+- 流内协作取消（SSE 批次步骤 6）：`generate_output` 流式消费循环在 chunk 间检查任务状态（时间片节流 0.5s、首事件前必查），已 cancelled → 抛 `GenerationCancelledError` 中止并显式关闭上游流（生成器 close → Provider HTTP 连接确定性释放）；Provider 取消面登记与 cancelled 检查点经既有节点边界语义等价完成。`cancel_task` 语义不变（置 cancelled 即返回，执行线程协作感知）。
+- 服务重启恢复（SSE 批次步骤 6）：`create_app` 启动钩子把遗留 `generating` 任务批量置 `failed(GENERATION_INTERRUPTED)` 并为未终态版本补 `failed@interrupted` 检查点（经仓储方法，无裸 SQL）；恢复失败只记警告不阻断启动；测试进程（pytest/TESTING）默认跳过该钩子，保持应用工厂期零连接副作用。
+- 部署注记：开发入口 `flask --app src.app run`（threaded 默认开启）；生产 `waitress-serve` 默认 threads=4——SSE 长连接 + 生成线程会占用 worker，按并发上调 `--threads`，SSE 心跳 15s 保活可检测死连接；max_workers=2 限制并发生成。
 
 ## 12. Apifox 接口文档与测试同步
 
