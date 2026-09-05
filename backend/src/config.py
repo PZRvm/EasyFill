@@ -70,6 +70,9 @@ class BaseConfig:
     # 阶段 5（波次 1 契约冻结）新增读取位：百炼 API Key（仅服务端，空=未配置，
     # Registry 以 Mock Provider 兜底）与 JWT 有效期（分钟，默认 1440=24h）
     BAILIAN_API_KEY_ENV = "EASYFILL_BAILIAN_API_KEY"
+    # 百炼模型 ID【2026-09 多模态扩展】：qwen3.6/3.7/3.8 系列为原生多模态
+    # （官方视觉文档示例直接以 image_url 传图），换模型只改此环境变量。
+    BAILIAN_MODEL_ID_ENV = "EASYFILL_BAILIAN_MODEL_ID"
     JWT_TTL_MINUTES_ENV = "EASYFILL_JWT_TTL_MINUTES"
     DEFAULT_JWT_TTL_MINUTES = 1440
 
@@ -85,6 +88,8 @@ class BaseConfig:
         self.LOG_LEVEL = self._read_log_level(source)
         # 百炼 Key 原值只存在于内存与 .env，禁止进入日志/响应/数据库明文列
         self.BAILIAN_API_KEY = source.get(self.BAILIAN_API_KEY_ENV, "").strip()
+        # 空串 = 使用适配器内置默认模型（qwen-plus 文本模型）
+        self.BAILIAN_MODEL_ID = source.get(self.BAILIAN_MODEL_ID_ENV, "").strip()
         self.JWT_TTL_MINUTES = self._read_jwt_ttl_minutes(source)
 
     def _read_jwt_ttl_minutes(self, source: Mapping[str, str]) -> int:

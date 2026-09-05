@@ -12,6 +12,7 @@
   base_url 可配置。
 """
 
+import base64
 import json
 
 import httpx
@@ -90,9 +91,16 @@ class TestStructuredGenerate:
         assert body["model"] == "qwen-plus"
         assert body["response_format"] == {"type": "json_object"}
         assert body["messages"][0]["role"] == "system"
+        # JSON 模式系统提示保持不变：不携带原文模式的图片占位符关联口径
+        assert body["messages"][0]["content"] == (
+            "你是结构化数据助手，执行操作 extract：只输出一个 JSON 对象，不输出解释文本。"
+        )
 
     def test_markdown_mode_returns_raw_content(self):
+        captured: list[httpx.Request] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
             # 原文模式：应答即 Markdown，不要求 JSON
             return _chat_response("# 生成结果\n\n正文内容")
 
@@ -105,6 +113,76 @@ class TestStructuredGenerate:
         assert isinstance(result, GenerationOutput)
         assert result.markdown.startswith("# 生成结果")
         assert result.analysis_version == 2
+        # 系统提示：既有任务口径保留，并补充图片占位符关联口径（多模态计划步骤 5）
+        body = json.loads(captured[0].content)
+        system_content = body["messages"][0]["content"]
+        assert body["messages"][0]["role"] == "system"
+        assert "按用户提供的任务材料输出 Markdown 正文" in system_content
+        assert "占位符对应随请求附上的同名图片" in system_content
+        # 原文模式不启用 json_object 强制格式
+        assert "response_format" not in body
+
+    def test_markdown_mode_with_images_sends_multimodal_content_array(self):
+        """多模态【2026-09】：payload.images → image_url 内容分片数组，图片
+        base64 不进文本 JSON；纯文本载荷保持 content 为字符串。"""
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _chat_response("# 生成结果")
+
+        provider = _provider(handler)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(b"img-bytes").decode()
+        provider.structured_generate(
+            operation="generate",
+            payload={
+                "task_id": "t1",
+                "analysis_version": 1,
+                "prompt": "生成简历",
+                "sources": [{"file_name": "材料.txt", "content": "正文"}],
+                "images": [{"file_name": "个人照.jpg", "data_url": data_url}],
+            },
+            response_schema=GenerationOutput,
+        )
+
+        body = json.loads(captured[0].content)
+        user_message = body["messages"][1]
+        # 多模态形态：content 是分片数组（文本在前、图片随后）
+        assert isinstance(user_message["content"], list)
+        text_part = user_message["content"][0]
+        # 文本分片承载文本载荷 JSON（提示词/来源正文）；图片 base64 不在文本内
+        assert text_part["type"] == "text"
+        assert "生成简历" in text_part["text"]
+        assert "个人照.jpg" not in text_part["text"]
+        assert "base64" not in text_part["text"]
+        assert user_message["content"][1] == {
+            "type": "image_url",
+            "image_url": {"url": data_url},
+        }
+
+    def test_text_only_payload_keeps_plain_string_content(self):
+        """无 images 键：用户消息 content 保持纯字符串（既有契约不回归）。"""
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _chat_response("# 生成结果")
+
+        provider = _provider(handler)
+        provider.structured_generate(
+            operation="generate",
+            payload={
+                "task_id": "t1",
+                "analysis_version": 1,
+                "prompt": "生成",
+                "sources": [{"file_name": "a.txt", "content": "正文"}],
+            },
+            response_schema=GenerationOutput,
+        )
+
+        body = json.loads(captured[0].content)
+        assert isinstance(body["messages"][1]["content"], str)
+        assert "base64" not in body["messages"][1]["content"]
 
     def test_base_url_is_configurable(self):
         captured: list[httpx.Request] = []
@@ -319,6 +397,8 @@ class TestFileCapabilities:
 
     def test_descriptor_declares_no_native_file_no_cancel(self):
         capabilities = BailianProvider(ApiKeyMaterial(SENTINEL_KEY)).descriptor().capabilities
+        # qwen3.6+ 原生多模态【2026-09】：图片以 image_url 内容分片进入请求
+        assert capabilities.image_input is True
         assert capabilities.native_file_input is False
         assert capabilities.supports_cancellation is False
         assert capabilities.supports_temporary_file_delete is False

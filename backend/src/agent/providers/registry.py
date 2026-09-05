@@ -122,7 +122,12 @@ def build_default_providers(config: BaseConfig) -> dict[str, LLMProvider]:
     """
     return {
         "mock": MockProvider(),
-        "bailian": BailianProvider(ApiKeyMaterial.from_config(config)),
+        # 模型 ID 经环境变量可配（EASYFILL_BAILIAN_MODEL_ID）：qwen3.6+ 系列为
+        # 原生多模态，视觉通道无需换 Provider 只需换模型。
+        "bailian": BailianProvider(
+            ApiKeyMaterial.from_config(config),
+            model_id=config.BAILIAN_MODEL_ID or None,
+        ),
         "school": SchoolProvider(),
     }
 

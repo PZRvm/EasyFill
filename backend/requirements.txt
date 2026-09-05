@@ -86,3 +86,6 @@ reportlab==5.0.1
 # 2026-09-04 MySQL 迁移批次新增：PyMySQL（纯 Python MySQL 驱动，无传递依赖），
 # 服务端引擎由 SQLite 切换 MySQL 8（EASYFILL_DATABASE_URL 经 mysql+pymysql:// 连接）
 PyMySQL==1.2.0
+
+# 2026-09-05 xlsx/PDF 嵌入图多模态批次：PDF 页级渲染（纯 wheel 自带 pdfium 二进制，零系统依赖）
+pypdfium2==5.13.0

@@ -19,7 +19,7 @@
 
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -57,7 +57,9 @@ BAILIAN_DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 BAILIAN_DEFAULT_MODEL_ID = "qwen-plus"
 BAILIAN_DEFAULT_MAX_CONTEXT = 131_072
 BAILIAN_DEFAULT_MAX_OUTPUT = 8_192
-BAILIAN_DEFAULT_TIMEOUT_SECONDS = 60.0
+# 生成任务（多模态大载荷 + 长正文）实测约 50s，60s 贴边导致偶发 504；
+# 120s 为非流式通道的保守上限。
+BAILIAN_DEFAULT_TIMEOUT_SECONDS = 120.0
 # 文本通道支持的 MIME（内容经 MarkItDown 适配为 full_text 后进入请求）
 BAILIAN_SUPPORTED_MIME_TYPES = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -90,7 +92,7 @@ class BailianProvider:
         api_key_material: ApiKeyMaterial,
         *,
         base_url: str = BAILIAN_DEFAULT_BASE_URL,
-        model_id: str = BAILIAN_DEFAULT_MODEL_ID,
+        model_id: str | None = BAILIAN_DEFAULT_MODEL_ID,
         timeout_seconds: float = BAILIAN_DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
         now_fn: Callable[[], datetime] = beijing_now,
@@ -98,7 +100,8 @@ class BailianProvider:
         """构造不做任何网络请求；transport 为测试注入缝（MockTransport）。"""
         self._api_key_material = api_key_material
         self._base_url = base_url.rstrip("/")
-        self._model_id = model_id
+        # None 时回退内置默认（registry 传 config.BAILIAN_MODEL_ID or None）
+        self._model_id = model_id or BAILIAN_DEFAULT_MODEL_ID
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._now_fn = now_fn
@@ -170,7 +173,9 @@ class BailianProvider:
         capabilities = ProviderCapabilities(
             structured_output=True,
             text_input=True,
-            image_input=False,
+            # qwen3.6/3.7/3.8 系列为原生多模态【2026-09】：OpenAI 兼容端点直接
+            # 接受 image_url（base64 data URL）内容分片，图片随请求进入模型。
+            image_input=True,
             native_file_input=False,
             supported_mime_types=list(BAILIAN_SUPPORTED_MIME_TYPES),
             max_files_per_request=8,
@@ -350,18 +355,39 @@ class BailianProvider:
         system_instruction: str,
         user_content: str,
         force_json_mode: bool,
+        image_data_urls: Sequence[str] = (),
     ) -> str:
-        """调用 chat completions 并取回首条应答文本；上游失败已在 _request 归一。"""
+        """调用 chat completions 并取回首条应答文本；上游失败已在 _request 归一。
+
+        image_data_urls 非空时（多模态【2026-09】）用户消息改为 content 分片数组：
+        文本分片在前、图片分片（base64 data URL）随后——OpenAI 兼容多模态格式，
+        与官方视觉文档示例同形；纯文本路径保持 content 为字符串不变。
+        """
+        if image_data_urls:
+            user_message_content: str | list[dict[str, Any]] = [
+                {"type": "text", "text": user_content},
+                *[
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                    for data_url in image_data_urls
+                ],
+            ]
+        else:
+            user_message_content = user_content
         body: dict[str, Any] = {
             "model": self._model_id,
             "messages": [
                 {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": user_message_content},
             ],
         }
         if force_json_mode:
             # OpenAI 兼容 JSON 模式：要求应答为可解析 JSON 对象
             body["response_format"] = {"type": "json_object"}
+        # 混合思考模型（qwen3.x 系列）默认开启思维链：非流式直连下推理耗时显著
+        # 拉长并触发超时；生成任务只消费正文，显式关闭思考（非 OpenAI 标准参数，
+        # DashScope 兼容端点按顶层 body 字段接受；旧文本模型忽略该参数）。
+        if self._model_id.startswith("qwen3"):
+            body["enable_thinking"] = False
         response = self._request("POST", "/chat/completions", json_body=body)
         try:
             content = response.json()["choices"][0]["message"]["content"]
@@ -417,16 +443,28 @@ class BailianProvider:
         - 校验失败统一归一 PROVIDER_INVALID_OUTPUT（502），不透出厂商文本。
         """
         raw_text_mode = "markdown" in response_schema.model_fields
+        # 原文模式追加图片关联口径【2026-09 多模态】：适配文本中的 [图片k：…]
+        # 占位符与随请求附上的同名图片分片一一对应，提示模型图文结合理解。该口径
+        # 通用成立——纯文本请求没有占位符时自然不生效，故无需按 images 分支。
         system_instruction = (
             f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
+            "材料文本中的 [图片k：…] 占位符对应随请求附上的同名图片分片，图片内容与其所在文档相关，"
+            "请结合两者理解后作答。"
             if raw_text_mode
             else f"你是结构化数据助手，执行操作 {operation}：只输出一个 JSON 对象，不输出解释文本。"
         )
-        user_content = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        # 图片分片【2026-09 多模态】：payload.images 由生成节点组装（file_name +
+        # base64 data URL），不进入文本 JSON（避免 base64 撑爆文本分片），改为
+        # 独立 image_url 内容分片随请求进入模型。
+        images = payload.get("images") or []
+        image_data_urls = [item["data_url"] for item in images if isinstance(item, dict)]
+        text_payload = {key: value for key, value in payload.items() if key != "images"}
+        user_content = json.dumps(text_payload, ensure_ascii=False, sort_keys=True)
         content = self._chat_completion_content(
             system_instruction=system_instruction,
             user_content=user_content,
             force_json_mode=not raw_text_mode,
+            image_data_urls=image_data_urls,
         )
         if raw_text_mode:
             # 原文模式：应答即 Markdown；schema 声明的其余确定性字段（版本/任务
