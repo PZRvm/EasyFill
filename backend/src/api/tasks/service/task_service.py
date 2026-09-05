@@ -79,7 +79,7 @@ from src.errors import (
     EasyFillError,
 )
 from src.persistence.models import RemoteTask
-from src.persistence.repositories import RemoteTaskRepository
+from src.persistence.repositories import RemoteTaskRepository, WorkflowCheckpointRepository
 
 _logger = logging.getLogger(__name__)
 
@@ -837,6 +837,10 @@ class TaskService:
         analysis_runner: AnalysisRunner | None = None,
     ) -> None:
         self._tasks = RemoteTaskRepository(session_factory)
+        # 检查点仓储【阶段 6 步骤 9】：get_status 的 analysis_result 恢复通道
+        # 按需读取该（任务，分析版本）最近 analyzed 检查点的决策快照——与任务
+        # 仓储同源 session_factory，不新增构造参数（既有调用方零改动）
+        self._checkpoints = WorkflowCheckpointRepository(session_factory)
         self._file_store = file_store if file_store is not None else get_task_file_store()
         self._runner = runner
         self._execution = execution
@@ -1383,9 +1387,24 @@ class TaskService:
     # ---- 状态查询 / 取消 ----------------------------------------------------
 
     def get_status(self, user_id: str, task_id: str) -> dict[str, Any]:
-        """脱敏状态视图：状态/指纹/绑定四元组，无提示词原文、无文件内容、无路径。"""
+        """脱敏状态视图：状态/指纹/绑定四元组，无提示词原文、无文件内容、无路径。
+
+        analysis_result 恢复通道（阶段 6 步骤 9）：form_fill 且 analyzed 的任务
+        附加该版本最近 analyzed 检查点中的决策快照（SSE done 事件丢失窗口期的
+        客户端对账兜底）。_status_payload 保持纯函数——SSE 开流前的归属守卫也
+        经过本方法，检查点查询只在命中 form_fill+analyzed 条件时才发起，既有
+        消费方与常见路径零额外查询。
+        """
         task = self._owned_task(task_id, user_id)
-        return _status_payload(task)
+        payload = _status_payload(task)
+        if task.task_type == TASK_TYPE_FORM_FILL and task.status == STATUS_ANALYZED:
+            result = self._load_analysis_result(task)
+            if result is not None:
+                # exclude_none 口径（与 SSE done 事件同源，波次 3 登记的偏离 ⑥）：
+                # 可选字段不输出 null 键——前端冻结 Zod 为 optional 非 nullable，
+                # null 键会在契约校验处整载荷被拒
+                payload["analysis_result"] = result.model_dump(exclude_none=True)
+        return payload
 
     def cancel_task(self, user_id: str, task_id: str) -> dict[str, Any]:
         """取消任务：任意状态可取消（completed → 409；cancelled 幂等成功）。
@@ -1401,6 +1420,67 @@ class TaskService:
         return {"task_id": task.id, "status": STATUS_CANCELLED}
 
     # ---- 内部工具 -----------------------------------------------------------
+
+    def _load_analysis_result(self, task: RemoteTask) -> AnalysisResultData | None:
+        """从该（任务，分析版本）最近 analyzed 检查点读取决策快照并补齐信封。
+
+        信封补齐口径（阶段 6 步骤 9 冻结）：检查点 ``field_decisions_json``
+        只存 fields 裸列表（graph.py 的写入方裁决——信封字段 task_id/status/
+        analysis_version 不落库），此处以任务行为权威来源补齐后经
+        AnalysisResultData 复核（防御快照形状漂移）。
+
+        异常态如实降级（不 500）：检查点缺失、快照为空/形状漂移或读取异常
+        时记警告并返回 None——状态视图本身仍有效，调用方按无快照省略
+        analysis_result 键。
+        """
+        try:
+            checkpoints = self._checkpoints.list_by_task_version(task.id, task.analysis_version)
+            # "analyzed" 是填表工作流成功终态检查点的 workflow_state 冻结值
+            # （graph.py CHECKPOINT_ANALYZED）；graph 只读复用本模块的协议与
+            # 常量（反向依赖），import 该常量会成环——与 generation_execution
+            # 同口径以字面量 + 注释锚定。仓储按 version 升序返回，取末位即
+            # 该版本最近的 analyzed 快照。
+            analyzed = [row for row in checkpoints if row.workflow_state == "analyzed"]
+            if not analyzed:
+                _logger.warning(
+                    "analyzed 任务缺少决策检查点，GET 省略 analysis_result：task=%s version=%s",
+                    task.id,
+                    task.analysis_version,
+                )
+                return None
+            decisions = analyzed[-1].field_decisions_json
+            # 快照形状归一：权威写入方存 fields 裸列表；恢复链路的种子夹具为
+            # {"fields": [...]} 字典形——两种形状均按 fields 列表取值
+            if isinstance(decisions, dict) and isinstance(decisions.get("fields"), list):
+                fields = decisions["fields"]
+            elif isinstance(decisions, list):
+                fields = decisions
+            else:
+                fields = None
+            if not fields:
+                _logger.warning(
+                    "决策检查点快照为空或形状漂移，GET 省略 analysis_result：task=%s version=%s",
+                    task.id,
+                    task.analysis_version,
+                )
+                return None
+            return AnalysisResultData.model_validate(
+                {
+                    "task_id": task.id,
+                    "status": STATUS_ANALYZED,
+                    "analysis_version": task.analysis_version,
+                    "fields": fields,
+                }
+            )
+        except Exception:
+            # 快照损坏（校验失败/形状漂移/存储异常）不击穿状态视图：记警告并
+            # 按无快照处理（日志只含任务标识与版本，不含快照内容）
+            _logger.exception(
+                "决策快照复核失败，GET 省略 analysis_result：task=%s version=%s",
+                task.id,
+                task.analysis_version,
+            )
+            return None
 
     def _owned_task(self, task_id: str, user_id: str) -> RemoteTask:
         """按 id 读取并做所有权守卫：不存在 → 404，他人任务 → 403。"""

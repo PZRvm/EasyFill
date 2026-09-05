@@ -8,7 +8,11 @@
   （缺失/空白 → 400 INVALID_REQUEST，details.reason=prompt_required），
   模型层不做，保证"请求形状"与"业务语义"两层错误可区分；
 - ``TaskCreatedData`` / ``TaskStatusData`` / ``FilesUploadedData`` /
-  ``TaskCancelledData``：各端点成功载荷（经 router 复验后走统一信封）。
+  ``TaskCancelledData``：各端点成功载荷（经 router 复验后走统一信封）；
+- ``TaskStatusData.analysis_result``【阶段 6 步骤 9】：可选决策快照——仅
+  form_fill 且 analyzed 的任务由 service 从该版本 analyzed 检查点附加
+  （SSE done 事件丢失窗口期的客户端恢复通道）；既有消费方按可选字段
+  零破坏兼容。
 
 安全约定：prompt 原文只允许出现在请求栈内存；本模块的任何响应模型都
 只承载 prompt_hash（SHA-256 hex），绝不出现提示词原文（负向断言守卫）。
@@ -17,6 +21,13 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+# 循环导入核实（阶段 6 步骤 9 落地前已确认）：analysis.py 只依赖 typing 与
+# pydantic，不反向 import 本模块（其常量均为本地定义，无需 FINGERPRINT_LENGTH），
+# 因此这里可以安全地顶层 import AnalysisResultData——若日后 analysis 反向
+# 依赖本模块，须改为 TYPE_CHECKING + future annotations 并在 Pydantic 构建期
+# 解析前显式 rebuild_model。
+from src.api.tasks.schema.analysis import AnalysisResultData
 
 # 任务类型取值域（与 remote_task.task_type 列注释一致；generate 跳过 Form Schema
 # 与字段决策链路，form_fill 走阶段 6 填表分析）
@@ -118,6 +129,10 @@ class TaskStatusData(BaseModel):
     """GET /api/tasks/{id} 成功载荷：脱敏状态视图。
 
     只输出状态与指纹类字段：不含提示词原文、不含文件内容、不含任何路径。
+    analysis_result 为可选决策快照（阶段 6 步骤 9 恢复通道）：仅 form_fill
+    且 analyzed 的任务携带；service 侧缺失/损坏防御路径直接省略该键（与
+    exclude_none 序列化口径一致，不输出 null 键——前端冻结 Zod 为 optional
+    非 nullable）。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -133,6 +148,13 @@ class TaskStatusData(BaseModel):
     provider_binding: ProviderBindingData = Field(description="Provider Binding 四元组")
     created_at: str = Field(description="创建时间（北京墙钟 ISO 字符串）")
     updated_at: str = Field(description="最近更新时间（北京墙钟 ISO 字符串）")
+    analysis_result: AnalysisResultData | None = Field(
+        default=None,
+        description=(
+            "字段决策快照（AnalysisResultData 形状）；仅 form_fill 且 analyzed 任务携带，"
+            "其余任务省略该键"
+        ),
+    )
 
 
 class TaskCancelledData(BaseModel):

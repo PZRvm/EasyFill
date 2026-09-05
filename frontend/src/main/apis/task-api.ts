@@ -347,8 +347,13 @@ function mapAnalysisDecision(decision: AnalysisFieldDecision): FieldDecision {
   })
 }
 
-/** analysis_result 整体映射：task_id/analysis_version 改名，status 字面量直传。 */
-function mapAnalysisResult(result: AnalysisResultData): RemoteAnalysisResult {
+/**
+ * analysis_result 整体映射：task_id/analysis_version 改名，status 字面量直传。
+ * 导出供 easyfill-service 复用【阶段 6 步骤 11】：SSE done 事件的 result 与 GET
+ * analysis_result 是同一 snake_case 冻结形状（AnalysisResultData），映射逻辑单一
+ * 出口，不在编排层复制一份。
+ */
+export function mapAnalysisResult(result: AnalysisResultData): RemoteAnalysisResult {
   return {
     taskId: result.task_id,
     status: result.status,

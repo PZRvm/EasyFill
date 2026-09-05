@@ -27,14 +27,17 @@ import {
   updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
-import type {
-  GenerationResultData,
-  GenerationWatchSnapshot
+import {
+  analysisStreamEventSchema,
+  type GenerationResultData,
+  type GenerationStreamPhase,
+  type GenerationWatchSnapshot
 } from '@shared/contracts/generation-stream'
+import type { FieldDecision } from '@shared/contracts/task'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
 import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
-import { createTaskApi, mapRemoteTaskError } from '../apis/task-api'
+import { createTaskApi, mapAnalysisResult, mapRemoteTaskError } from '../apis/task-api'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
@@ -96,6 +99,9 @@ import {
 import type { MockScenario } from './analysis-mock-engine'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
+// form-schema 模块【阶段 6 步骤 3】（只读复用）：目标 Excel 真实读取与 Form Schema
+// 构建。别名导入避免与 mock 引擎的同名夹具构造（buildFormSchema(taskId, name, version)）混淆。
+import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form-schema'
 import {
   GenerationStreamSessions,
   type GenerationStreamListener,
@@ -329,6 +335,32 @@ function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
+ * 服务端分析节点 phase → 本地填表步骤条的呈现映射表【阶段 6 步骤 11，口径登记】：
+ * - verify_files → submit-batch running / progress 58（服务端校验整批上传）；
+ * - adapt_inputs → direct-analysis running / progress 64（来源适配属分析前段，
+ *   不回退步骤条——触发快照已定位 direct-analysis running）；
+ * - analyze_output → direct-analysis running / progress 70（唯一模型调用节点）；
+ * - validate → validate-output running / progress 76（结构化输出校验）。
+ * progress 数值沿 mock 口径在 56（触发快照）与 82（决策产出）之间单调递进；
+ * generate_output 不在填表流出现，无映射（收到即忽略）。
+ */
+const ANALYSIS_PHASE_PRESENTATION: Partial<
+  Record<GenerationStreamPhase, { stepId: string; progress: number }>
+> = {
+  verify_files: { stepId: 'submit-batch', progress: 58 },
+  adapt_inputs: { stepId: 'direct-analysis', progress: 64 },
+  analyze_output: { stepId: 'direct-analysis', progress: 70 },
+  validate: { stepId: 'validate-output', progress: 76 }
+}
+
+/** SSE 事件 id 归一（与 generation-stream-session 同口径）：十进制字符串转数值。 */
+function normalizeStreamEventId(id: string | number | null): string | number | null {
+  if (typeof id === 'number') return id
+  if (typeof id === 'string' && /^\d+$/.test(id)) return Number(id)
+  return id
+}
+
+/**
  * 按字节上限截断 UTF-8 文本【阶段 4 步骤 5】：未超限原样返回（truncated=false）；
  * 超限时以二分收缩字符数，保证截断点落在字符边界（不把多字节字符劈成两半），
  * 截断后字节数必然不超过上限。
@@ -494,6 +526,11 @@ export class EasyFillService {
   private readonly generationStreams = new GenerationStreamSessions()
   /** 每任务生成流的中止控制器（real SSE 订阅与 mock 泵共用；终态/取消/离场清理时 abort）。 */
   private readonly generationAborters = new Map<string, AbortController>()
+  /**
+   * 每任务填表分析流的中止控制器【阶段 6 步骤 11】：与生成流分开登记（分析泵
+   * 不做文本累积、无 StreamSession），cancelTask/close 对两表统一清理。
+   */
+  private readonly analysisAborters = new Map<string, AbortController>()
   /** mock 生成流的事件间隔（毫秒）：生产默认 30，单测注入 0 消除等待。 */
   private readonly mockStreamIntervalMs: number
 
@@ -538,10 +575,12 @@ export class EasyFillService {
   close(): void {
     if (this.closed) return
     this.closed = true
-    // 生成流是唯一可能跨越 close 的后台任务：先中止订阅（泵体感知 abort 后不再写库），
-    // 再关闭数据库连接，避免后台终态落库撞上已关闭的连接。
+    // 生成流与分析流是可能跨越 close 的后台任务：先中止订阅（泵体感知 abort 后
+    // 不再写库），再关闭数据库连接，避免后台终态落库撞上已关闭的连接。
     for (const controller of this.generationAborters.values()) controller.abort()
     this.generationAborters.clear()
+    for (const controller of this.analysisAborters.values()) controller.abort()
+    this.analysisAborters.clear()
     closeDatabase(this.db)
   }
 
@@ -1167,10 +1206,11 @@ export class EasyFillService {
 
     // 一次性读取失败注入：以 task_event 为持久标记（mock 时代是内存集合），
     // 重启与 retry 后都不会重复注入，下一次 prepare 确定性恢复。
-    // real 模式生成任务走真实后端（失败注入来自服务端 FILE_* 错误），跳过本地注入。
-    const remoteGenerate = this.isRealBackend && current.taskType === 'generate'
+    // real 模式两类任务都走真实后端【阶段 6 起填表任务接入远程登记与上传】，
+    // 失败注入来自服务端 FILE_* 错误，跳过本地注入。
+    const remoteTask = this.isRealBackend
     if (
-      !remoteGenerate &&
+      !remoteTask &&
       this.scenario === 'file_read_failed' &&
       !listTaskEvents(this.db, taskId).some((event) => event.eventType === FILE_READ_FAILURE_EVENT)
     ) {
@@ -1217,10 +1257,12 @@ export class EasyFillService {
           : stepsAt('prepare-files', 'completed'),
       updatedAt: now
     }
-    // real 模式生成任务：创建/幂等同步远程任务 → 整批上传（容量精算已随
-    // capacity-check 端点退役移除），远程编排与失败落库见 prepareRemoteGenerationTask。
-    if (remoteGenerate) {
-      return this.prepareRemoteGenerationTask(current, prepared, now)
+    // real 模式：两类任务都先完成远程登记与整批上传（容量精算已随 capacity-check
+    // 端点退役移除）——生成走既有远程准备，填表为阶段 6 新增（目标表在前整批上传）。
+    if (remoteTask) {
+      return current.taskType === 'generate'
+        ? this.prepareRemoteGenerationTask(current, prepared, now)
+        : this.prepareRemoteFormFillTask(current, prepared, now)
     }
     // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过；
     // 生成任务无目标表，登记自然跳过）。
@@ -1305,7 +1347,87 @@ export class EasyFillService {
     }
   }
 
-  analyzeTask(taskId: string): FillTaskState {
+  /**
+   * real 模式填表任务的准备编排【阶段 6 步骤 11】：与生成路径同构的远程两步——
+   * 1. createTask：task_type='form_fill'（提示词选填，缺省时不上送 prompt 键，
+   *    服务端允许填表任务无提示词）；幂等键与生成一致（client_task_id +
+   *    file_set_hash + prompt_hash 指纹），改文件集/提示词 → 指纹变化 →
+   *    服务端 restart_version 派生新 Analysis Version，与本地新版本语义对应。
+   * 2. uploadTaskFiles：上传清单 = 目标表在前 + 全部来源（经 path_ref 解析受控
+   *    副本，analyze 阶段以 file_name 引用；与 computeFileSetHash 的规范序无关，
+   *    服务端整批暂存不区分先后）。
+   * 产出状态与 mock 口径对齐：progress 24、prepare-files completed。
+   * 任一远程步骤失败：failed 落库（mapRemoteTaskError 归一 + 元凶文件标记 +
+   * 步骤条定位 prepare-files），错误原样抛给调用方（重试幂等：重新 prepare 即
+   * 幂等 createTask + 整批重传）。
+   */
+  private async prepareRemoteFormFillTask(
+    current: FillTaskState,
+    prepared: FillTaskState,
+    now: string
+  ): Promise<FillTaskState> {
+    const taskId = current.taskId
+    const api = createTaskApi({ client: this.backendClient() })
+    try {
+      const created = await api.createTask({
+        clientTaskId: taskId,
+        taskType: 'form_fill',
+        fileSetHash: computeFileSetHash(collectTaskFiles(current)),
+        // 填表提示词选填：undefined 时 createTask 不上送 prompt 键
+        prompt: current.prompt
+      })
+      updateTaskCore(this.db, taskId, { remoteTaskId: created.taskId })
+      // 上传清单：目标表在前 + 来源在后（analyze 声明校验以 file_name 引用整批）
+      const uploads = collectTaskFiles(current).map((file) => {
+        const pathRef = getTaskFilePathRef(this.db, taskId, file.id)
+        if (!pathRef) {
+          throw taskError('TASK_FILES_NOT_READY', `找不到任务文件副本：${file.fileName}`, false)
+        }
+        return {
+          fileName: file.fileName,
+          mimeType: file.mimeType,
+          absolutePath: this.store.resolve(pathRef)
+        }
+      })
+      await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
+      const nextState: FillTaskState = {
+        ...prepared,
+        progress: 24,
+        steps: stepsAt('prepare-files', 'completed'),
+        updatedAt: now
+      }
+      this.saveTaskState(nextState)
+      return this.loadTaskState(taskId)
+    } catch (error) {
+      // 失败落库口径与生成路径共用：错误映射 + 元凶文件标记（prepare 侧无点名时
+      // 整批标 failed，对齐 mock 读取失败口径）+ 步骤条定位 prepare-files。
+      const mapped = mapRemoteTaskError(error)
+      const marked = markFilesByCulprit(collectTaskFiles(current), mapped, 'all-failed')
+      const markedTarget = marked.find((file) => file.role === 'target_workbook')
+      this.saveTaskState({
+        ...prepared,
+        status: 'failed',
+        progress: 18,
+        decisions: [],
+        ...(markedTarget ? { targetFile: markedTarget } : {}),
+        sourceFiles: marked.filter((file) => file.role === 'source'),
+        steps: stepsAt('prepare-files', 'failed'),
+        error: mapped,
+        updatedAt: nowIso()
+      })
+      throw mapped
+    }
+  }
+
+  /**
+   * 触发填表分析【阶段 6 步骤 11 改为 async】：
+   * - real：读目标表副本 → 真实构建 Form Schema → 触发 analyze 202 → 本地
+   *   analyzing 快照 → Main 后台分析泵订阅 SSE（status 推进步骤条、done 决策写
+   *   五表），方法触发即返回快照（Renderer 马上可进进度页）；
+   * - mock：保持既有夹具链路零改动（IPC Handler 本就 await action，异步化对
+   *   Renderer 的 invoke 调用零感知）。
+   */
+  async analyzeTask(taskId: string): Promise<FillTaskState> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
     // 类型分叉防御【阶段 4】：生成任务不进入填表分析（不构建 Form Schema 与字段
@@ -1326,6 +1448,11 @@ export class EasyFillService {
       error: undefined,
       decisions: [],
       updatedAt: now
+    }
+    // real 模式分派【阶段 6 步骤 11】：真实读取与远程触发；本地场景注入不参与
+    // real 链路（失败注入来自服务端 FILE_*/PROVIDER_* 错误，与生成路径同口径）。
+    if (this.isRealBackend) {
+      return this.analyzeRemoteFormFillTask(current, started)
     }
 
     // 触发条件含来源文件名标记：在 Provider 启动健康时也能复现分析中途失败。
@@ -1358,6 +1485,99 @@ export class EasyFillService {
     return this.loadTaskState(taskId)
   }
 
+  /**
+   * real 模式填表分析触发路径【阶段 6 步骤 11】：
+   * 1. 读目标表副本字节 → readWorkbook → buildFormSchema（form-schema 模块真实
+   *    构建，写入白名单）。目标表缺陷（副本缺失 TASK_FILES_NOT_READY、损坏/加密
+   *    FILE_UNREADABLE、零字段 FORM_SCHEMA_INVALID）发生在分析开始前：原样抛出并
+   *    落库 failed 态，步骤条定位 prepare-files（不进入 analyzing）。
+   * 2. analyzing 快照（progress 56、direct-analysis running，镜像 mock started）
+   *    先落本地，再 triggerAnalysis 提交 Form Schema 与来源声明；触发失败 → 既有
+   *    失败落库（错误映射 + 元凶标记 + direct-analysis 定位）并抛出。
+   * 3. 202 受理成功 → fire-and-forget 启动分析泵（SSE 订阅在后台推进）→ 返回快照。
+   *    Form Schema 不在触发前单独落库：done 时与决策一起经聚合保存落五表
+   *    （与 mock 决策产出态同构，保持聚合保存单一出口），期间由泵闭包携带。
+   */
+  private async analyzeRemoteFormFillTask(
+    current: FillTaskState,
+    started: FillTaskState
+  ): Promise<FillTaskState> {
+    const taskId = current.taskId
+    const record = getTaskById(this.db, taskId)
+    const remoteTaskId = record.remoteTaskId
+    if (!remoteTaskId) {
+      throw taskError(
+        'TASK_STATE_MISMATCH',
+        '任务尚未在真实后端登记，请重新准备文件后再分析',
+        false
+      )
+    }
+    const targetFile = current.targetFile
+    if (!targetFile) {
+      // prepareTaskFiles 门禁已保证填表任务必有目标表，此处为防御性兜底。
+      throw taskError('TASK_FILES_NOT_READY', '任务缺少目标工作簿，不能开始分析', false)
+    }
+    // 目标表读取与 Form Schema 构建（失败定位 prepare-files，见方法注释第 1 步）
+    let formSchema: NonNullable<FillTaskState['formSchema']>
+    try {
+      const targetRef = getTaskFilePathRef(this.db, taskId, targetFile.id)
+      if (!targetRef) {
+        throw taskError(
+          'TASK_FILES_NOT_READY',
+          `找不到目标工作簿副本：${targetFile.fileName}`,
+          false
+        )
+      }
+      let bytes: Buffer
+      try {
+        bytes = await readFile(this.store.resolve(targetRef))
+      } catch {
+        throw taskError(
+          'TASK_FILES_NOT_READY',
+          `目标工作簿副本读取失败：${targetFile.fileName}`,
+          false
+        )
+      }
+      const workbook = await readWorkbook(bytes, targetFile.fileName)
+      formSchema = buildWorkbookFormSchema(taskId, workbook)
+    } catch (error) {
+      const mapped = normalizeEasyFillError(error)
+      this.saveTaskState({
+        ...current,
+        status: 'failed',
+        decisions: [],
+        steps: stepsAt('prepare-files', 'failed'),
+        error: mapped,
+        updatedAt: nowIso()
+      })
+      throw mapped
+    }
+    // analyzing 快照先落本地：触发失败也有 analyzing 基线，步骤条定位 direct-analysis
+    this.saveTaskState(started)
+    try {
+      const accepted = await createTaskApi({ client: this.backendClient() }).triggerAnalysis({
+        taskId: remoteTaskId,
+        formSchema,
+        targetFileName: targetFile.fileName,
+        sources: (current.sourceFiles ?? []).map((file) => ({
+          sourceId: file.sourceId ?? '',
+          fileName: file.fileName
+        })),
+        ...(current.prompt ? { prompt: current.prompt } : {})
+      })
+      // 受理成功：后台分析泵订阅 SSE（fire-and-forget，202 语义不等待分析完成）
+      this.runAnalysisPump(taskId, formSchema, (controller) =>
+        this.consumeRemoteAnalysisStream(taskId, accepted.streamPath, formSchema, controller)
+      )
+      return this.loadTaskState(taskId)
+    } catch (error) {
+      // 触发失败：镜像生成触发失败口径（错误映射 + 元凶标记 + direct-analysis 定位）
+      const mapped = mapRemoteTaskError(error)
+      this.failAnalysisIfActive(taskId, mapped)
+      throw mapped
+    }
+  }
+
   cancelTask(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
@@ -1374,12 +1594,17 @@ export class EasyFillService {
       updatedAt: nowIso()
     }
     this.saveTaskState(next)
-    // 生成中取消（analyzing 属可取消态）：本地置 cancelled 的同时中止后台生成流订阅，
-    // 防止迟到的 done/error 事件覆盖本地终态（终态落库侧另有 analyzing 门禁双保险）。
-    // 远端执行的协作取消由服务端流内取消机制负责，本调用不触碰远端端点。
+    // 生成中/分析中取消（analyzing 属可取消态）：本地置 cancelled 的同时中止后台
+    // 生成流与分析流订阅，防止迟到的 done/error 事件覆盖本地终态（终态落库侧另有
+    // analyzing 门禁双保险）。远端执行的协作取消由服务端流内取消机制负责，本调用
+    // 不触碰远端端点。
     if (this.generationAborters.has(taskId)) {
       this.generationAborters.get(taskId)?.abort()
       this.generationAborters.delete(taskId)
+    }
+    if (this.analysisAborters.has(taskId)) {
+      this.analysisAborters.get(taskId)?.abort()
+      this.analysisAborters.delete(taskId)
     }
     // 直接返回刚保存的状态（retryable 为真值；读回路径按错误码还原，见 repairStateFidelity）。
     return clone(next)
@@ -1507,6 +1732,18 @@ export class EasyFillService {
     )
     if (blocked) {
       throw taskError('TASK_REVIEW_BLOCKED', `“${blocked.label}”尚未完成，不能生成结果`, false)
+    }
+    // 阶段 6 诚实过渡【real 模式填表确认】：Excel 写入在阶段 7 接入——本确认不
+    // 执行写入、不伪造成功，也不静默无反应：抛不可重试的信息型错误码由审核页
+    // 呈现为过渡提示。本地 final_value 冻结已由 submitReview 落库（field_decision
+    // 五表），任务停留在 awaiting_confirmation（可返回风险页继续修改或等待阶段 7）；
+    // mock 模式既有写入演示链路不受影响（下方原路径）。
+    if (this.isRealBackend) {
+      throw taskError(
+        'WRITE_PENDING_PHASE7',
+        'Excel 写入将在阶段 7 接入：审核结果已在本地冻结，任务保留在最终审核状态',
+        false
+      )
     }
     const now = nowIso()
     if (this.scenario === 'write_failure') {
@@ -2141,6 +2378,229 @@ export class EasyFillService {
       decisions: [],
       updatedAt: nowIso()
     })
+  }
+
+  // ===== 填表分析流编排【阶段 6 步骤 11】=====
+  // 形态镜像生成流泵（runGenerationPump / consumeRemoteGenerationStream），差异：
+  // - 事件契约用 analysisStreamEventSchema（填表流无 delta）；
+  // - 不做文本累积（无 StreamSession——决策为结构化整体载荷，进度以步骤条/progress 表达）；
+  // - done 载荷经 task-api 的 analysis_result 映射器转为客户端 FieldDecision[]，
+  //   与本地构建的 Form Schema 一起经聚合保存落五表。
+
+  /**
+   * 分析流后台执行包装：登记每任务中止控制器（独立 analysisAborters 表），
+   * fire-and-forget 运行泵体——analyzeTask 触发路径不等待分析完成（202 语义）。
+   * 泵体任何异常先进恢复对账（远端可能已完成而 done 事件窗口期丢失），不允许
+   * 未处理拒绝；close() 已中止后仍触发的落库失败仅记日志。
+   */
+  private runAnalysisPump(
+    taskId: string,
+    formSchema: NonNullable<FillTaskState['formSchema']>,
+    pump: (controller: AbortController) => Promise<void>
+  ): void {
+    const controller = new AbortController()
+    this.analysisAborters.set(taskId, controller)
+    void (async () => {
+      try {
+        await pump(controller)
+      } catch (error) {
+        console.error(`[EasyFillService] 分析流后台执行异常：${taskId}`, error)
+        try {
+          await this.reconcileAnalysisRun(taskId, formSchema, normalizeEasyFillError(error))
+        } catch (saveError) {
+          // close() 已关库（teardown 竞态）：写库失败只记日志，不产生未处理拒绝。
+          console.error(`[EasyFillService] 分析异常对账未完成：${taskId}`, saveError)
+        }
+      } finally {
+        if (this.analysisAborters.get(taskId) === controller) {
+          this.analysisAborters.delete(taskId)
+        }
+      }
+    })()
+  }
+
+  /**
+   * real 模式填表 SSE 消费循环：每个事件先经 analysisStreamEventSchema 校验
+   * （坏事件丢弃记日志，不崩流）；status 事件按映射表推进本地 presentation
+   * （步骤不回退，重连重放天然吸收）；done → 决策写五表；error → 既有失败映射；
+   * cancelled → 既有取消落库；重连预算耗尽 → 先恢复对账再按失败落库。
+   */
+  private async consumeRemoteAnalysisStream(
+    taskId: string,
+    streamPath: string,
+    formSchema: NonNullable<FillTaskState['formSchema']>,
+    controller: AbortController
+  ): Promise<void> {
+    // 终态收尾动作在订阅收束后执行（onEvent 内只更新 presentation + abort，保持回调轻量）。
+    const finish: { action: (() => Promise<void> | void) | null } = { action: null }
+    try {
+      await this.backendClient().openEventStream(streamPath, {
+        signal: controller.signal,
+        onEvent: (sse) => {
+          const parsed = analysisStreamEventSchema.safeParse({
+            event: sse.event,
+            id: normalizeStreamEventId(sse.id),
+            data: sse.data
+          })
+          if (!parsed.success) {
+            console.warn(
+              `[EasyFillService] 任务 ${taskId} 收到未通过契约校验的 ${sse.event} 事件，已丢弃`
+            )
+            return
+          }
+          const event = parsed.data
+          if (event.event === 'status') {
+            this.applyAnalysisStatusEvent(taskId, event.data.phase)
+          } else if (event.event === 'done') {
+            controller.abort()
+            finish.action = () =>
+              this.finalizeAnalysisRun(
+                taskId,
+                formSchema,
+                mapAnalysisResult(event.data.result).fields
+              )
+          } else if (event.event === 'error') {
+            const payload = event.data.error
+            const mapped = mapRemoteTaskError(
+              createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
+            )
+            controller.abort()
+            finish.action = () => Promise.resolve(this.failAnalysisIfActive(taskId, mapped))
+          } else if (event.event === 'cancelled') {
+            controller.abort()
+            finish.action = () => Promise.resolve(this.cancelAnalysisRun(taskId))
+          }
+        }
+      })
+    } catch (error) {
+      // 重连预算耗尽等致命传输失败：先恢复对账（远端可能已完成，done 窗口期丢失防护）
+      await this.reconcileAnalysisRun(taskId, formSchema, mapRemoteTaskError(error))
+      return
+    }
+    if (finish.action) await finish.action()
+  }
+
+  /**
+   * status 事件推进本地 presentation：按 ANALYSIS_PHASE_PRESENTATION 映射落库轻量
+   * 更新（progress 单调不减；步骤条只在"不回退"时推进——触发快照已定位
+   * direct-analysis running，早到的 verify_files 不把步骤条拉回 submit-batch）。
+   * 仅 analyzing 态生效：本地已取消/失败时不覆盖终态（DB 终态单一事实源）。
+   */
+  private applyAnalysisStatusEvent(taskId: string, phase: GenerationStreamPhase): void {
+    const mapping = ANALYSIS_PHASE_PRESENTATION[phase]
+    if (!mapping) return
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    const targetIndex = current.steps.findIndex((step) => step.id === mapping.stepId)
+    if (targetIndex < 0) return
+    const highestActiveIndex = current.steps.reduce(
+      (highest, step, index) => (step.status === 'pending' ? highest : index),
+      -1
+    )
+    if (targetIndex < highestActiveIndex) return
+    this.saveTaskState({
+      ...current,
+      progress: Math.max(current.progress, mapping.progress),
+      steps: stepsAt(mapping.stepId, 'running'),
+      updatedAt: nowIso()
+    })
+  }
+
+  /**
+   * 分析成功终态对账：入参为已映射的客户端 FieldDecision[]（done 路径经
+   * mapAnalysisResult 转换——映射器内逐条 fieldDecisionSchema.parse 防御；恢复
+   * 对账路径直接取 GET analysis_result 的已映射 fields），与本地构建的 Form
+   * Schema 一起组装审核态（任一 requiresReview → awaiting_user_input，否则
+   * awaiting_confirmation）经聚合保存落五表（form_schema/form_field/
+   * field_decision/field_candidate/source_reference）——与 mock 决策产出态
+   * （progress 82、stepsForReviewPhase）同构。
+   * 终态门禁：落库前重读当前行，非 analyzing 不复活（本地取消/失败优先）。
+   */
+  private finalizeAnalysisRun(
+    taskId: string,
+    formSchema: NonNullable<FillTaskState['formSchema']>,
+    decisions: readonly FieldDecision[]
+  ): void {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    const next: FillTaskState = {
+      ...current,
+      formSchema,
+      decisions: [...decisions],
+      status: reviewStatusFor(decisions),
+      progress: 82,
+      steps: stepsForReviewPhase(),
+      updatedAt: nowIso()
+    }
+    delete next.error
+    this.saveTaskState(next)
+  }
+
+  /** 分析失败统一落库（触发失败与流式失败共用）：元凶文件标记走共用辅助（noCulprit='untouched'，文件已在 prepare 验证就绪）。 */
+  private saveAnalysisFailure(base: FillTaskState, error: EasyFillError): void {
+    this.saveTaskState({
+      ...base,
+      status: 'failed',
+      error,
+      decisions: [],
+      sourceFiles: markFilesByCulprit(base.sourceFiles ?? [], error, 'untouched'),
+      steps: stepsAt('direct-analysis', 'failed'),
+      updatedAt: nowIso()
+    })
+  }
+
+  /**
+   * 流式分析失败落库（error 事件 / 触发失败 / 对账后失败共用）：仅 analyzing 态
+   * 写入——任务已被本地取消或重试推进时不覆盖（DB 终态单一事实源）。
+   */
+  private failAnalysisIfActive(taskId: string, error: EasyFillError): void {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    this.saveAnalysisFailure(current, error)
+  }
+
+  /** SSE cancelled 终态：复用既有取消落库口径（cancelled + TASK_CANCELLED，可重试）。 */
+  private cancelAnalysisRun(taskId: string): void {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    this.saveTaskState({
+      ...current,
+      status: 'cancelled',
+      error: taskError('TASK_CANCELLED', '任务已由用户取消', true),
+      decisions: [],
+      updatedAt: nowIso()
+    })
+  }
+
+  /**
+   * 分析泵异常终止后的恢复对账【阶段 6 步骤 11】：重连耗尽等致命失败时，远端
+   * 可能已完成分析（done 事件窗口期丢失）——先经 GET analysis_result 对账补写
+   * 决策（终态门禁同 finalizeAnalysisRun）；对账通道不可用或远端未完成时按失败
+   * 映射落库。本地已终态（如用户取消）优先不复活，直接返回。
+   */
+  private async reconcileAnalysisRun(
+    taskId: string,
+    formSchema: NonNullable<FillTaskState['formSchema']>,
+    error: EasyFillError
+  ): Promise<void> {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    const remoteTaskId = getTaskById(this.db, taskId).remoteTaskId
+    if (remoteTaskId) {
+      try {
+        const status = await createTaskApi({ client: this.backendClient() }).getTaskStatus(
+          remoteTaskId
+        )
+        if (status.analysisResult) {
+          // 远端已 analyzed：以 GET 恢复通道的已映射决策补写（fields 已是客户端形状）
+          this.finalizeAnalysisRun(taskId, formSchema, status.analysisResult.fields)
+          return
+        }
+      } catch {
+        // 对账通道失败：按原失败映射落库（不因对账故障掩盖原始错误）
+      }
+    }
+    this.failAnalysisIfActive(taskId, error)
   }
 
   async exportTask(taskId: string, artifactId: string): Promise<string> {

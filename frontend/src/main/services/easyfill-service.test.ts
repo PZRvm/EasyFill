@@ -218,7 +218,9 @@ async function driveFiles(service: EasyFillService): Promise<string> {
 async function driveToReview(service: EasyFillService): Promise<string> {
   const taskId = await driveFiles(service)
   await service.prepareTaskFiles(taskId)
-  service.analyzeTask(taskId)
+  // analyzeTask 自阶段 6 步骤 11 起为 async（real 分支读表与触发是异步 I/O）：
+  // mock 路径行为不变，仅调用侧补 await。
+  await service.analyzeTask(taskId)
   return taskId
 }
 
@@ -378,7 +380,7 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
 
     let analyzeError: unknown
     try {
-      ws.service.analyzeTask(taskId)
+      await ws.service.analyzeTask(taskId)
     } catch (error) {
       analyzeError = error
     }
@@ -456,7 +458,7 @@ describe('EasyFillService 全链路与状态机', () => {
     expect(prepared.targetFile?.status).toBe('ready')
     expect(() => fillTaskStateSchema.parse(prepared)).not.toThrow()
 
-    const analyzed = ws.service.analyzeTask(draft.taskId)
+    const analyzed = await ws.service.analyzeTask(draft.taskId)
     expect(analyzed).toMatchObject({ status: 'awaiting_user_input', progress: 82 })
     expect(analyzed.decisions).toHaveLength(5)
     expect(analyzed.formSchema?.fields).toHaveLength(5)
@@ -535,7 +537,7 @@ describe('EasyFillService 全链路与状态机', () => {
 
     const taskId = await driveFiles(service)
     await service.prepareTaskFiles(taskId)
-    expectError(tryCall(() => service.analyzeTask(taskId)))
+    expectError(await tryCallAsync(() => service.analyzeTask(taskId)))
     expect(service.getTask(taskId)).toMatchObject({ status: 'failed' })
 
     // 失败态可修改文件集合：移除一份来源并补充新来源，版本推进到 5。
@@ -546,7 +548,7 @@ describe('EasyFillService 全链路与状态机', () => {
     service = ws.reopen(dialogs, 'success')
 
     await service.prepareTaskFiles(taskId)
-    const reanalyzed = service.analyzeTask(taskId)
+    const reanalyzed = await service.analyzeTask(taskId)
     expect(reanalyzed.decisions.map((decision) => decision.fieldId)).toEqual([
       'field-v5-name',
       'field-v5-school',
@@ -934,7 +936,7 @@ describe('EasyFillService 文件名标记注入（Provider 启动健康时的中
 
     let analyzeError: unknown
     try {
-      ws.service.analyzeTask(taskId)
+      await ws.service.analyzeTask(taskId)
     } catch (error) {
       analyzeError = error
     }
@@ -1448,7 +1450,7 @@ describe('EasyFillService 生成任务闭环', () => {
     })
     await service.addSourceFiles(draft.taskId)
     await service.prepareTaskFiles(draft.taskId)
-    const thrown = tryCall(() => service.analyzeTask(draft.taskId))
+    const thrown = await tryCallAsync(() => service.analyzeTask(draft.taskId))
     expectError(thrown)
     expect(thrown).toMatchObject({ code: 'TASK_TYPE_MISMATCH' })
   })

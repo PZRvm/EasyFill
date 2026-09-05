@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,10 +10,11 @@ import type { SafeStorageAdapter } from './backend-client/credential-store'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
 import { computeFileSetHash } from './analysis-mock-engine'
+import { buildFormSchema, readWorkbook } from './form-schema'
 
-// EasyFillService real 模式分派与映射层集成测试【阶段 5 步骤 10 / SSE 流式改造批次·步骤 8】：
-// 以注入桩 fetch 模拟 Flask 信封（登录/任务域端点/SSE 事件流），配合确定性 safeStorage 桩，
-// 覆盖 real|mock 分派的关键语义：
+// EasyFillService real 模式分派与映射层集成测试【阶段 5 步骤 10 / SSE 流式改造批次·
+// 步骤 8 / 阶段 6 步骤 11 填表接线】：以注入桩 fetch 模拟 Flask 信封（登录/任务域
+// 端点/SSE 事件流），配合确定性 safeStorage 桩，覆盖 real|mock 分派的关键语义：
 // 1. real 登录经后端（login_name 映射、Session 构造、Token 落 credential-store、
 //    任务域请求携带 Bearer 头）；
 // 2. 生成任务 real 全链路【SSE 批次重构】：prepare（createTask 幂等键 + remote_task_id
@@ -23,7 +24,12 @@ import { computeFileSetHash } from './analysis-mock-engine'
 // 3. 同输入重试幂等命中；重新执行改提示词 → 新指纹 → 再次 createTask；
 // 4. 失败路径：触发失败（信封错误，confirmTask 拒绝）；流内 error 事件（failed 落库）；
 //    cancelled 事件（cancelled 终态）；产物指纹不一致 → 拒绝登记；
-// 5. 填表任务在 real 模式保持全 Mock（除登录外零任务域 HTTP）。
+// 5. 填表任务 real 全链路【阶段 6 步骤 11】：prepare 远程登记（form_fill + 目标表在
+//    前整批上传）→ analyze（真实读取目标表构建 Form Schema 随请求提交）→ 分析泵
+//    SSE（status 推进步骤条、done 决策写五表）→ awaiting_user_input/awaiting_confirmation；
+//    恢复对账、取消优先、审核确认诚实过渡（WRITE_PENDING_PHASE7）。
+//
+// 填表链路的目标表为入库的场景1夹具（真实 xlsx，readWorkbook 真实解析）。
 
 const validLogin: LoginInput = { account: 'demo@easyfill.local', password: 'password123' }
 const HASH_64 = 'a'.repeat(64)
@@ -54,12 +60,11 @@ const BINDING_PAYLOAD = {
   capability_version: 'direct-context-v1'
 }
 
-/** 远程任务状态视图（GET /api/tasks/{id}）。 */
+/** 远程任务状态视图基础载荷（GET /api/tasks/{id}；task_type 与 analysis_result 动态注入）。 */
 const STATUS_PAYLOAD = {
   task_id: 'remote-task-1',
   client_task_id: 'task-direct-1',
   status: 'files_received',
-  task_type: 'generate',
   analysis_version: 1,
   error_code: null,
   prompt_hash: HASH_64,
@@ -67,6 +72,53 @@ const STATUS_PAYLOAD = {
   provider_binding: BINDING_PAYLOAD,
   created_at: '2026-09-04T10:00:00',
   updated_at: '2026-09-04T10:05:00'
+}
+
+/** 场景1目标表夹具（真实 xlsx，readWorkbook/buildFormSchema 真实解析的目标表）。 */
+const TARGET_FIXTURE_PATH = join(
+  import.meta.dirname,
+  'form-schema',
+  'fixtures',
+  'scenario1-target.xlsx'
+)
+/** 夹具识别产物的稳定字段 id 锚点（与 build-form-schema.test 的黄金断言一致）。 */
+const GOLDEN_FIELD_B3 = 'field-申请表-B3'
+/** 服务端来源引用夹具（指向本任务声明来源 source-1 / 来源.txt）。 */
+const SERVER_SOURCE_REF = {
+  source_id: 'source-1',
+  file_name: '来源.txt',
+  location: { sheet: '个人信息', range: 'B4:B8' },
+  excerpt: '姓名：张明远'
+}
+
+/** 服务端 Confirmed 决策条目（snake_case；requires_review=false → 无需人工处理）。 */
+function confirmedServerDecision(fieldId: string, label: string): Record<string, unknown> {
+  return {
+    field_id: fieldId,
+    label,
+    required: true,
+    status: 'Confirmed',
+    proposed_value: '张明远',
+    candidates: [{ value: '张明远', sources: [SERVER_SOURCE_REF], confidence: 0.98 }],
+    sources: [{ source_id: 'source-1', file_name: '来源.txt' }],
+    user_modified: false,
+    requires_review: false
+  }
+}
+
+/** 服务端 Inferred 决策条目（requires_review=true → 进入人工处理）。 */
+function inferredServerDecision(fieldId: string, label: string): Record<string, unknown> {
+  return {
+    field_id: fieldId,
+    label,
+    required: true,
+    status: 'Inferred',
+    proposed_value: '由来源推断的值',
+    candidates: [{ value: '由来源推断的值', sources: [SERVER_SOURCE_REF], confidence: 0.6 }],
+    reason: '依据来源材料的描述推断',
+    user_modified: false,
+    requires_review: true
+  }
 }
 
 interface RecordedCall {
@@ -112,6 +164,29 @@ class StubBackend {
   streamError: { code: string; message: string; retryable: boolean } | null = null
   /** success 模式下挂起终态：先推 meta/status/delta 保持连接，等待 finishStream()。 */
   holdDone = false
+  // ---- 填表分析链路开关【阶段 6 步骤 11】 ----
+  /** 最近一次 createTask 的任务类型（决定事件流形状与 GET 状态回显）。 */
+  createdTaskType: 'generate' | 'form_fill' = 'generate'
+  /** 触发失败（POST /analyze 回失败信封，analyzeTask 拒绝路径）。 */
+  analyzeError: {
+    code: string
+    message: string
+    status: number
+    retryable: boolean
+    details?: Record<string, string>
+  } | null = null
+  /** 分析 done 决策载荷（snake_case 服务端形状；用例按需覆盖 requiresReview 等）。 */
+  analysisFields: Record<string, unknown>[] = [confirmedServerDecision(GOLDEN_FIELD_B3, '姓名')]
+  /** 分析流挂起 done（status 全部送达后等待 finishStream，供中段断言 presentation）。 */
+  analysisHoldDone = false
+  /** GET 状态恢复通道：非 null 时 status=analyzed 且携带 analysis_result（对账用例）。 */
+  analysisStatusResult: { fields: Record<string, unknown>[] } | null = null
+  /** /events 直接回 404 失败信封（openEventStream 致命收束，触发恢复对账路径）。 */
+  eventsFatal = false
+  /** /events 请求门（resolve 前不返回响应；取消优先用例的确定性时序控制）。 */
+  eventsGate: Promise<void> | null = null
+  /** /events 已返回响应的次数（等待泵体收束的观察点）。 */
+  eventsResponded = 0
   /** holdDone 模式挂起的流控制器与待补发的终态块。 */
   private streamController: ReadableStreamDefaultController<Uint8Array> | null = null
   private streamPending: string | null = null
@@ -136,8 +211,11 @@ class StubBackend {
       const body = JSON.parse(String(init?.body)) as {
         client_task_id: string
         file_set_hash: string
+        task_type?: 'generate' | 'form_fill'
         prompt?: string
       }
+      const taskType = body.task_type ?? 'generate'
+      this.createdTaskType = taskType
       const fingerprint = `${body.client_task_id}|${body.file_set_hash}|${body.prompt ?? ''}`
       const idempotent = this.seenFingerprints.has(fingerprint)
       this.seenFingerprints.add(fingerprint)
@@ -145,7 +223,7 @@ class StubBackend {
         task_id: 'remote-task-1',
         client_task_id: body.client_task_id,
         status: 'created',
-        task_type: 'generate',
+        task_type: taskType,
         analysis_version: 1,
         file_set_hash: body.file_set_hash,
         prompt_hash: HASH_64,
@@ -168,7 +246,21 @@ class StubBackend {
       })
     }
     if (url.pathname === '/api/tasks/remote-task-1' && method === 'GET') {
-      return this.json(STATUS_PAYLOAD)
+      // 恢复通道开关：analysisStatusResult 非空时回 analyzed + 决策快照（阶段 6）
+      if (this.analysisStatusResult) {
+        return this.json({
+          ...STATUS_PAYLOAD,
+          task_type: this.createdTaskType,
+          status: 'analyzed',
+          analysis_result: {
+            task_id: 'remote-task-1',
+            status: 'analyzed',
+            analysis_version: 1,
+            fields: this.analysisStatusResult.fields
+          }
+        })
+      }
+      return this.json({ ...STATUS_PAYLOAD, task_type: this.createdTaskType })
     }
     if (url.pathname === '/api/tasks/remote-task-1/generate' && method === 'POST') {
       if (this.generateError) {
@@ -187,26 +279,59 @@ class StubBackend {
         analysis_version: 1
       })
     }
+    if (url.pathname === '/api/tasks/remote-task-1/analyze' && method === 'POST') {
+      if (this.analyzeError) {
+        return this.error(
+          this.analyzeError,
+          this.analyzeError.status,
+          this.analyzeError.details,
+          this.analyzeError.retryable
+        )
+      }
+      // 202 受理载荷：决策改由 SSE 事件流 done 携带（阶段 6 冻结契约）。
+      return this.json({
+        task_id: 'remote-task-1',
+        status: 'analyzing',
+        stream_path: '/api/tasks/remote-task-1/events',
+        analysis_version: 1
+      })
+    }
     if (url.pathname === '/api/tasks/remote-task-1/events' && method === 'GET') {
+      // 请求门先于致命分支：取消优先用例可在请求挂起期间切换 eventsFatal，
+      // 制造"取消发生在致命失败到达前"的确定性时序。
+      if (this.eventsGate) await this.eventsGate
+      if (this.eventsFatal) {
+        this.eventsResponded += 1
+        return this.error({ code: 'TASK_NOT_FOUND', message: '事件流端点不存在' }, 404)
+      }
+      this.eventsResponded += 1
       return this.eventStreamResponse(init)
     }
     return this.error({ code: 'NOT_FOUND', message: `桩未覆盖：${method} ${url.pathname}` }, 404)
   }
 
-  /**
-   * 组装 SSE 流响应：事件序 meta → status×4 → delta×N → 终态（done/error/cancelled）。
-   * 事件 id 与 delta 载荷 seq 同值、单调递增（对齐服务端冻结契约）。
-   */
+  /** 组装 SSE 流响应：按最近创建的任务类型分派（生成流含 delta；填表流无 delta、done 携带决策）。 */
   private eventStreamResponse(init?: RequestInit): Response {
-    const encoder = new TextEncoder()
-    const markdown = this.generateMarkdown
-    const contentHash =
-      this.artifactHashOverride ?? createHash('sha256').update(markdown, 'utf8').digest('hex')
+    return this.createdTaskType === 'form_fill'
+      ? this.streamResponse(this.analysisStreamBlocks(), this.analysisHoldDone, init)
+      : this.streamResponse(this.generationStreamBlocks(), this.holdDone, init)
+  }
+
+  /** 事件块构造辅助：seq 自增并产出 `event/id/data` 三行块（两种流共用格式）。 */
+  private sseBlockFactory(): (event: string, data: (seq: number) => unknown) => string {
     let seq = 0
-    const block = (event: string, data: (seq: number) => unknown): string => {
+    return (event, data) => {
       seq += 1
       return `event: ${event}\nid: ${seq}\ndata: ${JSON.stringify(data(seq))}\n\n`
     }
+  }
+
+  /** 生成流事件块：meta → status×4 → delta×N → 终态（done/error/cancelled/hanging）。 */
+  private generationStreamBlocks(): { pre: string[]; terminal: string | null } {
+    const block = this.sseBlockFactory()
+    const markdown = this.generateMarkdown
+    const contentHash =
+      this.artifactHashOverride ?? createHash('sha256').update(markdown, 'utf8').digest('hex')
     const head = [
       block('meta', () => ({
         request_id: 'req-stream-1',
@@ -244,37 +369,82 @@ class StubBackend {
         message: 'Provider 调用超时',
         retryable: true
       },
-      last_seq: seq
+      last_seq: 0
     }))
-    const cancelledBlock = block('cancelled', () => ({ last_seq: seq }))
-
-    let pre: string[]
-    let terminal: string | null
+    const cancelledBlock = block('cancelled', () => ({ last_seq: 0 }))
     switch (this.streamMode) {
       case 'error':
-        pre = [...head]
-        terminal = errorBlock
-        break
+        return { pre: head, terminal: errorBlock }
       case 'cancelled':
-        pre = [...head]
-        terminal = cancelledBlock
-        break
+        return { pre: head, terminal: cancelledBlock }
       case 'hanging':
-        pre = [...head, ...deltaBlocks]
-        terminal = null
-        break
+        return { pre: [...head, ...deltaBlocks], terminal: null }
       default:
-        pre = [...head, ...deltaBlocks]
-        terminal = doneBlock
+        return { pre: [...head, ...deltaBlocks], terminal: doneBlock }
     }
-    // holdDone：success 模式下先推非终态事件保持连接（供测试断言"快照含已累积文本"）。
-    const pendingTerminal = this.holdDone && terminal !== null ? terminal : null
-    const blocks =
+  }
+
+  /** 填表流事件块【阶段 6】：meta → status×4（verify/adapt/analyze/validate）→ 终态。 */
+  private analysisStreamBlocks(): { pre: string[]; terminal: string | null } {
+    const block = this.sseBlockFactory()
+    const head = [
+      block('meta', () => ({
+        request_id: 'req-stream-analysis-1',
+        task_id: 'remote-task-1',
+        analysis_version: 1,
+        provider: { provider_id: 'mock', model_id: 'easyfill-direct-mock-v1' },
+        replayed: false
+      })),
+      ...(['verify_files', 'adapt_inputs', 'analyze_output', 'validate'] as const).map((phase) =>
+        block('status', () => ({ phase, started_at: '2026-09-06T10:00:00+08:00' }))
+      )
+    ]
+    // done 携带 AnalysisResultData（snake_case 冻结契约；fields 可用例覆盖）
+    const doneBlock = block('done', () => ({
+      result: {
+        task_id: 'remote-task-1',
+        status: 'analyzed',
+        analysis_version: 1,
+        fields: this.analysisFields
+      }
+    }))
+    const errorBlock = block('error', () => ({
+      error: this.streamError ?? {
+        code: 'PROVIDER_TIMEOUT',
+        message: 'Provider 调用超时',
+        retryable: true
+      },
+      last_seq: 0
+    }))
+    const cancelledBlock = block('cancelled', () => ({ last_seq: 0 }))
+    switch (this.streamMode) {
+      case 'error':
+        return { pre: head, terminal: errorBlock }
+      case 'cancelled':
+        return { pre: head, terminal: cancelledBlock }
+      case 'hanging':
+        return { pre: head, terminal: null }
+      default:
+        return { pre: head, terminal: doneBlock }
+    }
+  }
+
+  /** 流响应组装：事件 id 单调递增；hold=true 时终态挂起等待 finishStream() 补发。 */
+  private streamResponse(
+    blocks: { pre: string[]; terminal: string | null },
+    hold: boolean,
+    init?: RequestInit
+  ): Response {
+    const encoder = new TextEncoder()
+    const { pre, terminal } = blocks
+    // hold：先推非终态事件保持连接（供测试断言"快照/presentation 中段状态"）。
+    const pendingTerminal = hold && terminal !== null ? terminal : null
+    const blockTexts =
       pendingTerminal !== null ? pre : [...pre, ...(terminal !== null ? [terminal] : [])]
 
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
-        for (const text of blocks) controller.enqueue(encoder.encode(text))
+        for (const text of blockTexts) controller.enqueue(encoder.encode(text))
         if (pendingTerminal !== null || terminal === null) {
           // 挂起流（等待 finishStream 或 hanging 模式）：客户端 abort 时以 AbortError
           // 终止，模拟真实 fetch 的中止语义（对齐 client.test.ts 的挂起流桩）。
@@ -367,7 +537,8 @@ async function setupReal(options: { dialogs?: EasyFillDialogs } = {}): Promise<R
   const sourcePath = join(userFiles, '来源.txt')
   const targetPath = join(userFiles, '目标表.xlsx')
   await writeFile(sourcePath, '来源材料正文：实习与成绩要点……', 'utf8')
-  await writeFile(targetPath, 'target-workbook-bytes', 'utf8')
+  // 填表链路的目标表必须是真实 xlsx（analyzeTask 会 readWorkbook 真实解析）
+  await writeFile(targetPath, await readFile(TARGET_FIXTURE_PATH))
   const dbPath = join(rootDir, 'easyfill.db')
   const backend = new StubBackend()
   const defaultDialogs: EasyFillDialogs = {
@@ -455,6 +626,83 @@ async function waitForTaskStatus(
     },
     { timeout: timeoutMs, interval: 10 }
   )
+}
+
+/**
+ * 建立填表草稿并完成目标表（真实 xlsx）与来源选择【阶段 6 步骤 11】：
+ * 对话框脚本第 1 次选目标表、其后选来源（路径经可变夹具桥接，setupReal 返回后填充）。
+ */
+async function setupFormFillWorkspace(): Promise<RealWorkspace & { taskId: string }> {
+  let openCount = 0
+  const fixture = { targetPath: '', sourcePath: '' }
+  const scripted: EasyFillDialogs = {
+    showOpenDialog: async () => {
+      openCount += 1
+      return {
+        canceled: false,
+        filePaths: openCount === 1 ? [fixture.targetPath] : [fixture.sourcePath]
+      }
+    },
+    showSaveDialog: async () => ({ canceled: true })
+  }
+  const workspace = await setupReal({ dialogs: scripted })
+  fixture.targetPath = workspace.targetPath
+  fixture.sourcePath = workspace.sourcePath
+  const draft = workspace.service.createTaskDraft({ taskType: 'form_fill', name: 'real 填表任务' })
+  await workspace.service.setTargetFile(draft.taskId)
+  await workspace.service.addSourceFiles(draft.taskId)
+  return { ...workspace, taskId: draft.taskId }
+}
+
+/** 场景1夹具的黄金 Form Schema（真实模块构建，供请求体与决策 field_id 对齐断言）。 */
+async function goldenFormSchema(): Promise<{
+  fields: Array<{ id: string; label: string }>
+}> {
+  const workbook = await readWorkbook(await readFile(TARGET_FIXTURE_PATH), '目标表.xlsx')
+  return buildFormSchema('golden-expect', workbook)
+}
+
+/** 经第二连接统计五表行数（决策/候选/来源/表单字段，按任务聚合跨版本全量）。 */
+function countDecisionTables(
+  dbPath: string,
+  taskId: string
+): { decisions: number; candidates: number; references: number; formFields: number } {
+  const db = openDatabase(dbPath)
+  try {
+    const count = (sql: string): number => (db.prepare(sql).get(taskId) as { c: number }).c
+    return {
+      decisions: count(
+        `SELECT COUNT(*) AS c FROM field_decision fd
+         JOIN analysis_version av ON av.id = fd.analysis_version_id
+         WHERE av.task_id = ?`
+      ),
+      candidates: count(
+        `SELECT COUNT(*) AS c FROM field_candidate fc
+         JOIN field_decision fd ON fd.id = fc.decision_id
+         JOIN analysis_version av ON av.id = fd.analysis_version_id
+         WHERE av.task_id = ?`
+      ),
+      references: count(
+        // 来源引用经 decision 直连或 candidate 间接关联两形态（表级 CHECK 二选一），
+        // 以 COALESCE 归一到所属决策的分析版本再按任务聚合。
+        `SELECT COUNT(*) AS c FROM source_reference sr
+         LEFT JOIN field_decision direct ON direct.id = sr.decision_id
+         LEFT JOIN field_candidate fc ON fc.id = sr.candidate_id
+         LEFT JOIN field_decision viaCandidate ON viaCandidate.id = fc.decision_id
+         JOIN analysis_version av
+           ON av.id = COALESCE(direct.analysis_version_id, viaCandidate.analysis_version_id)
+         WHERE av.task_id = ?`
+      ),
+      formFields: count(
+        `SELECT COUNT(*) AS c FROM form_field ff
+         JOIN form_schema fs ON fs.id = ff.form_schema_id
+         JOIN analysis_version av ON av.id = fs.analysis_version_id
+         WHERE av.task_id = ?`
+      )
+    }
+  } finally {
+    closeDatabase(db)
+  }
 }
 
 describe('real 模式：注册登录分派', () => {
@@ -841,35 +1089,358 @@ describe('real 模式：生成任务全链路', () => {
   })
 })
 
-describe('real 模式：填表任务保持 Mock', () => {
-  it('填表全链路走本地 Mock 引擎，除登录外零任务域后端请求', async () => {
-    // 对话框脚本：第一次选目标表，第二次选来源（填表链路需要目标表）。
-    // 对话框在文件动作时才被调用（惰性），故路径经可变夹具桥接：setupReal 返回后填充。
-    let openCount = 0
-    const fixture = { sourcePath: '', targetPath: '' }
-    const scripted: EasyFillDialogs = {
-      showOpenDialog: async () => {
-        openCount += 1
-        return {
-          canceled: false,
-          filePaths: openCount === 1 ? [fixture.targetPath] : [fixture.sourcePath]
+describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
+  it('prepare：createTask form_fill（无提示词不上送 prompt 键）+ 上传清单目标表在前含全部来源', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    const prepared = await service.prepareTaskFiles(taskId)
+
+    // createTask 请求体：task_type=form_fill；填表提示词选填（缺省不上送键）
+    const createBody = JSON.parse(
+      String(backend.callsWith('POST', '/api/tasks')[0]?.body)
+    ) as Record<string, unknown>
+    expect(createBody).toMatchObject({ client_task_id: taskId, task_type: 'form_fill' })
+    expect('prompt' in createBody).toBe(false)
+    expect(createBody['file_set_hash']).toBe(
+      computeFileSetHash([prepared.targetFile!, ...(prepared.sourceFiles ?? [])])
+    )
+    // 上传清单：目标表在前 + 来源（analyze 阶段以 file_name 引用整批）
+    const uploadBody = backend.callsWith('POST', '/api/tasks/remote-task-1/files')[0]?.body
+    expect(uploadBody).toBeInstanceOf(FormData)
+    const uploaded = (uploadBody as FormData).getAll('files') as File[]
+    expect(uploaded.map((file) => file.name)).toEqual(['目标表.xlsx', '来源.txt'])
+    // 产出与 mock 口径对齐：draft + progress 24 + prepare-files completed
+    expect(prepared).toMatchObject({ status: 'draft', progress: 24 })
+    expect(prepared.steps.find((step) => step.id === 'prepare-files')).toMatchObject({
+      status: 'completed'
+    })
+  })
+
+  it('prepare 失败（上传 FILE_UNREADABLE 点名目标表）：元凶标记 + 步骤定位 prepare-files，重试恢复', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.uploadError = {
+      code: 'FILE_UNREADABLE',
+      message: '目标文件无法读取：文件可能已损坏或已加密',
+      status: 400,
+      details: { file_name: '目标表.xlsx' }
+    }
+    await expect(service.prepareTaskFiles(taskId)).rejects.toMatchObject({
+      code: 'TASK_FILE_READ_FAILED',
+      retryable: true
+    })
+    const failed = service.getTask(taskId)
+    expect(failed.status).toBe('failed')
+    expect(failed.steps.find((step) => step.id === 'prepare-files')).toMatchObject({
+      status: 'failed'
+    })
+    // 元凶标记：目标表红字点名，来源保持 pending 等待重试
+    expect(failed.targetFile).toMatchObject({ status: 'failed' })
+    expect(failed.sourceFiles?.[0]).toMatchObject({ status: 'pending' })
+
+    // 同输入重试：幂等 createTask + 整批重传后走通
+    backend.uploadError = null
+    const retried = service.retryTask(taskId)
+    expect(retried.status).toBe('draft')
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+  })
+
+  it('analyze：触发前真实读取目标表构建 Form Schema 随请求提交；202 受理即回 analyzing 快照', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    await service.prepareTaskFiles(taskId)
+    const golden = await goldenFormSchema()
+    backend.analysisFields = [
+      confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)
+    ]
+
+    const triggered = await service.analyzeTask(taskId)
+    // 触发返回快照即回：analyzing 态（progress 56、direct-analysis running，镜像 mock started）
+    expect(triggered).toMatchObject({ status: 'analyzing', progress: 56 })
+    expect(triggered.steps.find((step) => step.id === 'direct-analysis')).toMatchObject({
+      status: 'running'
+    })
+    // analyze 请求体：客户端构建的 Form Schema（snake_case 声明）+ 目标表 + 来源声明
+    const analyzeBody = JSON.parse(
+      String(backend.callsWith('POST', '/api/tasks/remote-task-1/analyze')[0]?.body)
+    ) as {
+      form_schema: { workbook_name: string; schema_version: string; fields: Array<{ id: string }> }
+      target_file_name: string
+      sources: Array<{ source_id: string; file_name: string }>
+      output_schema_version: string
+      prompt?: string
+    }
+    expect(analyzeBody.form_schema).toMatchObject({
+      workbook_name: '目标表.xlsx',
+      schema_version: 'form-schema-v1'
+    })
+    expect(analyzeBody.form_schema.fields).toHaveLength(golden.fields.length)
+    expect(analyzeBody.form_schema.fields[0]).toMatchObject({ id: golden.fields[0]!.id })
+    expect(analyzeBody.target_file_name).toBe('目标表.xlsx')
+    expect(analyzeBody.sources).toEqual([{ source_id: 'source-1', file_name: '来源.txt' }])
+    expect(analyzeBody.output_schema_version).toBe('analysis-output-v1')
+    expect(analyzeBody.prompt).toBeUndefined()
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+  })
+
+  it('触发失败（POST /analyze 失败信封）：analyzeTask 拒绝并落 failed 定位 direct-analysis，无 SSE 订阅', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.analyzeError = {
+      code: 'FORM_SCHEMA_INVALID',
+      message: 'Form Schema 声明与上传文件不一致',
+      status: 400,
+      retryable: false
+    }
+    await service.prepareTaskFiles(taskId)
+    await expect(service.analyzeTask(taskId)).rejects.toMatchObject({
+      code: 'FORM_SCHEMA_INVALID',
+      retryable: false
+    })
+    const failed = service.getTask(taskId)
+    expect(failed.status).toBe('failed')
+    expect(failed.steps.find((step) => step.id === 'direct-analysis')).toMatchObject({
+      status: 'failed'
+    })
+    // 受理失败：不建立 SSE 订阅
+    expect(backend.callsWith('GET', '/api/tasks/remote-task-1/events')).toHaveLength(0)
+  })
+
+  it('done 决策写五表：field_decision/field_candidate/source_reference/form_field 行数与载荷，awaiting_confirmation', async () => {
+    const { service, backend, dbPath, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    backend.analysisFields = [
+      confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label),
+      inferredServerDecision(golden.fields[1]!.id, golden.fields[1]!.label)
+    ]
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_user_input')
+
+    // 五表行数：2 决策（1 Confirmed + 1 Inferred）；候选 2 + 来源引用 3
+    // （Confirmed 候选来源 1 + 直接来源 1 + Inferred 候选来源 1）；表单字段 = 夹具全量识别
+    expect(countDecisionTables(dbPath, taskId)).toEqual({
+      decisions: 2,
+      candidates: 2,
+      references: 3,
+      formFields: golden.fields.length
+    })
+    // 聚合读回：决策载荷含来源定位（location 五形态之一 sheet/range）与 requiresReview
+    const task = service.getTask(taskId)
+    expect(task.formSchema?.fields).toHaveLength(golden.fields.length)
+    const confirmed = task.decisions.find((decision) => decision.status === 'Confirmed')
+    expect(confirmed).toMatchObject({
+      fieldId: golden.fields[0]!.id,
+      proposedValue: '张明远',
+      requiresReview: false
+    })
+    expect(confirmed?.candidates[0]?.sources[0]).toMatchObject({
+      sourceId: 'source-1',
+      fileName: '来源.txt',
+      location: { sheet: '个人信息', range: 'B4:B8' },
+      excerpt: '姓名：张明远'
+    })
+    expect(task.decisions.find((decision) => decision.status === 'Inferred')).toMatchObject({
+      requiresReview: true
+    })
+    expect(task.steps.find((step) => step.id === 'human-review')).toMatchObject({
+      status: 'running'
+    })
+  })
+
+  it('done 决策全部无需复核：状态推进 awaiting_confirmation（与 awaiting_user_input 分叉）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    backend.analysisFields = [
+      confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)
+    ]
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+    expect(service.getTask(taskId)).toMatchObject({ status: 'awaiting_confirmation', progress: 82 })
+  })
+
+  it('status 事件推进 presentation：validate 到达后 progress 76、validate-output running（done 挂起中段断言）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.analysisHoldDone = true
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    // 四个 status 事件送达但 done 挂起：presentation 推进到 validate-output running
+    await vi.waitFor(
+      () => {
+        if (service.getTask(taskId).progress !== 76) {
+          throw new Error(`progress 尚未推进（当前 ${service.getTask(taskId).progress}）`)
         }
       },
-      showSaveDialog: async () => ({ canceled: true })
+      { timeout: 2_000, interval: 10 }
+    )
+    const mid = service.getTask(taskId)
+    expect(mid.status).toBe('analyzing')
+    expect(mid.steps.find((step) => step.id === 'validate-output')).toMatchObject({
+      status: 'running'
+    })
+    expect(mid.steps.find((step) => step.id === 'direct-analysis')).toMatchObject({
+      status: 'completed'
+    })
+    // 补发 done：终态对账 awaiting_confirmation
+    backend.finishStream()
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+  })
+
+  it('流内 error 事件：failed 落库，错误码经映射保留，步骤定位 direct-analysis', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.streamMode = 'error'
+    backend.streamError = {
+      code: 'PROVIDER_TIMEOUT',
+      message: 'Provider 调用超时',
+      retryable: true
     }
-    const { service, backend, sourcePath, targetPath } = await setupReal({ dialogs: scripted })
-    fixture.sourcePath = sourcePath
-    fixture.targetPath = targetPath
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'failed')
+    const failed = service.getTask(taskId)
+    expect(failed.error).toMatchObject({ code: 'PROVIDER_TIMEOUT', retryable: true })
+    expect(failed.steps.find((step) => step.id === 'direct-analysis')).toMatchObject({
+      status: 'failed'
+    })
+    expect(failed.decisions).toHaveLength(0)
+  })
 
-    const draft = service.createTaskDraft({ taskType: 'form_fill', name: 'real 填表任务' })
-    await service.setTargetFile(draft.taskId)
-    await service.addSourceFiles(draft.taskId)
-    await service.prepareTaskFiles(draft.taskId)
-    const analyzed = service.analyzeTask(draft.taskId)
+  it('流内 cancelled 事件：cancelled 终态（无半成品决策）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.streamMode = 'cancelled'
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'cancelled')
+    const cancelled = service.getTask(taskId)
+    expect(cancelled.error).toMatchObject({ code: 'TASK_CANCELLED', retryable: true })
+    expect(cancelled.decisions).toHaveLength(0)
+  })
 
-    // Mock 决策与 Form Schema（本地引擎），除登录外零任务域后端调用
-    expect(analyzed.decisions.length).toBeGreaterThan(0)
-    expect(analyzed.formSchema).toBeDefined()
-    expect(backend.calls.map((call) => call.path)).toEqual(['/api/auth/login'])
+  it('重新执行核验：分析失败 → 重试改提示词 → 新指纹 createTask → 新版本完整重跑', async () => {
+    const { service, backend, dbPath, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    // 第一轮：流内失败（failed 可重试，零半成品决策）
+    backend.streamMode = 'error'
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'failed')
+    expect(countDecisionTables(dbPath, taskId).decisions).toBe(0)
+
+    // 重新执行链路【与生成路径同一语义】：retry 回 draft → 改提示词（本地版本 +1）
+    // → prepare 以新指纹幂等 createTask（服务端 restart_version 对应）→ 完整重跑
+    backend.streamMode = 'success'
+    service.retryTask(taskId)
+    const rerun = service.updateTaskPrompt(taskId, '重点核对证件与联系方式')
+    expect(rerun.analysisVersion).toBe(4)
+    await service.prepareTaskFiles(taskId)
+    backend.analysisFields = [
+      confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)
+    ]
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+
+    // 两次 createTask 的提示词指纹不同：第一次无 prompt 键（填表选填），第二次带新原文
+    const prompts = backend
+      .callsWith('POST', '/api/tasks')
+      .map((call) => (JSON.parse(String(call.body)) as { prompt?: string }).prompt)
+    expect(prompts).toEqual([undefined, '重点核对证件与联系方式'])
+    // 新版本决策落五表（旧失败版本零决策，无残留）
+    const task = service.getTask(taskId)
+    expect(task).toMatchObject({ status: 'awaiting_confirmation', analysisVersion: 4 })
+    expect(task.decisions[0]).toMatchObject({ fieldId: golden.fields[0]!.id })
+    expect(countDecisionTables(dbPath, taskId).decisions).toBe(1)
+  })
+
+  it('恢复对账：事件流致命失败（404）+ 远端 analyzed（GET analysis_result）→ 补写决策而非误报失败', async () => {
+    const { service, backend, dbPath, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    backend.eventsFatal = true
+    // GET 状态恢复通道：analyzed + 决策快照（done 事件窗口期丢失的兜底形态）
+    backend.analysisStatusResult = {
+      fields: [confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)]
+    }
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    // 泵体致命失败 → 对账发现远端已完成 → 补写决策推进审核态
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+    expect(service.getTask(taskId).decisions).toHaveLength(1)
+    expect(countDecisionTables(dbPath, taskId).decisions).toBe(1)
+    // 对账确实消费了 GET 状态通道
+    expect(backend.callsWith('GET', '/api/tasks/remote-task-1').length).toBeGreaterThan(0)
+  })
+
+  it('恢复对账失败兜底：远端未完成时按失败映射落库（不静默断流）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.eventsFatal = true
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'failed')
+    expect(service.getTask(taskId).error).toMatchObject({ code: 'TASK_NOT_FOUND' })
+  })
+
+  it('本地取消优先不复活：取消后事件流失败且远端 analyzed，终态保持 cancelled 且零决策', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    // 事件流门：resolve 前 /events 不返回（确定性制造"取消发生在失败到达前"的时序）
+    let releaseEvents: () => void = () => undefined
+    backend.eventsGate = new Promise<void>((resolve) => {
+      releaseEvents = resolve
+    })
+    backend.analysisStatusResult = {
+      fields: [confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)]
+    }
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    // 订阅已建立（请求被门挂起）→ 本地取消（终态落库 + 泵中止）
+    await vi.waitFor(
+      () => {
+        if (backend.callsWith('GET', '/api/tasks/remote-task-1/events').length === 0) {
+          throw new Error('SSE 订阅尚未建立')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    const cancelled = service.cancelTask(taskId)
+    expect(cancelled.status).toBe('cancelled')
+    // 放行事件流：404 致命失败触发对账，但本地已终态（cancelled 优先，不复活）
+    backend.eventsFatal = true
+    releaseEvents()
+    await vi.waitFor(
+      () => {
+        if (backend.eventsResponded === 0) throw new Error('事件流尚未返回')
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(service.getTask(taskId)).toMatchObject({ status: 'cancelled' })
+    expect(service.getTask(taskId).decisions).toHaveLength(0)
+  })
+
+  it('审核确认诚实过渡：submitReview 冻结 final_value；confirm 抛 WRITE_PENDING_PHASE7 且状态停留 awaiting_confirmation', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    backend.analysisFields = [inferredServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)]
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_user_input')
+
+    // 风险处理交互正常生效：人工补值冻结本地 final_value（field_decision 五表）
+    const fieldId = golden.fields[0]!.id
+    const reviewed = service.submitReview(taskId, {
+      decisions: [{ fieldId, action: 'manual_input', value: '人工核定的值' }]
+    })
+    expect(reviewed).toMatchObject({ status: 'awaiting_confirmation' })
+    expect(reviewed.decisions[0]).toMatchObject({ finalValue: '人工核定的值', userModified: true })
+
+    // 确认动作：显式提示阶段 7 接入（不伪造写入成功、不静默无反应）
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
+      code: 'WRITE_PENDING_PHASE7',
+      retryable: false
+    })
+    // 任务停留在 awaiting_confirmation；final_value 已冻结不回退
+    const after = service.getTask(taskId)
+    expect(after.status).toBe('awaiting_confirmation')
+    expect(after.decisions[0]).toMatchObject({ finalValue: '人工核定的值' })
+    // real 模式不登记任何输出产物（写入属阶段 7）
+    expect(after.artifacts ?? []).toHaveLength(0)
   })
 })

@@ -30,6 +30,12 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 // - PROVIDER_TIMEOUT / AUTH_REQUIRED / TASK_INVALID_STATE / TASK_NOT_FOUND / FORBIDDEN /
 //   INVALID_REQUEST / REQUEST_FAILED / INTERNAL_ERROR 与传输层 BACKEND_* 直传不映射。
 
+// 阶段 6 步骤 11 登记（real 模式填表审核确认的诚实过渡，使用点在 easyfill-service
+// confirmTask 的 form_fill+real 分支，页面消费方为 task-review）：
+// - WRITE_PENDING_PHASE7：Excel 写入属阶段 7，本次确认不执行写入、不伪造成功；
+//   信息型错误（retryable=false），本地 final_value 冻结已由 submitReview 落库，
+//   任务停留在 awaiting_confirmation；mock 模式既有写入演示链路不产生该码。
+
 // 创建可结构化克隆的纯错误对象，禁止把 Error 实例或供应商原始响应跨 IPC 返回。
 export function createEasyFillError(
   code: string,

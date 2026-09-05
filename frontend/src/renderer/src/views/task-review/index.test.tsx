@@ -271,4 +271,28 @@ describe('填写审核 SourceReference 工作台', () => {
     await user.click(await screen.findByRole('button', { name: '返回修改风险字段' }))
     expect(await screen.findByText('风险字段页')).toBeInTheDocument()
   })
+
+  it('real 模式诚实过渡：确认返回 WRITE_PENDING_PHASE7 时呈现阶段 7 信息提示且不离开审核页', async () => {
+    // 阶段 6 步骤 11：real 模式填表确认不执行 Excel 写入（阶段 7 接入）——
+    // 页面以信息提示呈现而非红色错误面板，也不导航去结果页（任务停留在审核态）。
+    apiMocks.tasks.confirm.mockRejectedValue({
+      code: 'WRITE_PENDING_PHASE7',
+      message: 'Excel 写入将在阶段 7 接入：审核结果已在本地冻结，任务保留在最终审核状态',
+      retryable: false
+    })
+    const user = userEvent.setup()
+    renderReviewView()
+
+    const confirmButton = await screen.findByRole('button', { name: '确认并生成结果' })
+    await user.click(screen.getByRole('checkbox', { name: /我确认 备注 等 1 个选填字段保持为空/ }))
+    await user.click(confirmButton)
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledWith('task-review')
+
+    // 过渡信息提示出现（信息态通知条），页面保留在审核工作台
+    expect(await screen.findByText('Excel 写入将在阶段 7 接入')).toBeInTheDocument()
+    expect(screen.getByText(/审核结果已在本地冻结，任务保留在最终审核状态/)).toBeInTheDocument()
+    expect(screen.queryByText('填写结果页')).not.toBeInTheDocument()
+    // 不进红色错误面板（错误面板会渲染"错误码："前缀）
+    expect(screen.queryByText(/^错误码：/)).not.toBeInTheDocument()
+  })
 })
