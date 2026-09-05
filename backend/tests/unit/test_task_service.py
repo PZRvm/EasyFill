@@ -1,4 +1,4 @@
-"""task_service 单元测试：创建幂等、文件暂存、容量流转、生成编排与守卫。
+"""task_service 单元测试：创建幂等、文件暂存、生成编排与守卫（容量复核已移除）。
 
 不依赖 Flask 应用上下文：service 依赖全部显式注入（每用例独立 MySQL schema
 的会话工厂、TaskFileStore 指向 tmp_path、FakeGenerationRunner）；ProviderRuntime
@@ -7,21 +7,26 @@
 安全断言约定（计划步骤 4 验收）：
 - 提示词原文不出现在任何表行（remote_task 全列扫描负向断言）；
 - 暂存磁盘目录只含 <task_id>/<序号>.bin，不出现用户文件名与路径成分；
-- 全链路后模型元数据表集合仍为 7 张 MVP 表（零结构变更守卫）。
+- 全链路后模型元数据表集合仍为 7 张 MVP 表（零结构变更守卫）；
+- 【R4】trigger_generation 声明侧走轻量适配（include_multimodal=False）：
+  带图 docx / 纯扫描 pdf 任务仍 completed，声明产物 file_name/content_hash
+  与原始字节一致、embedded_images 恒空（多模态产物由权威侧唯一生成）。
 """
 
 import hashlib
+import io
 import json
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from docx import Document
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.tasks.service import task_service as svc
 from src.api.tasks.service.task_service import (
-    CapacityCapability,
     GenerationContext,
     GenerationOutput,
     ProviderRuntime,
@@ -31,7 +36,6 @@ from src.api.tasks.service.task_service import (
     hash_prompt,
 )
 from src.errors import (
-    CODE_CONTEXT_CAPACITY_EXCEEDED,
     CODE_FILE_UNREADABLE,
     CODE_FILE_UNSUPPORTED,
     CODE_FORBIDDEN,
@@ -69,10 +73,16 @@ class FakeGenerationRunner:
         self._bad_meta = bad_meta
         self.contexts: list[GenerationContext] = []
         self.adapted_names: list[list[str]] = []
+        # 声明侧产物的守卫字段（content_hash）与多模态形态（embedded_images
+        # 计数）——R4 轻量声明用例的消费面，其余用例不读取
+        self.adapted_hashes: list[list[str]] = []
+        self.adapted_image_counts: list[list[int]] = []
 
     def run(self, context: GenerationContext, adapted_files) -> GenerationOutput:
         self.contexts.append(context)
         self.adapted_names.append([file.file_name for file in adapted_files])
+        self.adapted_hashes.append([file.content_hash for file in adapted_files])
+        self.adapted_image_counts.append([len(file.embedded_images) for file in adapted_files])
         if self._fail_with is not None:
             raise self._fail_with
         meta = build_artifact_meta(self._markdown)
@@ -85,6 +95,35 @@ class FakeGenerationRunner:
 def _txt(name: str, text: str) -> tuple[str, str, bytes]:
     """构造 text/plain 上传三元组 (file_name, mime, bytes)。"""
     return (name, "text/plain", text.encode("utf-8"))
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    """生成 8x8 纯色 PNG（确定性、无元数据；与 test_adaptation 夹具同口径）。"""
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), color=color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _docx_with_image() -> tuple[str, str, bytes]:
+    """构造带 png 嵌入图的 docx 上传三元组（触发声明侧跳过嵌入图提取的形态）。"""
+    document = Document()
+    document.add_paragraph("带图材料正文")
+    document.add_picture(io.BytesIO(_png_bytes((255, 0, 0))))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return (
+        "带图文档.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer.getvalue(),
+    )
+
+
+def _scanned_pdf() -> tuple[str, str, bytes]:
+    """构造单页纯扫描 PDF 上传三元组（无文字层，触发声明侧跳过页渲染的形态）。"""
+    page = Image.new("RGB", (320, 240), color=(60, 100, 150))
+    buffer = io.BytesIO()
+    page.save(buffer, format="PDF")
+    return ("扫描件.pdf", "application/pdf", buffer.getvalue())
 
 
 @pytest.fixture
@@ -436,7 +475,6 @@ class TestUploadFiles:
         strict = ProviderRuntime(
             binding=runtime.binding,
             capabilities=runtime.capabilities.model_copy(update={"max_files_per_request": 2}),
-            capacity=runtime.capacity,
         )
 
         with pytest.raises(EasyFillError) as exc_info:
@@ -460,7 +498,6 @@ class TestUploadFiles:
         strict = ProviderRuntime(
             binding=runtime.binding,
             capabilities=runtime.capabilities.model_copy(update={"max_file_bytes": 8}),
-            capacity=runtime.capacity,
         )
 
         with pytest.raises(EasyFillError) as exc_info:
@@ -516,100 +553,17 @@ class TestUploadFiles:
         assert exc_info.value.code == CODE_TASK_INVALID_STATE
         assert exc_info.value.status_code == 409
 
-    def test_reupload_from_capacity_checked_allowed(self, service, runtime):
-        # 容量失败后调整材料的恢复路径：capacity_checked → files_received
+    def test_reupload_from_files_received_allowed(self, service, runtime):
+        # 调整材料后整批重传：files_received → files_received（自环，容量复核已移除）
         user_id = _user(service)
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "内容")], runtime=runtime)
-        service.check_capacity(user_id, task_id, runtime=runtime)
 
         payload = service.upload_files(
             user_id, task_id, uploads=[_txt("a.txt", "替换后的较短内容")], runtime=runtime
         )
 
         assert payload["status"] == "files_received"
-
-
-# ============================================================================
-# 容量复核
-# ============================================================================
-
-
-class TestCheckCapacity:
-    def test_capacity_pass_transitions_and_returns_budget(self, service, runtime):
-        user_id = _user(service)
-        task_id = _created(service, user_id, runtime=runtime)["task_id"]
-        service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "内容")], runtime=runtime)
-
-        budget = service.check_capacity(user_id, task_id, runtime=runtime)
-
-        assert budget["passed"] is True
-        assert budget["file_count"] == 1
-        assert budget["files"][0]["file_name"] == "a.txt"
-        status = service.get_status(user_id, task_id)
-        assert status["status"] == "capacity_checked"
-        assert status["error_code"] is None
-
-    def test_capacity_exceeded_stops_at_failed_capacity_state(self, service, runtime):
-        user_id = _user(service)
-        task_id = _created(service, user_id, runtime=runtime)["task_id"]
-        service.upload_files(
-            user_id, task_id, uploads=[_txt("big.txt", "很长" * 400)], runtime=runtime
-        )
-        # 能力收紧到必然超限：上限 10 / 预留输出 4 / 余量 2
-        tiny = ProviderRuntime(
-            binding=runtime.binding,
-            capabilities=runtime.capabilities,
-            capacity=CapacityCapability(max_context=10, max_output=4, safety_margin=2),
-        )
-
-        with pytest.raises(EasyFillError) as exc_info:
-            service.check_capacity(user_id, task_id, runtime=tiny)
-
-        error = exc_info.value
-        assert error.code == CODE_CONTEXT_CAPACITY_EXCEEDED
-        assert error.status_code == 422
-        assert error.retryable is False
-        # 422 details 全部为数字键（不含文件名与正文）
-        assert set(error.details) == {
-            "file_count",
-            "total_input_tokens",
-            "reserved_output_tokens",
-            "safety_margin_tokens",
-            "total_required_tokens",
-            "context_limit_tokens",
-            "remaining_tokens",
-            "exceeded_tokens",
-        }
-        assert all(isinstance(value, int) for value in error.details.values())
-        # 任务停 capacity_checked 失败态，错误码落库
-        status = service.get_status(user_id, task_id)
-        assert status["status"] == "capacity_checked"
-        assert status["error_code"] == CODE_CONTEXT_CAPACITY_EXCEEDED
-
-    def test_capacity_from_created_rejected_by_state_machine(self, service, runtime):
-        user_id = _user(service)
-        task_id = _created(service, user_id, runtime=runtime)["task_id"]
-
-        with pytest.raises(EasyFillError) as exc_info:
-            service.check_capacity(user_id, task_id, runtime=runtime)
-
-        assert exc_info.value.code == CODE_TASK_INVALID_STATE
-
-    def test_adapt_failure_keeps_files_received(self, service, runtime):
-        # 纯空白文本：MIME 合法但适配产出为空 → FILE_UNREADABLE，状态不动
-        user_id = _user(service)
-        task_id = _created(service, user_id, runtime=runtime)["task_id"]
-        service.upload_files(
-            user_id, task_id, uploads=[("blank.txt", "text/plain", b"   \n\t ")], runtime=runtime
-        )
-
-        with pytest.raises(EasyFillError) as exc_info:
-            service.check_capacity(user_id, task_id, runtime=runtime)
-
-        assert exc_info.value.code == CODE_FILE_UNREADABLE
-        assert exc_info.value.details == {"file_name": "blank.txt"}
-        assert service.get_status(user_id, task_id)["status"] == "files_received"
 
 
 # ============================================================================
@@ -620,10 +574,9 @@ class TestCheckCapacity:
 class TestTriggerGeneration:
     @staticmethod
     def _prepared(service: TaskService, runtime: ProviderRuntime, user_id: str) -> str:
-        """生成前置链路：创建 → 上传 → 容量通过，返回任务 ID（供跨类复用）。"""
+        """生成前置链路：创建 → 上传（容量复核已移除），返回任务 ID（供跨类复用）。"""
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "材料内容")], runtime=runtime)
-        service.check_capacity(user_id, task_id, runtime=runtime)
         return task_id
 
     def test_generate_happy_path_returns_markdown(self, session_factory, file_store, runtime):
@@ -664,7 +617,6 @@ class TestTriggerGeneration:
             runtime=runtime,
         )["task_id"]
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "内容")], runtime=runtime)
-        service.check_capacity(user_id, task_id, runtime=runtime)
 
         with pytest.raises(EasyFillError) as exc_info:
             service.trigger_generation(user_id, task_id, prompt="任意提示词", request_id="r")
@@ -695,36 +647,75 @@ class TestTriggerGeneration:
         assert error.code == CODE_INVALID_REQUEST
         assert error.details == {"reason": "prompt_mismatch"}
 
-    def test_generate_before_capacity_rejected_by_state_machine(self, service, runtime):
+    def test_generate_before_upload_rejected_by_state_machine(self, service, runtime):
+        # 容量复核已移除：上传完成即可生成；未上传（created）直接生成仍被状态机拒绝
         user_id = _user(service)
+        task_id = _created(service, user_id, runtime=runtime)["task_id"]
+
+        with pytest.raises(EasyFillError) as exc_info:
+            service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+
+        assert exc_info.value.code == CODE_TASK_INVALID_STATE
+
+    def test_generate_from_files_received_allowed(self, session_factory, file_store, runtime):
+        # 上传完成 → 直接生成（无容量复核中转），主链新口径的回归锚点
+        user_id = _create_user(session_factory)
+        runner = FakeGenerationRunner()
+        service = TaskService(session_factory, file_store=file_store, runner=runner)
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(user_id, task_id, uploads=[_txt("a.txt", "内容")], runtime=runtime)
 
-        with pytest.raises(EasyFillError) as exc_info:
-            service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+        payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        assert exc_info.value.code == CODE_TASK_INVALID_STATE
+        assert payload["status"] == "completed"
 
-    def test_generate_blocked_after_capacity_failure(self, service, runtime):
+    def test_generate_blank_file_adapt_failure_marks_failed(self, service, runtime):
+        # 纯空白文本：MIME 合法、上传通过，生成时适配产出为空 → FILE_UNREADABLE，
+        # 任务转 failed（恢复路径：调整材料/提示词后按新指纹重新创建）
         user_id = _user(service)
         task_id = _created(service, user_id, runtime=runtime)["task_id"]
         service.upload_files(
-            user_id, task_id, uploads=[_txt("big.txt", "很长" * 400)], runtime=runtime
+            user_id, task_id, uploads=[("blank.txt", "text/plain", b"   \n\t ")], runtime=runtime
         )
-        tiny = ProviderRuntime(
-            binding=runtime.binding,
-            capabilities=runtime.capabilities,
-            capacity=CapacityCapability(max_context=10, max_output=4, safety_margin=2),
-        )
-        with pytest.raises(EasyFillError):
-            service.check_capacity(user_id, task_id, runtime=tiny)
 
-        # 容量失败态：模型调用前阻断（状态机 + error_code 双重守卫）
         with pytest.raises(EasyFillError) as exc_info:
             service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
 
-        assert exc_info.value.code == CODE_TASK_INVALID_STATE
-        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == CODE_FILE_UNREADABLE
+        assert exc_info.value.details == {"file_name": "blank.txt"}
+        assert service.get_status(user_id, task_id)["status"] == "failed"
+
+    def test_generate_multimodal_sources_complete_with_lightweight_declaration(
+        self, session_factory, file_store, runtime
+    ):
+        """【R4 声明侧轻量适配】带图 docx + 纯扫描 pdf：任务仍 completed，
+        runner 收到的声明产物 file_name/content_hash 与原始字节指纹逐一一致
+        （工作流一致性守卫只消费这两个字段，口径不漂移），embedded_images 恒
+        空——页渲染与嵌入图提取由权威侧唯一执行，声明侧不再双跑。"""
+        user_id = _create_user(session_factory)
+        runner = FakeGenerationRunner()
+        service = TaskService(session_factory, file_store=file_store, runner=runner)
+        task_id = _created(service, user_id, runtime=runtime)["task_id"]
+        docx_upload = _docx_with_image()
+        pdf_upload = _scanned_pdf()
+        service.upload_files(user_id, task_id, uploads=[docx_upload, pdf_upload], runtime=runtime)
+
+        payload = service.trigger_generation(user_id, task_id, prompt=PROMPT, request_id="r")
+
+        # 成功路径不回归：轻量声明侧不改变 trigger_generation 的 completed 行为
+        # （纯扫描件在默认 Mock 执行器链路本就以合成文本 completed）
+        assert payload["status"] == "completed"
+        assert service.get_status(user_id, task_id)["status"] == "completed"
+        # 声明产物与权威侧守卫口径一致：文件名（含顺序）与原始字节指纹
+        assert runner.adapted_names == [[docx_upload[0], pdf_upload[0]]]
+        assert runner.adapted_hashes == [
+            [
+                hashlib.sha256(docx_upload[2]).hexdigest(),
+                hashlib.sha256(pdf_upload[2]).hexdigest(),
+            ]
+        ]
+        # 声明侧零多模态产物（轻量模式生效的端到端证据）
+        assert runner.adapted_image_counts == [[0, 0]]
 
     def test_runner_failure_marks_task_failed(self, session_factory, file_store, runtime):
         user_id = _create_user(session_factory)

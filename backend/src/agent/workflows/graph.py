@@ -20,7 +20,7 @@
   由集成测试守卫）。
 
 依赖方向：本模块只读复用冻结契约方（task_service 的协议类型与公共常量、
-capacity_service、adaptation、providers、persistence 仓储），不反向修改。
+adaptation、providers、persistence 仓储），不反向修改（capacity_service 已移除）。
 """
 
 import logging
@@ -38,14 +38,12 @@ from src.agent.providers.registry import ProviderRegistry
 from src.agent.workflows.nodes.adapt_source_files import build_adapt_source_files_node
 from src.agent.workflows.nodes.generate_output import build_generate_output_node
 from src.agent.workflows.nodes.validate_model_output import build_validate_model_output_node
-from src.agent.workflows.nodes.verify_context_budget import build_verify_context_budget_node
 from src.agent.workflows.nodes.verify_task_files import build_verify_task_files_node
 from src.agent.workflows.state import (
     GENERATION_NODE_ORDER,
     NODE_ADAPT_SOURCE_FILES,
     NODE_GENERATE_OUTPUT,
     NODE_VALIDATE_MODEL_OUTPUT,
-    NODE_VERIFY_CONTEXT_BUDGET,
     NODE_VERIFY_TASK_FILES,
     GenerationState,
     WorkflowRunContext,
@@ -114,7 +112,10 @@ def _wrap_with_cancel_guard(
         _raise_if_cancelled(ctx)
         updates = node_fn(state) or {}
         for key, value in updates.items():
-            if key in ("prompt", "markdown"):
+            if key in ("prompt", "markdown", "adapted_files"):
+                # adapted_files 含嵌入图片字节【2026-09 多模态批次】：与提示词
+                # 原文同一安全口径，禁入 captured（检查点摘要的潜在来源）；
+                # 摘要只需 file_count，由 source_files（仅元数据）承载。
                 continue
             ctx.captured[key] = value
         return {**updates, "current_node": name}
@@ -123,15 +124,15 @@ def _wrap_with_cancel_guard(
 
 
 def build_generation_graph(ctx: WorkflowRunContext):
-    """按冻结执行序组装生成分支五节点顺序图（每次 run 以闭包构建）。
+    """按冻结执行序组装生成分支四节点顺序图（每次 run 以闭包构建）。
 
     只使用 StateGraph + 顺序边：节点间无条件路由、无并行、无子图；取消
-    协作经守卫包装器实现，而非 LangGraph 中断点。
+    协作经守卫包装器实现，而非 LangGraph 中断点。容量精算节点已按产品
+    决策移除（2026-09），适配完成后直接进入模型调用。
     """
     node_builders = {
         NODE_VERIFY_TASK_FILES: build_verify_task_files_node,
         NODE_ADAPT_SOURCE_FILES: build_adapt_source_files_node,
-        NODE_VERIFY_CONTEXT_BUDGET: build_verify_context_budget_node,
         NODE_GENERATE_OUTPUT: build_generate_output_node,
         NODE_VALIDATE_MODEL_OUTPUT: build_validate_model_output_node,
     }
@@ -156,7 +157,6 @@ def build_initial_state(context: GenerationContext) -> GenerationState:
         request_id=context.request_id,
         source_files=[],
         adapted_files=[],
-        budget=None,
         markdown="",
         artifact_meta=None,
         error=None,
@@ -326,14 +326,12 @@ def _request_summary(
     数据来源是守卫包装器的 captured（prompt 与 markdown 正文已在写入
     captured 时被显式排除），这里再做一次白名单提取——双层防线。
     """
-    budget = ctx.captured.get("budget") or {}
     artifact = ctx.captured.get("artifact_meta") or {}
     source_files = ctx.captured.get("source_files") or ()
     summary: dict[str, Any] = {
         "request_id": ctx.context.request_id,
         "node": ctx.current_node,
         "file_count": len(source_files),
-        "total_input_tokens": budget.get("total_input_tokens"),
         "artifact_content_hash": artifact.get("content_hash"),
         "artifact_character_count": artifact.get("character_count"),
         "error_code": error_code,

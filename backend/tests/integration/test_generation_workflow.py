@@ -1,22 +1,20 @@
-"""生成工作流集成测试（阶段 5 步骤 8）：LangGraph runner 的全链路与四类失败注入。
+"""生成工作流集成测试（阶段 5 步骤 8）：LangGraph runner 的全链路与三类失败注入。
 
-覆盖（对应计划步骤 8 验收）：
-- Mock Provider 全链路经 LangGraph runner：创建→上传→容量→生成→completed，
+覆盖（容量精算节点已按产品决策移除，2026-09，四节点顺序图）：
+- Mock Provider 全链路经 LangGraph runner：创建→上传→生成→completed，
   产物与元数据一致、workflow_checkpoint 落 completed 终态；
-- 四种失败注入各自在正确节点阻断（检查点 workflow_state 的 failed@<node>
+- 三种失败注入各自在正确节点阻断（检查点 workflow_state 的 failed@<node>
   是节点定位的权威证据），并断言 remote_task 状态与 error_code：
-  ① 文件级适配失败（损坏字节文件，直接驱动 runner）→ adapt_source_files；
-  ② 容量超限（容量复核后替换为大输入再生成）→ verify_context_budget；
-  ③ Provider 超时（Mock 文件名标记）→ generate_output；
-  ④ 非法输出（Mock 子类注入空/超长产物）→ validate_model_output；
+  ① 文件级适配失败（损坏字节文件）→ adapt_source_files；
+  ② Provider 超时（Mock 文件名标记）→ generate_output；
+  ③ 非法输出（Mock 子类注入空/超长产物）→ validate_model_output；
 - 协作取消：生成进行中取消 → 工作流在节点边界中止，任务保持 cancelled
   终态（不被 failed 覆盖），Provider 取消面完成 request_id 登记（清理登记）；
 - 检查点安全负向断言：全部 JSON 列不含提示词原文、不含 Markdown 正文、
   不含来源文件名，字段集合为恢复必需白名单。
 
-说明：①②经 HTTP 正常顺序不可达（服务层在 capacity-check 有更早的同类
-闸口），故 ① 直接驱动 runner 断言工作流节点、② 经"容量复核后输入漂移"
-的整批替换走完整 HTTP 链；两者均以检查点 failed@<node> 锁定阻断位置。
+说明：①损坏文件经 HTTP 上传闸口不可达（上传只做 MIME/字节校验），故构造
+上传好材料后暂存被损坏字节替换的场景，直接以协议调用 runner 断言节点定位。
 """
 
 import hashlib
@@ -56,9 +54,6 @@ CLIENT_TASK_ID = "0b1b2c3d-1111-4222-8333-444455556666"
 # 确定性高熵垃圾字节（与 test_adaptation 的损坏容器夹具同源）
 CORRUPT_BYTES = hashlib.sha256(b"easyfill-corrupt-fixture").digest() * 2
 PDF_MIME = "application/pdf"
-
-# 超限大输入：约 10.4 万字符（2.6 万 token）> Mock 输入预算（32000-8192-1024）
-BIG_TEXT = "容量超限测试材料" * 13000
 
 # 检查点 JSON 列读取列集（与 workflow_checkpoint 表列一一对应）
 _CHECKPOINT_COLUMNS = (
@@ -173,7 +168,7 @@ def _prepare_task(
     file_name: str = "材料.txt",
     file_text: str = "奖学金申请材料内容",
 ) -> dict:
-    """生成前置链路：创建（带提示词）→ 上传一份文本 → 容量通过；返回创建载荷。"""
+    """生成前置链路：创建（带提示词）→ 上传一份文本（容量复核已移除）；返回创建载荷。"""
     created = _create_generate_task(client, token_value)
     upload = _upload(
         client,
@@ -182,10 +177,6 @@ def _prepare_task(
         [(file_name, "text/plain", file_text.encode("utf-8"))],
     )
     assert upload.status_code == 200, upload.get_json()
-    capacity = client.post(
-        f"/api/tasks/{created['task_id']}/capacity-check", headers=_auth(token_value)
-    )
-    assert capacity.status_code == 200, capacity.get_json()
     return created
 
 
@@ -300,19 +291,139 @@ class TestFullChainThroughLangGraph:
         assert summary["request_id"].startswith("req_")
         assert summary["node"] == "validate_model_output"
         assert summary["file_count"] == 1
-        assert summary["total_input_tokens"] > 0
         assert summary["artifact_character_count"] == len(data["markdown"])
-        # 摘要白名单：不得出现白名单之外的键
+        # 摘要白名单：不得出现白名单之外的键（容量 token 摘要已随容量节点移除）
         assert set(summary) <= {
             "request_id",
             "node",
             "file_count",
-            "total_input_tokens",
             "artifact_content_hash",
             "artifact_character_count",
             "error_code",
             "exception_type",
         }
+
+    def test_embedded_image_docx_chain_and_checkpoint_no_base64(self, client, token, workflow_app):
+        """嵌入图安全收口【2026-09 多模态批次】：带图 docx 全链路 completed，且
+        workflow_checkpoint 全部 JSON 列不含 data:image / base64 片段——嵌入图片
+        字节只允许进入 Provider 请求栈，与提示词原文同一安全口径。
+
+        断言有效性自证：先经 adapt_source_file 证明测试输入确实携带嵌入图
+        （占位符 + embedded_images 非空），避免"输入没图导致空转绿"。
+        """
+        from io import BytesIO
+
+        from docx import Document
+        from docx.shared import Inches
+        from PIL import Image
+
+        # 内存生成 png 并嵌入 docx（与 unit 夹具同口径，零仓库外依赖）
+        buffer = BytesIO()
+        Image.new("RGB", (32, 32), color=(200, 30, 30)).save(buffer, format="PNG")
+        buffer.seek(0)
+        doc = Document()
+        doc.add_paragraph("嵌入图安全验证正文：简历项目经历。")
+        doc.add_picture(buffer, width=Inches(1))
+        doc.add_paragraph("图片之后的第二段正文。")
+        docx_io = BytesIO()
+        doc.save(docx_io)
+        docx_bytes = docx_io.getvalue()
+
+        # 自证：适配后占位符就位且 embedded_images 携带字节
+        adapted_probe = adapt_source_file(
+            "嵌入图文档.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            docx_bytes,
+        )
+        assert "#image1.png" in adapted_probe.text or "未附上" in adapted_probe.text
+        assert len(adapted_probe.embedded_images) == 1
+        assert adapted_probe.embedded_images[0].mime_type == "image/png"
+
+        # 全链路：创建 → 上传 → 生成 completed（Mock Provider，走真实 LangGraph）
+        created = _create_generate_task(client, token)
+        task_id = created["task_id"]
+        upload = _upload(
+            client,
+            token,
+            task_id,
+            [
+                (
+                    "嵌入图文档.docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    docx_bytes,
+                )
+            ],
+        )
+        assert upload.status_code == 200, upload.get_json()
+
+        response = client.post(
+            f"/api/tasks/{task_id}/generate",
+            json={"prompt": PROMPT},
+            headers=_auth(token),
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["data"]["status"] == "completed"
+
+        # 负向断言：检查点全部 JSON 列不含图片数据痕迹
+        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_URL"])
+        assert "data:image" not in raw
+        assert ";base64," not in raw
+        assert "image1.png" not in raw
+
+    def test_scanned_pdf_full_chain_and_checkpoint_no_renders(self, client, token, workflow_app):
+        """扫描 PDF 行为变更【2026-09 第二批次】：纯扫描件不再 FILE_UNREADABLE
+        阻断——页级渲染页图进上下文，全链路 completed；渲染页 PNG 不进
+        workflow_checkpoint 任何 JSON 列（与嵌入图同一安全口径）。
+
+        断言有效性自证：先经 adapt_source_file 证明夹具确实无文字层且产出页图，
+        避免"夹具意外有文字层导致空转绿"。
+        """
+        from io import BytesIO
+
+        from PIL import Image
+
+        # PIL 多图 PDF（纯图像无文字层）＝扫描件形态夹具
+        pages = []
+        for color in [(180, 40, 40), (40, 80, 180)]:
+            buf = BytesIO()
+            Image.new("RGB", (320, 450), color=color).save(buf, format="PDF")
+            pages.append(buf.getvalue())
+        merged = BytesIO()
+        Image.new("RGB", (320, 450), color=(180, 40, 40)).save(
+            merged,
+            format="PDF",
+            save_all=True,
+            append_images=[Image.new("RGB", (320, 450), color=(40, 80, 180))],
+        )
+        pdf_bytes = merged.getvalue()
+
+        # 自证：无文字层 + 页图产出（不抛 FILE_UNREADABLE + embedded_images 非空）
+        from src.agent.adaptation.markitdown_adapter import adapt_source_file
+
+        adapted_probe = adapt_source_file("扫描证书.pdf", "application/pdf", pdf_bytes)
+        assert "扫描件，无文字层" in adapted_probe.text
+        assert "#第1页.png" in adapted_probe.text
+        assert len(adapted_probe.embedded_images) == 2
+
+        # 全链路：创建 → 上传 → 生成 completed（Mock Provider 回显来源清单）
+        created = _create_generate_task(client, token)
+        task_id = created["task_id"]
+        upload = _upload(client, token, task_id, [("扫描证书.pdf", "application/pdf", pdf_bytes)])
+        assert upload.status_code == 200, upload.get_json()
+
+        response = client.post(
+            f"/api/tasks/{task_id}/generate",
+            json={"prompt": PROMPT},
+            headers=_auth(token),
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["data"]["status"] == "completed"
+
+        # 负向：检查点全部 JSON 列不含渲染页痕迹（base64/媒体名）
+        raw = _raw_checkpoint_text(workflow_app.config["DATABASE_URL"])
+        assert "data:image" not in raw
+        assert ";base64," not in raw
+        assert "第1页.png" not in raw
 
     def test_checkpoints_store_no_prompt_or_markdown(self, client, token, workflow_app):
         """负向断言：检查点 JSON 列不含提示词原文、产物正文与来源文件名。"""
@@ -340,7 +451,7 @@ class TestFullChainThroughLangGraph:
 
 
 # ============================================================================
-# 场景 2：四类失败注入（各自在正确节点阻断）
+# 场景 2：三类失败注入（各自在正确节点阻断）
 # ============================================================================
 
 
@@ -348,10 +459,10 @@ class TestFailureInjections:
     def test_adapt_failure_blocks_at_adapt_node(self, client, token, workflow_app):
         """①损坏字节文件：直接驱动 runner，在 adapt 节点整批失败。
 
-        经 HTTP 正常顺序不可达（capacity-check 有更早的适配闸口），故此处
-        构造 capacity_checked 后暂存被损坏字节替换的场景，直接以协议调用
-        runner，断言 FILE_UNREADABLE 与 failed@adapt_source_files 检查点；
-        runner 不改写任务状态（状态流转归服务层），任务保持 capacity_checked。
+        损坏文件经 HTTP 上传闸口不可达（上传只做 MIME/字节校验，适配在生成
+        阶段执行），故构造上传好材料后暂存被损坏字节替换的场景，直接以协议
+        调用 runner，断言 FILE_UNREADABLE 与 failed@adapt_source_files 检查点；
+        runner 不改写任务状态（状态流转归服务层），任务保持 files_received。
         """
         created = _prepare_task(client, token)
         task_id = created["task_id"]
@@ -379,56 +490,27 @@ class TestFailureInjections:
         assert [row["version"] for row in rows] == [1, 2]
         # 任务状态不被 runner 改写（runner 契约：只抛错，流转归服务层）
         status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
-        assert status["status"] == "capacity_checked"
+        assert status["status"] == "files_received"
 
-    def test_corrupt_upload_is_blocked_at_capacity_endpoint(self, client, token):
-        """①'服务层更早闸口（对照）：损坏文件上传后 capacity-check 即 400。"""
+    def test_corrupt_upload_is_blocked_at_generate(self, client, token):
+        """①'服务层闸口（对照）：损坏文件上传通过，生成时适配失败转 failed。"""
         created = _create_generate_task(client, token)
         upload = _upload(client, token, created["task_id"], [("bad.pdf", PDF_MIME, CORRUPT_BYTES)])
         assert upload.status_code == 200
 
-        capacity = client.post(
-            f"/api/tasks/{created['task_id']}/capacity-check", headers=_auth(token)
+        response = client.post(
+            f"/api/tasks/{created['task_id']}/generate",
+            json={"prompt": PROMPT},
+            headers=_auth(token),
         )
 
-        assert capacity.status_code == 400
-        assert capacity.get_json()["error"]["code"] == "FILE_UNREADABLE"
+        assert response.status_code == 400
+        assert response.get_json()["error"]["code"] == "FILE_UNREADABLE"
         status = client.get(f"/api/tasks/{created['task_id']}", headers=_auth(token)).get_json()[
             "data"
         ]
-        assert status["status"] == "files_received"
-        assert status["error_code"] is None
-
-    def test_capacity_exceeded_blocks_at_budget_node(self, client, token, workflow_app):
-        """②容量超限：容量复核通过后输入漂移为大材料，生成时在 budget 节点阻断。
-
-        构造方式：小材料通过 capacity-check → 暂存整批替换为大文本 → POST
-        generate（状态机与 error_code 守卫均通过）→ 工作流 verify_context_
-        budget 节点基于适配后实际内容精算并 422 阻断——骨架 §6"所有文件
-        校验通过前不得调用模型"的防御性复核。
-        """
-        created = _prepare_task(client, token)
-        task_id = created["task_id"]
-        get_task_file_store().store(task_id, [("big.txt", "text/plain", BIG_TEXT.encode("utf-8"))])
-
-        response = client.post(
-            f"/api/tasks/{task_id}/generate", json={"prompt": PROMPT}, headers=_auth(token)
-        )
-
-        assert response.status_code == 422
-        error = response.get_json()["error"]
-        assert error["code"] == "CONTEXT_CAPACITY_EXCEEDED"
-        assert error["retryable"] is False
-        assert error["details"]["exceeded_tokens"] > 0
-        # 任务转 failed 并登记错误码；阻断节点为 budget 节点
-        status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
         assert status["status"] == "failed"
-        assert status["error_code"] == "CONTEXT_CAPACITY_EXCEEDED"
-        rows = _checkpoint_rows(workflow_app.config["DATABASE_URL"])
-        assert [row["workflow_state"] for row in rows] == ["failed@verify_context_budget"]
-        assert json.loads(rows[0]["request_summary_json"])["error_code"] == (
-            "CONTEXT_CAPACITY_EXCEEDED"
-        )
+        assert status["error_code"] == "FILE_UNREADABLE"
 
     def test_provider_timeout_blocks_at_generate_node(self, client, token, workflow_app):
         """③Provider 超时（Mock 文件名标记）：在唯一模型调用节点阻断。"""

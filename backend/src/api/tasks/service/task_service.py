@@ -1,4 +1,4 @@
-"""任务模块业务编排：状态机、任务文件暂存、生成执行器协议与六端点编排。
+"""任务模块业务编排：状态机、任务文件暂存、生成执行器协议与五端点编排。
 
 分层与安全约定（backend-structure §4 / 计划 §2.3 数据原则）：
 - 本模块不 import Flask：请求态（数据库工厂、能力快照、request_id）全部由
@@ -12,7 +12,10 @@
   TASK_INVALID_STATE，方向校验与单测在此冻结；
 - 生成执行经注入的 ``GenerationRunner`` 协议：本波次默认包装 Mock Provider
   的确定性生成（输出自明"Mock 演示口径"，不冒充真实模型），步骤 8 以
-  LangGraph 工作流实现替换注入；产物 Markdown 只经响应返回，服务端不留档。
+  LangGraph 工作流实现替换注入；产物 Markdown 只经响应返回，服务端不留档；
+- 容量精算（capacity-check 端点）已按产品决策移除（2026-09：1M 上下文
+  模型下容量门禁不再有意义，图片类材料也无法估算），files_received 后
+  直接进入 generate。
 """
 
 import hashlib
@@ -40,13 +43,8 @@ from src.agent.providers.registry import ProviderBinding
 from src.api.provider.service import load_active_status
 from src.api.tasks.schema.generation import GenerationArtifactMeta
 from src.api.tasks.schema.task_io import TASK_TYPE_GENERATE
-from src.api.tasks.service.capacity_service import (
-    CAPACITY_EXCEEDED_MESSAGE,
-    build_capacity_budget,
-)
 from src.config import BACKEND_ROOT
 from src.errors import (
-    CODE_CONTEXT_CAPACITY_EXCEEDED,
     CODE_FILE_UNREADABLE,
     CODE_FILE_UNSUPPORTED,
     CODE_FORBIDDEN,
@@ -75,7 +73,6 @@ FILE_SIZE_EXCEEDED_MESSAGE = "来源文件大小超出单文件上限"
 EMPTY_FILE_MESSAGE = "来源文件无法读取：文件为空"
 GENERATION_OUTPUT_INVALID_MESSAGE = "生成产物为空或元数据不一致"
 GENERATE_FOR_FORM_FILL_MESSAGE = "生成端点只服务生成任务（task_type=generate）"
-GENERATE_AFTER_ERROR_MESSAGE = "任务存在未恢复的错误，请重新上传并复核容量后再生成"
 
 
 # ============================================================================
@@ -85,7 +82,6 @@ GENERATE_AFTER_ERROR_MESSAGE = "任务存在未恢复的错误，请重新上传
 # 状态值域（remote_task.status 列；初始 created，终态 completed/failed/cancelled）
 STATUS_CREATED = "created"
 STATUS_FILES_RECEIVED = "files_received"
-STATUS_CAPACITY_CHECKED = "capacity_checked"
 STATUS_GENERATING = "generating"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
@@ -95,7 +91,6 @@ TASK_STATUSES: frozenset[str] = frozenset(
     {
         STATUS_CREATED,
         STATUS_FILES_RECEIVED,
-        STATUS_CAPACITY_CHECKED,
         STATUS_GENERATING,
         STATUS_COMPLETED,
         STATUS_FAILED,
@@ -104,21 +99,16 @@ TASK_STATUSES: frozenset[str] = frozenset(
 )
 
 # 转移表（方向冻结）：
-# - 主链：created → files_received → capacity_checked → generating → completed/failed；
-# - files_received 与 capacity_checked → files_received：允许整批重传（客户端
-#   调整材料后重试的自环/回退边；capacity 失败停在 capacity_checked 失败态后，
-#   唯一前进方式就是重传再复核）；
+# - 主链：created → files_received → generating → completed/failed（容量复核
+#   已按产品决策移除，2026-09：上传完成即允许直接生成）；
+# - files_received → files_received：允许整批重传（客户端调整材料后重试的
+#   自环边）；
 # - completed 为纯终态（取消/任何前进均拒绝）；failed 仅允许取消（重跑经创建
 #   端点的"指纹变化 → 新 Analysis Version"路径，不走状态机回退）；
 # - cancelled 终态：重复取消幂等成功（不经转移表，由 ensure_cancel_transition 处理）。
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_CREATED: frozenset({STATUS_FILES_RECEIVED, STATUS_CANCELLED}),
-    STATUS_FILES_RECEIVED: frozenset(
-        {STATUS_CAPACITY_CHECKED, STATUS_FILES_RECEIVED, STATUS_CANCELLED}
-    ),
-    STATUS_CAPACITY_CHECKED: frozenset(
-        {STATUS_GENERATING, STATUS_FILES_RECEIVED, STATUS_CANCELLED}
-    ),
+    STATUS_FILES_RECEIVED: frozenset({STATUS_GENERATING, STATUS_FILES_RECEIVED, STATUS_CANCELLED}),
     STATUS_GENERATING: frozenset({STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED}),
     STATUS_COMPLETED: frozenset(),
     STATUS_FAILED: frozenset({STATUS_CANCELLED}),
@@ -189,37 +179,13 @@ def _normalized_prompt(prompt: str | None) -> str:
 # Provider 运行时快照：Binding 固定 + 能力声明（无激活配置时 Mock 兜底）
 # ============================================================================
 
-# 安全余量推导：ProviderCapabilities（骨架 §7）尚无原生 safety_margin 声明位，
-# 取 max_output 的 1/8（向下取整）作为确定性保守余量；能力声明扩展出原生
-# 字段后改由声明值直接覆盖。
-_SAFETY_MARGIN_DIVISOR = 8
-
-
-@dataclass(frozen=True)
-class CapacityCapability:
-    """容量精算消费的能力三字段（满足 capacity_service.ProviderCapabilityLike）。"""
-
-    max_context: int
-    max_output: int
-    safety_margin: int
-
 
 @dataclass(frozen=True)
 class ProviderRuntime:
-    """一次任务操作所需的 Provider 快照：固定 Binding + 能力声明 + 精算能力。"""
+    """一次任务操作所需的 Provider 快照：固定 Binding + 能力声明。"""
 
     binding: ProviderBinding
     capabilities: ProviderCapabilities
-    capacity: CapacityCapability
-
-
-def _capacity_capability_from(capabilities: ProviderCapabilities) -> CapacityCapability:
-    """由能力声明构造精算三字段（safety_margin 按 1/8 max_output 推导）。"""
-    return CapacityCapability(
-        max_context=capabilities.max_context,
-        max_output=capabilities.max_output,
-        safety_margin=capabilities.max_output // _SAFETY_MARGIN_DIVISOR,
-    )
 
 
 def resolve_provider_runtime(database_url: str | None) -> ProviderRuntime:
@@ -228,7 +194,7 @@ def resolve_provider_runtime(database_url: str | None) -> ProviderRuntime:
     兜底口径（计划冻结）：无激活配置、或激活行能力未定稿（max_context/
     max_output 非正，如 School 占位被激活）时，统一回退 Mock Provider——
     Mock 输出自明"演示口径"，不会冒充真实后端；Binding 与能力同源取自
-    同一描述符，保证创建时固定的四元组与校验/精算能力一致。
+    同一描述符，保证创建时固定的四元组与校验能力一致。
     """
     status = load_active_status(database_url)
     # 能力定稿判定与 ProviderDescriptor.is_capability_finalized（providers/base.py）
@@ -261,11 +227,7 @@ def resolve_provider_runtime(database_url: str | None) -> ProviderRuntime:
             adapter_version=descriptor.adapter_version,
             capability_version=descriptor.capability_version,
         )
-    return ProviderRuntime(
-        binding=binding,
-        capabilities=capabilities,
-        capacity=_capacity_capability_from(capabilities),
-    )
+    return ProviderRuntime(binding=binding, capabilities=capabilities)
 
 
 # ============================================================================
@@ -666,51 +628,13 @@ def validate_upload_batch(
             )
 
 
-@dataclass(frozen=True)
-class _CapacityAdaptedFile:
-    """适配产物 → 容量精算消费面的桥接值对象。
-
-    波次 3 并行交付的接口口径差异：步骤 5 的 ``AdaptedFile`` 字段名为
-    ``text``，而步骤 6 冻结的 capacity_service ``AdaptedFileLike`` 协议消费
-    ``adapted_text``——两文件本波次均禁改，故在此做一次零语义变化的字段
-    映射（生成执行器仍消费原始 AdaptedFile，容量精算消费本视图）。
-    """
-
-    file_name: str
-    adapted_text: str
-    content_hash: str
-
-
-def _to_capacity_view(adapted: AdaptedFile) -> _CapacityAdaptedFile:
-    """把适配产物映射为容量精算协议视图（字段一一对应，无内容改写）。"""
-    return _CapacityAdaptedFile(
-        file_name=adapted.file_name,
-        adapted_text=adapted.text,
-        content_hash=adapted.content_hash,
-    )
-
-
-def _capacity_exceeded_details(budget: Any) -> dict[str, int]:
-    """构造容量超限 422 的预算摘要：全部数字键，与 capacity_service 明细同形。"""
-    return {
-        "file_count": budget.file_count,
-        "total_input_tokens": budget.total_input_tokens,
-        "reserved_output_tokens": budget.reserved_output_tokens,
-        "safety_margin_tokens": budget.safety_margin_tokens,
-        "total_required_tokens": budget.total_required_tokens,
-        "context_limit_tokens": budget.context_limit_tokens,
-        "remaining_tokens": budget.remaining_tokens,
-        "exceeded_tokens": -budget.remaining_tokens,
-    }
-
-
 # ============================================================================
-# TaskService：六端点业务编排
+# TaskService：五端点业务编排
 # ============================================================================
 
 
 class TaskService:
-    """任务模块编排服务：创建/上传/容量/生成/状态/取消，全部经状态机推进。
+    """任务模块编排服务：创建/上传/生成/状态/取消，全部经状态机推进。
 
     依赖注入（可脱离 Flask 单测）：
     - session_factory：持久层会话工厂（router 从应用配置解析）；
@@ -811,7 +735,7 @@ class TaskService:
     ) -> dict[str, Any]:
         """整批原子接收来源文件：全部校验通过才暂存并流转 files_received。
 
-        允许从 created / files_received / capacity_checked 重传（调整材料重试）；
+        允许从 created / files_received 重传（调整材料重试）；
         终态与 generating 拒绝（状态机 409）。任一文件校验失败整批拒绝，
         任务状态与暂存内容保持不变。
         """
@@ -836,46 +760,6 @@ class TaskService:
             ],
         }
 
-    # ---- 容量复核 -----------------------------------------------------------
-
-    def check_capacity(
-        self, user_id: str, task_id: str, *, runtime: ProviderRuntime
-    ) -> dict[str, Any]:
-        """容量精算：逐文件即时适配（产物不持久化）→ 预算明细 + 状态流转。
-
-        - 通过：files_received → capacity_checked（清除历史错误码），返回
-          CapacityBudget 明细（200）；
-        - 超限：任务停在 capacity_checked 失败态（error_code=CONTEXT_CAPACITY_
-          EXCEEDED 落库）并抛 422（details 为纯数字预算摘要）——模型调用前
-          阻断，generate 会被状态机与 error_code 守卫双重拒绝；
-        - 适配失败（FILE_*）与无法精算（CONTEXT_CHECK_FAILED）原样透传，
-          任务留在 files_received（重传可恢复），不落错误码。
-        """
-        task = self._owned_task(task_id, user_id)
-        ensure_transition(task.status, STATUS_CAPACITY_CHECKED)
-
-        adapted = self._adapt_stored_files(task_id)
-        # 精算消费协议视图（AdaptedFileLike.adapted_text）；产物本身不持久化
-        budget = build_capacity_budget(
-            adapted_files=[_to_capacity_view(item) for item in adapted],
-            capabilities=runtime.capacity,
-        )
-        if budget.passed:
-            self._tasks.update_status(task_id, status=STATUS_CAPACITY_CHECKED, error_code=None)
-            return budget.model_dump()
-
-        # 容量失败：先落"capacity_checked 失败态"再抛错，保证状态可见可恢复
-        self._tasks.update_status(
-            task_id, status=STATUS_CAPACITY_CHECKED, error_code=CODE_CONTEXT_CAPACITY_EXCEEDED
-        )
-        raise EasyFillError(
-            CODE_CONTEXT_CAPACITY_EXCEEDED,
-            CAPACITY_EXCEEDED_MESSAGE,
-            status_code=422,
-            retryable=False,
-            details=_capacity_exceeded_details(budget),
-        )
-
     # ---- 生成触发 -----------------------------------------------------------
 
     def trigger_generation(
@@ -886,8 +770,7 @@ class TaskService:
         - 仅服务 task_type=generate（form_fill → 409，填表链路阶段 6 落地）；
         - 服务端不存提示词原文：本请求重新提交的 prompt trim 后 hash 须与
           创建时落库的 prompt_hash 一致，不一致 400（reason=prompt_mismatch）；
-        - 状态机要求 capacity_checked 且无未恢复错误码（容量失败任务在此被
-          阻断，模型调用前守卫）；
+        - 状态机要求 files_received（容量复核已移除，上传完成即可生成）；
         - 执行器抛 EasyFillError → 任务转 failed（error_code 落库）后透传；
           成功 → completed、清空暂存文件，Markdown 与产物元数据经响应返回。
         """
@@ -918,35 +801,32 @@ class TaskService:
                 retryable=False,
                 details={"reason": "prompt_mismatch"},
             )
-        if task.error_code is not None:
-            # 容量失败等未恢复错误：先重传+复核容量，不允许直接进入生成
-            raise EasyFillError(
-                CODE_TASK_INVALID_STATE,
-                GENERATE_AFTER_ERROR_MESSAGE,
-                status_code=409,
-                retryable=False,
-                details={"current_status": task.status, "error_code": task.error_code},
-            )
+        # 容量复核已移除：error_code 未恢复失败的守卫随容量失败态一并退役
+        # （failed 为终态仅可取消，非终态任务不再携带未恢复错误码）。
         ensure_transition(task.status, STATUS_GENERATING)
         self._tasks.update_status(task_id, status=STATUS_GENERATING, error_code=None)
 
-        adapted = self._adapt_stored_files(task_id)
-        context = GenerationContext(
-            task_id=task.id,
-            task_type=task.task_type,
-            analysis_version=task.analysis_version,
-            # 原文只随本上下文进入执行器请求栈，出栈即回收
-            prompt=normalized_prompt,
-            provider_binding={
-                "provider_id": task.provider_id,
-                "model_id": task.model_id,
-                "adapter_version": task.adapter_version,
-                "capability_version": task.capability_version,
-            },
-            request_id=request_id,
-        )
         runner = self._runner if self._runner is not None else build_default_generation_runner()
         try:
+            # 适配也纳入失败保护【容量复核移除后】：FILE_* 适配失败（空白/损坏
+            # 文件）会把任务转 failed 并落错误码——此前适配在容量复核阶段完成，
+            # 失败落在 files_received 可重传；复核移除后适配挪入生成，若不加
+            # 保护任务会卡死在 generating（终态不可达）。
+            adapted = self._adapt_stored_files(task_id)
+            context = GenerationContext(
+                task_id=task.id,
+                task_type=task.task_type,
+                analysis_version=task.analysis_version,
+                # 原文只随本上下文进入执行器请求栈，出栈即回收
+                prompt=normalized_prompt,
+                provider_binding={
+                    "provider_id": task.provider_id,
+                    "model_id": task.model_id,
+                    "adapter_version": task.adapter_version,
+                    "capability_version": task.capability_version,
+                },
+                request_id=request_id,
+            )
             output = runner.run(context, adapted)
             # 输出校验（最小口径）：产物非空 + 元数据与正文一致，防御执行器缺陷
             if not output.markdown.strip():
@@ -1027,7 +907,14 @@ class TaskService:
     def _adapt_stored_files(self, task_id: str) -> list[AdaptedFile]:
         """读取暂存并逐文件即时适配：产物只活在本次请求栈（步骤 8 会按版本重算）。"""
         return [
-            adapt_source_file(file.file_name, file.mime_type, file.content)
+            # 声明侧走轻量适配【R4 双重适配性能修复】：本侧产物只供工作流
+            # adapt_source_files 节点做一致性守卫（比对 file_name + content_hash，
+            # 不消费多模态产物），因此跳过 pdf 页渲染与 docx/xlsx 嵌入图提取
+            # ——多模态产物由权威侧（工作流节点默认模式）唯一生成，避免每份
+            # 扫描件约 100ms/页的渲染与 zip 级提取在两条链路上各跑一遍。
+            adapt_source_file(
+                file.file_name, file.mime_type, file.content, include_multimodal=False
+            )
             for file in self._file_store.load(task_id)
         ]
 

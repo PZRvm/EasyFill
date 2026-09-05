@@ -5,7 +5,6 @@
 - 创建：成功信封形状、generate 缺 prompt 400（reason=prompt_required）、
   请求体非法 400（固定脱敏文案，不回显提示词）、重复指纹幂等（版本不变）；
 - 上传：multipart 整批成功、MIME 不支持 400 FILE_UNSUPPORTED、空批次 400；
-- 容量：通过 200 预算明细、超限 422 且任务停 capacity_checked 失败态、
   之后 generate 被 409 阻断（模型调用前阻断）；
 - 生成：Mock 执行器注入缝（app.config["TASKS_GENERATION_RUNNER"]）成功闭环、
   缺 prompt/指纹不一致 400、form_fill 任务 409；
@@ -33,7 +32,6 @@ from src.api.tasks.service.task_service import (
 from src.app import create_app
 from src.persistence.db import create_database_engine
 from src.persistence.models import ModelBase, RemoteTask
-from src.schemas.responses import ApiResponse
 
 # 契约冻结的默认测试凭据与任务输入（仅测试夹具，非任何真实数据）
 PASSWORD = "super-secret-1"
@@ -137,33 +135,31 @@ def _upload(
 def _prepared_task(
     client: FlaskClient, token_value: str, *, file_text: str = "奖学金申请材料内容"
 ) -> str:
-    """生成前置链路：创建（带提示词）→ 上传一份文本 → 容量通过。"""
+    """生成前置链路：创建（带提示词）→ 上传一份文本（容量复核已移除）。"""
     task_id = _create_generate_task(client, token_value).get_json()["data"]["task_id"]
     response = _upload(
         client, token_value, task_id, [("材料.txt", "text/plain", file_text.encode("utf-8"))]
     )
     assert response.status_code == 200, response.get_json()
-    response = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token_value))
-    assert response.status_code == 200, response.get_json()
     return task_id
 
 
 # ============================================================================
-# 场景 1：鉴权守卫（六端点全量）
+# 场景 1：鉴权守卫（五端点全量）
 # ============================================================================
 
 
 class TestAuthGuard:
-    SIX_ENDPOINTS = [
+    # 五端点（capacity-check 已随容量复核移除，2026-09）
+    FIVE_ENDPOINTS = [
         ("POST", "/api/tasks"),
         ("POST", "/api/tasks/{id}/files"),
-        ("POST", "/api/tasks/{id}/capacity-check"),
         ("POST", "/api/tasks/{id}/generate"),
         ("GET", "/api/tasks/{id}"),
         ("POST", "/api/tasks/{id}/cancel"),
     ]
 
-    @pytest.mark.parametrize(("method", "path"), SIX_ENDPOINTS)
+    @pytest.mark.parametrize(("method", "path"), FIVE_ENDPOINTS)
     def test_without_token_returns_401(self, client, method, path):
         url = path.format(id="0b1b2c3d-0000-4000-8000-000000000001")
         response = client.open(url, method=method)
@@ -354,79 +350,20 @@ class TestUploadFilesRoute:
         assert error["code"] == "INVALID_REQUEST"
         assert error["details"] == {"reason": "files_required"}
 
-    def test_capacity_check_before_files_returns_409(self, client, token):
-        task_id = _create_generate_task(client, token).get_json()["data"]["task_id"]
-
-        response = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
-
-        assert response.status_code == 409
-        assert response.get_json()["error"]["code"] == "TASK_INVALID_STATE"
-
 
 # ============================================================================
-# 场景 4：容量复核（含超限阻断）
+# 场景 4：容量复核端点已退役（2026-09 产品决策移除容量门禁）
 # ============================================================================
 
 
-class TestCapacityCheckRoute:
-    def test_capacity_pass_returns_budget_detail(self, client, token):
+class TestCapacityCheckRouteRetired:
+    def test_capacity_check_endpoint_returns_404(self, client, token):
+        # 端点已删除：任意任务 ID 访问 capacity-check 一律 404（URL 规则未命中）
         task_id = _create_generate_task(client, token).get_json()["data"]["task_id"]
-        upload = _upload(
-            client, token, task_id, [("材料.txt", "text/plain", "申请材料内容".encode())]
-        )
-        assert upload.status_code == 200
 
         response = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
 
-        assert response.status_code == 200
-        data = response.get_json()["data"]
-        assert data["passed"] is True
-        assert data["file_count"] == 1
-        assert data["files"][0]["file_name"] == "材料.txt"
-        assert data["remaining_tokens"] >= 0
-        # 信封经共享模型复验
-        envelope = ApiResponse.model_validate(response.get_json())
-        assert envelope.error is None
-
-    def test_capacity_exceeded_returns_422_and_blocks_generate(self, client, token):
-        # 约 10 万字符（2.5 万 token）输入：超 Mock 上限 32000（输入预算 22784）
-        task_id = _create_generate_task(client, token).get_json()["data"]["task_id"]
-        big_text = "容量超限测试材料" * 13000
-        upload = _upload(client, token, task_id, [("big.txt", "text/plain", big_text.encode())])
-        assert upload.status_code == 200
-
-        response = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
-
-        assert response.status_code == 422
-        error = response.get_json()["error"]
-        assert error["code"] == "CONTEXT_CAPACITY_EXCEEDED"
-        assert error["retryable"] is False
-        assert error["details"]["exceeded_tokens"] > 0
-        # 任务停 capacity_checked 失败态
-        status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
-        assert status["status"] == "capacity_checked"
-        assert status["error_code"] == "CONTEXT_CAPACITY_EXCEEDED"
-        # 模型调用前阻断：generate 被状态机 + error_code 守卫拒绝
-        blocked = client.post(
-            f"/api/tasks/{task_id}/generate", json={"prompt": PROMPT}, headers=_auth(token)
-        )
-        assert blocked.status_code == 409
-        assert blocked.get_json()["error"]["code"] == "TASK_INVALID_STATE"
-
-    def test_capacity_recovery_via_reupload(self, client, token):
-        # 容量失败 → 重传小材料 → 复核通过 → error_code 清除
-        task_id = _create_generate_task(client, token).get_json()["data"]["task_id"]
-        big_text = "容量超限测试材料" * 13000
-        _upload(client, token, task_id, [("big.txt", "text/plain", big_text.encode())])
-        exceeded = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
-        assert exceeded.status_code == 422
-
-        _upload(client, token, task_id, [("small.txt", "text/plain", "精简材料".encode())])
-        passed = client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
-
-        assert passed.status_code == 200
-        status = client.get(f"/api/tasks/{task_id}", headers=_auth(token)).get_json()["data"]
-        assert status["error_code"] is None
+        assert response.status_code == 404
 
 
 # ============================================================================
@@ -490,7 +427,6 @@ class TestGenerateRoute:
         )
         task_id = created.get_json()["data"]["task_id"]
         _upload(client, token, task_id, [("材料.txt", "text/plain", "填表材料".encode())])
-        client.post(f"/api/tasks/{task_id}/capacity-check", headers=_auth(token))
 
         response = client.post(
             f"/api/tasks/{task_id}/generate", json={"prompt": "提示词"}, headers=_auth(token)
@@ -538,7 +474,7 @@ class TestStatusAndCancelRoutes:
         for method, path in [
             ("GET", f"/api/tasks/{task_id}"),
             ("POST", f"/api/tasks/{task_id}/cancel"),
-            ("POST", f"/api/tasks/{task_id}/capacity-check"),
+            ("POST", f"/api/tasks/{task_id}/files"),
         ]:
             response = client.open(path, method=method, headers=_auth(bob_token))
             assert response.status_code == 403

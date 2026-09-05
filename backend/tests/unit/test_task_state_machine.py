@@ -12,22 +12,19 @@ import pytest
 from src.api.tasks.service import task_service as svc
 from src.errors import CODE_TASK_INVALID_STATE, EasyFillError
 
-# 主链冻结口径：created → files_received → capacity_checked → generating → completed/failed
+# 主链冻结口径（容量复核已移除）：created → files_received → generating → completed/failed
 MAIN_CHAIN = (
     (svc.STATUS_CREATED, svc.STATUS_FILES_RECEIVED),
-    (svc.STATUS_FILES_RECEIVED, svc.STATUS_CAPACITY_CHECKED),
-    (svc.STATUS_CAPACITY_CHECKED, svc.STATUS_GENERATING),
+    (svc.STATUS_FILES_RECEIVED, svc.STATUS_GENERATING),
     (svc.STATUS_GENERATING, svc.STATUS_COMPLETED),
     (svc.STATUS_GENERATING, svc.STATUS_FAILED),
 )
 
-# 显式允许的旁路迁移：各操作态可取消 + 材料调整重传（自环/回退）
+# 显式允许的旁路迁移：各操作态可取消 + 材料调整重传（自环）
 SIDE_TRANSITIONS = (
     (svc.STATUS_CREATED, svc.STATUS_CANCELLED),
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED),
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_FILES_RECEIVED),
-    (svc.STATUS_CAPACITY_CHECKED, svc.STATUS_CANCELLED),
-    (svc.STATUS_CAPACITY_CHECKED, svc.STATUS_FILES_RECEIVED),
     (svc.STATUS_GENERATING, svc.STATUS_CANCELLED),
     (svc.STATUS_FAILED, svc.STATUS_CANCELLED),
 )
@@ -40,9 +37,6 @@ class TestTransitionTableFrozen:
         expected = {
             svc.STATUS_CREATED: frozenset({svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED}),
             svc.STATUS_FILES_RECEIVED: frozenset(
-                {svc.STATUS_CAPACITY_CHECKED, svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED}
-            ),
-            svc.STATUS_CAPACITY_CHECKED: frozenset(
                 {svc.STATUS_GENERATING, svc.STATUS_FILES_RECEIVED, svc.STATUS_CANCELLED}
             ),
             svc.STATUS_GENERATING: frozenset(
@@ -54,10 +48,10 @@ class TestTransitionTableFrozen:
         }
         assert svc.ALLOWED_TRANSITIONS == expected
 
-    def test_status_domain_has_seven_values(self):
-        # 状态值域恰为 7 态（阶段 5 状态机子集），与转移表键完全一致
+    def test_status_domain_has_six_values(self):
+        # 状态值域恰为 6 态（容量复核态已移除），与转移表键完全一致
         assert svc.TASK_STATUSES == frozenset(svc.ALLOWED_TRANSITIONS)
-        assert len(svc.TASK_STATUSES) == 7
+        assert len(svc.TASK_STATUSES) == 6
 
     @pytest.mark.parametrize(("current", "target"), MAIN_CHAIN + SIDE_TRANSITIONS)
     def test_allowed_edges_pass(self, current: str, target: str):
@@ -97,7 +91,7 @@ class TestIllegalTransitionError:
         }
 
     def test_created_cannot_jump_to_generating(self):
-        # 跳级前进（未上传文件/未容量复核）同样非法
+        # 跳级前进（未上传文件）同样非法
         assert svc.can_transition(svc.STATUS_CREATED, svc.STATUS_GENERATING) is False
         with pytest.raises(EasyFillError):
             svc.ensure_transition(svc.STATUS_CREATED, svc.STATUS_GENERATING)
@@ -125,7 +119,6 @@ class TestCancelSemantics:
         [
             svc.STATUS_CREATED,
             svc.STATUS_FILES_RECEIVED,
-            svc.STATUS_CAPACITY_CHECKED,
             svc.STATUS_GENERATING,
             svc.STATUS_FAILED,
             svc.STATUS_CANCELLED,

@@ -16,7 +16,6 @@ from pydantic import BaseModel, ValidationError
 
 from src.api.auth import require_auth
 from src.api.auth.service import session_factory_for
-from src.api.tasks.schema.budget import CapacityBudget
 from src.api.tasks.schema.generation import GenerateTriggerData, GenerationResultData
 from src.api.tasks.schema.task_io import (
     FilesUploadedData,
@@ -124,13 +123,9 @@ def upload_task_files(task_id: str):
     return _json_ok(payload)
 
 
-@tasks_blueprint.post("/tasks/<task_id>/capacity-check")
-@require_auth
-def check_task_capacity(task_id: str):
-    """容量复核：基于逐文件即时适配产物精算；超限 422 且任务停失败态。"""
-    payload = _build_task_service().check_capacity(g.user_id, task_id, runtime=_provider_runtime())
-    CapacityBudget.model_validate(payload)
-    return _json_ok(payload)
+# 容量复核端点（POST /tasks/<task_id>/capacity-check）已按产品决策移除
+# （2026-09：1M 上下文模型下容量门禁不再有意义，图片类材料也无法估算），
+# 上传完成后客户端直接调用 generate。
 
 
 @tasks_blueprint.post("/tasks/<task_id>/generate")

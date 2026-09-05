@@ -1,12 +1,11 @@
 """tasks 模块 schema 子包：模块私有请求/响应模型按文件拆分。
 
-阶段 5 已含：budget.py（容量预算明细，步骤 6）、task_io.py（创建/上传/
-状态/取消 DTO，步骤 4）、generation.py（生成触发/结果 DTO，步骤 4）；
-direct_analysis.py 等填表链路模型随阶段 6 在此追加。本 __init__ 只做
-转发导出，不承载校验逻辑。
+阶段 5 已含：task_io.py（创建/上传/状态/取消 DTO）、generation.py（生成
+触发/结果 DTO）；direct_analysis.py 等填表链路模型随阶段 6 在此追加。本
+__init__ 只做转发导出，不承载校验逻辑。容量预算明细模型（budget.py）已按
+产品决策随 capacity-check 端点一并移除（2026-09）。
 """
 
-from src.api.tasks.schema.budget import CapacityBudget, FileTokenUsage
 from src.api.tasks.schema.generation import (
     GenerateTriggerData,
     GenerationArtifactMeta,
@@ -22,8 +21,6 @@ from src.api.tasks.schema.task_io import (
 )
 
 __all__ = [
-    "CapacityBudget",
-    "FileTokenUsage",
     "FilesUploadedData",
     "GenerateTriggerData",
     "GenerationArtifactMeta",

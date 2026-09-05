@@ -38,18 +38,17 @@ if TYPE_CHECKING:
 NODE_VERIFY_TASK_FILES = "verify_task_files"
 # 节点 2：逐文件 MarkItDown 适配，任一失败整批失败
 NODE_ADAPT_SOURCE_FILES = "adapt_source_files"
-# 节点 3：基于适配后实际内容的容量精算，超限在模型调用前阻断
-NODE_VERIFY_CONTEXT_BUDGET = "verify_context_budget"
-# 节点 4：唯一模型调用节点（LLMProvider.structured_generate）
+# 节点 3：唯一模型调用节点（LLMProvider.structured_generate）
 NODE_GENERATE_OUTPUT = "generate_output"
-# 节点 5：产物校验（非空/长度/元数据一致性）
+# 节点 4：产物校验（非空/长度/元数据一致性）
 NODE_VALIDATE_MODEL_OUTPUT = "validate_model_output"
 
-# 生成分支的固定执行序（graph.py 按此拉顺序边；改动即改契约）
+# 生成分支的固定执行序（graph.py 按此拉顺序边；改动即改契约）。
+# 容量精算节点已按产品决策移除（2026-09：1M 上下文模型下容量门禁不再有意义，
+# 图片类材料也无法做容量估算），生成直接从适配进入模型调用。
 GENERATION_NODE_ORDER: tuple[str, ...] = (
     NODE_VERIFY_TASK_FILES,
     NODE_ADAPT_SOURCE_FILES,
-    NODE_VERIFY_CONTEXT_BUDGET,
     NODE_GENERATE_OUTPUT,
     NODE_VALIDATE_MODEL_OUTPUT,
 )
@@ -71,14 +70,14 @@ class SourceFileRecord:
 
 
 class GenerationState(TypedDict, total=False):
-    """LangGraph 生成工作流状态（生成分支五节点的共享黑板）。
+    """LangGraph 生成工作流状态（生成分支四节点的共享黑板）。
 
     字段语义与生命周期：
     - 输入区（runner 在 run 入口写入）：task_id / analysis_version / prompt /
       provider_binding / request_id；
     - 节点产出区（各节点返回增量，LangGraph 默认整体覆盖合并）：
-      source_files（节点 1）、adapted_files（节点 2）、budget（节点 3）、
-      markdown（节点 4）、artifact_meta（节点 5）；
+      source_files（节点 1）、adapted_files（节点 2）、markdown（节点 3）、
+      artifact_meta（节点 4）；
     - 编排区：current_node 由每个节点的守卫包装器写入（节点执行前登记，
       异常时即为失败定位节点）；error 为失败摘要（code/details 脱敏载荷，
       由 runner 在异常路径组装进检查点，成功路径保持 None）。
@@ -97,9 +96,7 @@ class GenerationState(TypedDict, total=False):
     source_files: list[SourceFileRecord]
     # 适配产物（节点 2 产出）
     adapted_files: list[AdaptedFile]
-    # 容量预算明细（节点 3 产出；CapacityBudget.model_dump 的纯数字摘要）
-    budget: dict[str, Any] | None
-    # 模型产物（节点 4 产出正文；节点 5 产出元数据）
+    # 模型产物（节点 3 产出正文；节点 4 产出元数据）
     markdown: str
     artifact_meta: dict[str, Any] | None
     # 失败摘要（脱敏；异常路径由 runner 组装）
