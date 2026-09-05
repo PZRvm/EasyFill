@@ -1,7 +1,19 @@
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
-import { generationAcceptedDataSchema } from '@shared/contracts/generation-stream'
+import {
+  analysisAcceptedDataSchema,
+  analysisResultDataSchema,
+  generationAcceptedDataSchema
+} from '@shared/contracts/generation-stream'
+import type {
+  AnalysisFieldDecision,
+  AnalysisResultData,
+  AnalysisSourceLocation,
+  AnalysisSourceReference
+} from '@shared/contracts/generation-stream'
+import { fieldDecisionSchema, formSchemaSchema } from '@shared/contracts/task'
+import type { FieldDecision, SourceLocation, SourceReference } from '@shared/contracts/task'
 import type { BackendClient } from '../services/backend-client/client'
 
 // 任务域客户端封装【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
@@ -20,6 +32,10 @@ import type { BackendClient } from '../services/backend-client/client'
 //   （extra=forbid，多余键 400）；prompt 原文服务端 trim 后只落 prompt_hash；
 // - 上传走 multipart/form-data（files 字段），由 Main 读取任务目录内受控副本字节组装；
 // - 生成请求体必须重新提交 prompt 原文（服务端不存原文，按指纹比对一致性）。
+//
+// 阶段 6 填表接入（2026-09-06）：新增 triggerAnalysis（POST /analyze 202 受理，
+// 客户端构建的 Form Schema 以 snake_case 声明整体提交）与 GET 状态可选
+// analysis_result 恢复通道（决策载荷映射为既有 FieldDecision 消费形状）。
 
 /** 远端任务类型（对齐 remote_task.task_type：填表 / 生成）。 */
 export type RemoteTaskType = 'form_fill' | 'generate'
@@ -68,6 +84,8 @@ export interface RemoteTaskStatus {
   analysisVersion: number
   errorCode: string | null
   providerBinding: RemoteProviderBinding
+  /** 阶段 6：analyzed 填表任务携带的决策快照（其余状态/生成任务缺省）。 */
+  analysisResult?: RemoteAnalysisResult
 }
 
 /**
@@ -82,6 +100,45 @@ export interface RemoteGenerationAccepted {
   /** SSE 事件流路径（如 /api/tasks/{id}/events），直接交给 openEventStream 订阅。 */
   streamPath: string
   analysisVersion: number
+}
+
+/**
+ * 客户端 Form Schema DTO（契约文件未单独导出该类型，由 Schema 推导，
+ * 与 form-schema-repository 的推导方式一致）。
+ */
+type FormSchema = z.infer<typeof formSchemaSchema>
+
+/** 触发填表分析输入（客户端字段名；发送时映射为服务端 snake_case 冻结请求体）。 */
+export interface TriggerAnalysisRequest {
+  taskId: string
+  /** 客户端构建的目标表结构快照（PRD §3.3：读取与构建属客户端，随请求整体提交）。 */
+  formSchema: FormSchema
+  /** 目标表文件名（须在本批上传中唯一匹配；服务端复核声明，不信任客户端自述）。 */
+  targetFileName: string
+  /** 来源声明（source_id 任务内稳定 ID ↔ 本批上传文件名的映射）。 */
+  sources: Array<{ sourceId: string; fileName: string }>
+  /** 填表提示词原文（选填；服务端只留指纹，触发时按指纹比对一致性）。 */
+  prompt?: string
+}
+
+/** POST /api/tasks/{id}/analyze 202 受理载荷（映射后；与 RemoteGenerationAccepted 同构）。 */
+export interface RemoteAnalysisAccepted {
+  taskId: string
+  /** 服务端冻结字面量 'analyzing'（受理即进入分析中）。 */
+  status: 'analyzing'
+  /** SSE 事件流路径（填表流不发布 delta，决策经 done 事件携带）。 */
+  streamPath: string
+  analysisVersion: number
+}
+
+/** GET /api/tasks/{id} 的可选 analysis_result（映射后）：analyzed 态的决策恢复通道。 */
+export interface RemoteAnalysisResult {
+  taskId: string
+  /** 服务端冻结字面量 'analyzed'（远程暂停终点，阶段 7 resume 消费）。 */
+  status: 'analyzed'
+  analysisVersion: number
+  /** 客户端契约形状的决策清单（shared/contracts/task 的 FieldDecision）。 */
+  fields: FieldDecision[]
 }
 
 /** 任务域 API 对外形状。 */
@@ -99,6 +156,11 @@ export interface TaskApi {
    * 正文经 streamPath 指向的 SSE 事件流推送（done 事件携带与旧同步响应同构的载荷）。
    */
   triggerGeneration(request: { taskId: string; prompt: string }): Promise<RemoteGenerationAccepted>
+  /**
+   * POST /api/tasks/{id}/analyze（阶段 6 填表接入）：提交 Form Schema 与来源声明，
+   * 202 受理即返回；决策正文经 streamPath 指向的 SSE 事件流以 done 事件推送。
+   */
+  triggerAnalysis(request: TriggerAnalysisRequest): Promise<RemoteAnalysisAccepted>
   /** GET /api/tasks/{id}：查询远端任务状态（脱敏视图，绑定四元组随载荷返回）。 */
   getTaskStatus(taskId: string): Promise<RemoteTaskStatus>
   /** POST /api/tasks/{id}/cancel：取消远端调用并触发临时文件清理。 */
@@ -110,6 +172,13 @@ export interface TaskApiOptions {
 }
 
 // ===== 服务端载荷 Schema（与 backend/src/api/tasks/schema 冻结模型逐字段对齐） =====
+
+// 阶段 6 填表分析双端冻结常量（单一事实源在后端，客户端按冻结值原样提交/复核）：
+// - 模型输出 Schema 版本：backend analysis.py ANALYSIS_OUTPUT_SCHEMA_VERSION；
+// - Form Schema 结构版本：backend FormSchemaData.schema_version 冻结值（计划 §4 裁决 8，
+//   契约 FormSchema 本身不携带版本字段，提交时由此常量注入）。
+const ANALYSIS_OUTPUT_SCHEMA_VERSION = 'analysis-output-v1'
+const FORM_SCHEMA_VERSION = 'form-schema-v1'
 
 const providerBindingDataSchema = z
   .object({
@@ -169,7 +238,10 @@ const taskStatusDataSchema = z
     file_set_hash: z.string().length(64),
     provider_binding: providerBindingDataSchema,
     created_at: z.string().min(1),
-    updated_at: z.string().min(1)
+    updated_at: z.string().min(1),
+    // 阶段 6 恢复通道：analyzed 填表任务携带决策快照（其余状态/生成任务缺省）；
+    // 复用 generation-stream 已导出的冻结 schema，不在此重复定义。
+    analysis_result: analysisResultDataSchema.optional()
   })
   .strict()
 
@@ -184,6 +256,14 @@ const taskCancelledDataSchema = z
 // 既有码的按下表归一；retryable 取客户端码的语义（与 analysis-mock-engine 的
 // RETRYABLE_ERROR_CODES 表一致，保证持久化读回的 retryable 还原口径不漂移）。
 // 映射关系已在 shared/errors.ts 注释登记。
+//
+// 阶段 6 analyze 受理层错误码处理口径（本注释为 task-api 侧登记处）：
+// - TARGET_FILE_REQUIRED / SOURCE_FILE_REQUIRED：目标表/来源声明级文件问题 →
+//   归一 TASK_FILE_READ_FAILED（retryable，与 FILE_* 同族；重试语义 = 补齐或
+//   更换文件后重新准备并整批重传，服务端 400 不可重试但客户端归一后按族语义置 true）；
+// - FORM_SCHEMA_INVALID：Form Schema/声明/版本非法——客户端本地构建产物缺陷，
+//   不入映射表直传原码（语义清晰、无需客户端既有码兜底，未命中映射表原样返回
+//   是既有行为）。
 const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: boolean }>> = {
   // 模型输出未过校验 → 客户端生成产物无效（生成步骤失败，同输入可重试）
   PROVIDER_INVALID_OUTPUT: { code: 'GENERATION_OUTPUT_INVALID', retryable: true },
@@ -191,6 +271,9 @@ const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: 
   FILE_UNSUPPORTED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   FILE_UNREADABLE: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   CONTEXT_CHECK_FAILED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
+  // analyze 受理层文件级缺失（目标表缺失/非 xlsx、来源声明不对应）→ 来源读取失败族
+  TARGET_FILE_REQUIRED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
+  SOURCE_FILE_REQUIRED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   // 会话过期：客户端历史码为 AUTH_TOKEN_EXPIRED（与服务端 TOKEN_EXPIRED 同语义）
   TOKEN_EXPIRED: { code: 'AUTH_TOKEN_EXPIRED', retryable: false }
 }
@@ -206,6 +289,72 @@ export function mapRemoteTaskError(error: unknown): EasyFillError {
   const mapping = REMOTE_ERROR_MAPPINGS[normalized.code]
   if (!mapping) return normalized
   return { ...normalized, code: mapping.code, retryable: mapping.retryable }
+}
+
+// ===== analysis_result 映射（服务端 snake_case → 客户端 FieldDecision 契约形状） =====
+// 口径：null 与 undefined 统一收敛为缺省键（客户端契约字段多为 optional 且不可空）；
+// 服务端已先经 analysisResultDataSchema（generation-stream 冻结 schema）校验。
+
+/** 来源定位映射：仅 line_start/line_end 需改名，其余键名双端一致原样保留。 */
+function mapSourceLocation(location: AnalysisSourceLocation): SourceLocation {
+  const { line_start, line_end, ...rest } = location
+  return {
+    ...rest,
+    ...(line_start !== undefined ? { lineStart: line_start } : {}),
+    ...(line_end !== undefined ? { lineEnd: line_end } : {})
+  }
+}
+
+/** 来源引用映射：source_id/file_name 改名，定位与摘录为 null/缺省时键整体省略。 */
+function mapSourceReference(ref: AnalysisSourceReference): SourceReference {
+  return {
+    sourceId: ref.source_id,
+    fileName: ref.file_name,
+    ...(ref.location != null ? { location: mapSourceLocation(ref.location) } : {}),
+    ...(ref.excerpt != null ? { excerpt: ref.excerpt } : {})
+  }
+}
+
+/**
+ * 服务端决策条目 → 客户端 FieldDecision：四状态字面量双端一致直传；映射产物
+ * 逐条经 fieldDecisionSchema 复核——坏数据整体抛出（契约边界宁拒不脏，
+ * 与既有 parse 风格一致），不产出半映射决策。
+ */
+function mapAnalysisDecision(decision: AnalysisFieldDecision): FieldDecision {
+  return fieldDecisionSchema.parse({
+    fieldId: decision.field_id,
+    label: decision.label,
+    required: decision.required,
+    status: decision.status,
+    ...(decision.proposed_value != null ? { proposedValue: decision.proposed_value } : {}),
+    ...(decision.reason != null ? { reason: decision.reason } : {}),
+    candidates: decision.candidates.map((candidate) => ({
+      value: candidate.value,
+      sources: candidate.sources.map(mapSourceReference),
+      ...(candidate.confidence != null ? { confidence: candidate.confidence } : {})
+    })),
+    ...(decision.alternatives != null
+      ? {
+          alternatives: decision.alternatives.map((alternative) => ({
+            value: alternative.value,
+            sources: alternative.sources.map(mapSourceReference)
+          }))
+        }
+      : {}),
+    ...(decision.sources != null ? { sources: decision.sources.map(mapSourceReference) } : {}),
+    userModified: decision.user_modified,
+    requiresReview: decision.requires_review
+  })
+}
+
+/** analysis_result 整体映射：task_id/analysis_version 改名，status 字面量直传。 */
+function mapAnalysisResult(result: AnalysisResultData): RemoteAnalysisResult {
+  return {
+    taskId: result.task_id,
+    status: result.status,
+    analysisVersion: result.analysis_version,
+    fields: result.fields.map(mapAnalysisDecision)
+  }
 }
 
 /** 任务 ID 与路径拼接：仅接受任务域 ID 字符形态，杜绝路径注入。 */
@@ -286,6 +435,57 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
       }
     },
 
+    async triggerAnalysis(request: TriggerAnalysisRequest): Promise<RemoteAnalysisAccepted> {
+      // 请求体冻结口径（backend AnalyzeTriggerData，extra=forbid）：客户端 Form
+      // Schema 以 snake_case 整体声明提交（契约的 taskId 不上送；schema_version
+      // 与 output_schema_version 由双端冻结常量注入，服务端原样复核一致性）；
+      // prompt 原文不落服务端任何表/日志，触发时重新提交（缺省或空串键整体省略）。
+      const data = await client.request<unknown>(taskPath(request.taskId, '/analyze'), {
+        method: 'POST',
+        body: JSON.stringify({
+          form_schema: {
+            workbook_name: request.formSchema.workbookName,
+            schema_version: FORM_SCHEMA_VERSION,
+            fields: request.formSchema.fields.map((field) => ({
+              id: field.id,
+              label: field.label,
+              ...(field.semanticType !== undefined ? { semantic_type: field.semanticType } : {}),
+              sheet: field.sheet,
+              target_range: field.targetRange,
+              data_type: field.dataType,
+              required: field.required,
+              ...(field.maxLength !== undefined ? { max_length: field.maxLength } : {}),
+              ...(field.format !== undefined ? { format: field.format } : {}),
+              ...(field.existingValue !== undefined ? { existing_value: field.existingValue } : {}),
+              generative: field.generative
+            })),
+            unrecognized_regions: request.formSchema.unrecognizedRegions.map((region) => ({
+              sheet: region.sheet,
+              range: region.range,
+              reason: region.reason
+            }))
+          },
+          target_file_name: request.targetFileName,
+          sources: request.sources.map((source) => ({
+            source_id: source.sourceId,
+            file_name: source.fileName
+          })),
+          ...(request.prompt !== undefined && request.prompt !== ''
+            ? { prompt: request.prompt }
+            : {}),
+          output_schema_version: ANALYSIS_OUTPUT_SCHEMA_VERSION
+        })
+      })
+      // 202 受理载荷复用 generation-stream 已导出的冻结 schema（不重复定义）。
+      const parsed = analysisAcceptedDataSchema.parse(data)
+      return {
+        taskId: parsed.task_id,
+        status: parsed.status,
+        streamPath: parsed.stream_path,
+        analysisVersion: parsed.analysis_version
+      }
+    },
+
     async getTaskStatus(taskId: string): Promise<RemoteTaskStatus> {
       const data = await client.request<unknown>(taskPath(taskId, ''))
       const parsed = taskStatusDataSchema.parse(data)
@@ -300,7 +500,11 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
           modelId: parsed.provider_binding.model_id,
           adapterVersion: parsed.provider_binding.adapter_version,
           capabilityVersion: parsed.provider_binding.capability_version
-        }
+        },
+        // 阶段 6 恢复通道：仅 analyzed 填表任务携带决策快照，缺省时键整体省略。
+        ...(parsed.analysis_result !== undefined
+          ? { analysisResult: mapAnalysisResult(parsed.analysis_result) }
+          : {})
       }
     },
 

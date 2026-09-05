@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEasyFillError } from '@shared/errors'
-import { createTaskApi, mapRemoteTaskError } from './task-api'
+import { createTaskApi, mapRemoteTaskError, type TriggerAnalysisRequest } from './task-api'
 import type { BackendClient } from '../services/backend-client/client'
 
 // task-api 单元测试【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
@@ -296,5 +296,544 @@ describe('task-api multipart 上传', () => {
     ])
     await expect(entries[0].text()).resolves.toBe('resume-bytes')
     await expect(entries[1].text()).resolves.toBe('transcript-bytes')
+  })
+})
+
+// ===== 阶段 6 填表分析（triggerAnalysis / analysis_result 恢复通道） ================
+// 断言口径：请求体 snake_case 冻结键形（可选键缺省省略、双端冻结常量原样提交）、
+// 202 受理载荷复用冻结 schema、analysis_result 五类来源定位的 snake → camel 映射、
+// analyze 受理层错误码的归一/直传。既有用例零改动（仅追加）。
+
+/** 最小合法触发请求（prompt 缺省形态；可选键全部省略；以请求类型注解保持字面量收窄）。 */
+const MINIMAL_ANALYZE_REQUEST: TriggerAnalysisRequest = {
+  taskId: 'task-1',
+  formSchema: {
+    taskId: 'task-1',
+    workbookName: '申请表.xlsx',
+    fields: [
+      {
+        id: 'f-name',
+        label: '姓名',
+        sheet: 'Sheet1',
+        targetRange: 'C4',
+        dataType: 'string',
+        required: true,
+        generative: false
+      }
+    ],
+    unrecognizedRegions: []
+  },
+  targetFileName: '申请表.xlsx',
+  sources: [{ sourceId: 'src-1', fileName: '个人简历.docx' }]
+}
+
+describe('task-api triggerAnalysis（阶段 6 填表分析 202 受理）', () => {
+  it('POST /api/tasks/{id}/analyze，请求体按 snake_case 冻结键形组装，202 载荷映射为 camelCase', async () => {
+    const { client, request } = stubClient([
+      {
+        task_id: 'remote-uuid-1',
+        status: 'analyzing',
+        stream_path: '/api/tasks/remote-uuid-1/events',
+        analysis_version: 2
+      }
+    ])
+    const api = createTaskApi({ client })
+
+    const accepted = await api.triggerAnalysis({
+      taskId: 'task-1',
+      formSchema: {
+        taskId: 'task-1',
+        workbookName: '申请表.xlsx',
+        fields: [
+          {
+            id: 'f-name',
+            label: '姓名',
+            semanticType: 'name',
+            sheet: 'Sheet1',
+            targetRange: 'C4',
+            dataType: 'string',
+            required: true,
+            maxLength: 20,
+            format: 'text',
+            existingValue: '张三',
+            generative: false
+          },
+          {
+            id: 'f-remark',
+            label: '备注',
+            sheet: 'Sheet1',
+            targetRange: 'C5',
+            dataType: 'string',
+            required: false,
+            generative: true
+          }
+        ],
+        unrecognizedRegions: [{ sheet: 'Sheet2', range: 'A1:B2', reason: '合并单元格无法定位' }]
+      },
+      targetFileName: '申请表.xlsx',
+      sources: [
+        { sourceId: 'src-1', fileName: '个人简历.docx' },
+        { sourceId: 'src-2', fileName: '成绩单.pdf' }
+      ],
+      prompt: '按最新材料优先'
+    })
+
+    const [path, init] = request.mock.calls[0] as unknown as [
+      string,
+      { method?: string; body?: string }
+    ]
+    expect(path).toBe('/api/tasks/task-1/analyze')
+    expect(init.method).toBe('POST')
+    // 冻结请求体：form_schema 嵌套 snake_case（可选键缺省时整体省略）、
+    // 双端冻结常量 schema_version / output_schema_version 原样提交。
+    expect(JSON.parse(init.body as string)).toEqual({
+      form_schema: {
+        workbook_name: '申请表.xlsx',
+        schema_version: 'form-schema-v1',
+        fields: [
+          {
+            id: 'f-name',
+            label: '姓名',
+            semantic_type: 'name',
+            sheet: 'Sheet1',
+            target_range: 'C4',
+            data_type: 'string',
+            required: true,
+            max_length: 20,
+            format: 'text',
+            existing_value: '张三',
+            generative: false
+          },
+          {
+            id: 'f-remark',
+            label: '备注',
+            sheet: 'Sheet1',
+            target_range: 'C5',
+            data_type: 'string',
+            required: false,
+            generative: true
+          }
+        ],
+        unrecognized_regions: [{ sheet: 'Sheet2', range: 'A1:B2', reason: '合并单元格无法定位' }]
+      },
+      target_file_name: '申请表.xlsx',
+      sources: [
+        { source_id: 'src-1', file_name: '个人简历.docx' },
+        { source_id: 'src-2', file_name: '成绩单.pdf' }
+      ],
+      prompt: '按最新材料优先',
+      output_schema_version: 'analysis-output-v1'
+    })
+    expect(accepted).toEqual({
+      taskId: 'remote-uuid-1',
+      status: 'analyzing',
+      streamPath: '/api/tasks/remote-uuid-1/events',
+      analysisVersion: 2
+    })
+  })
+
+  it('prompt 缺省或空字符串时键整体省略（服务端选填语义），可选字段键不进 JSON', async () => {
+    const accepted = {
+      task_id: 'remote-uuid-1',
+      status: 'analyzing',
+      stream_path: '/api/tasks/remote-uuid-1/events',
+      analysis_version: 1
+    }
+    const { client, request } = stubClient([accepted, accepted])
+    const api = createTaskApi({ client })
+
+    await api.triggerAnalysis(MINIMAL_ANALYZE_REQUEST)
+    await api.triggerAnalysis({ ...MINIMAL_ANALYZE_REQUEST, prompt: '' })
+
+    const first = JSON.parse(request.mock.calls[0]?.[1]?.body as string) as Record<string, unknown>
+    const second = JSON.parse(request.mock.calls[1]?.[1]?.body as string) as Record<string, unknown>
+    for (const body of [first, second]) {
+      expect(body).not.toHaveProperty('prompt')
+    }
+    // 最小形态锁定：可选字段键（semantic_type 等）缺省时整体省略。
+    expect(first).toEqual({
+      form_schema: {
+        workbook_name: '申请表.xlsx',
+        schema_version: 'form-schema-v1',
+        fields: [
+          {
+            id: 'f-name',
+            label: '姓名',
+            sheet: 'Sheet1',
+            target_range: 'C4',
+            data_type: 'string',
+            required: true,
+            generative: false
+          }
+        ],
+        unrecognized_regions: []
+      },
+      target_file_name: '申请表.xlsx',
+      sources: [{ source_id: 'src-1', file_name: '个人简历.docx' }],
+      output_schema_version: 'analysis-output-v1'
+    })
+    expect(second).toEqual(first)
+  })
+
+  it('202 载荷违背冻结契约（status 非 analyzing / 缺 stream_path）：Zod 校验拒绝', async () => {
+    const wrongStatus = {
+      task_id: 'remote-uuid-1',
+      status: 'analyzed',
+      stream_path: '/api/tasks/remote-uuid-1/events',
+      analysis_version: 1
+    }
+    const missingPath = { task_id: 'remote-uuid-1', status: 'analyzing', analysis_version: 1 }
+    for (const payload of [wrongStatus, missingPath]) {
+      const { client } = stubClient([payload])
+      await expect(
+        createTaskApi({ client }).triggerAnalysis(MINIMAL_ANALYZE_REQUEST)
+      ).rejects.toBeInstanceOf(Error)
+    }
+  })
+
+  it('任务 ID 含路径注入字符：在发起请求前即被拒绝（与既有方法同一守卫）', async () => {
+    const { client, request } = stubClient()
+    await expect(
+      createTaskApi({ client }).triggerAnalysis({
+        ...MINIMAL_ANALYZE_REQUEST,
+        taskId: '../analyze'
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT', retryable: false })
+    expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('task-api getTaskStatus analysis_result（阶段 6 恢复通道）', () => {
+  /** 无 analysis_result 的基础状态载荷（与既有用例同形状，form_fill 任务）。 */
+  const baseStatus = {
+    task_id: 'remote-uuid-1',
+    client_task_id: 'task-direct-1',
+    status: 'analyzed',
+    task_type: 'form_fill',
+    analysis_version: 3,
+    error_code: null,
+    prompt_hash: null,
+    file_set_hash: HASH_64,
+    provider_binding: BINDING_PAYLOAD,
+    created_at: '2026-09-04T10:00:00',
+    updated_at: '2026-09-04T10:05:00'
+  }
+
+  /** 含五类来源定位（pdf 页码 / xlsx sheet+range / docx 章节 / txt 行区间 / 图片 bbox）
+   *  的决策载荷：同时覆盖 null（proposed_value/reason/sources）收敛为缺省的形态。 */
+  const analysisResultPayload = {
+    task_id: 'remote-uuid-1',
+    status: 'analyzed',
+    analysis_version: 3,
+    fields: [
+      {
+        field_id: 'f-pdf',
+        label: '证书编号',
+        required: true,
+        status: 'Confirmed',
+        proposed_value: 'CERT-001',
+        reason: null,
+        candidates: [],
+        sources: [
+          {
+            source_id: 'src-pdf',
+            file_name: '证书.pdf',
+            location: { page: 2 },
+            excerpt: '证书编号：CERT-001'
+          }
+        ],
+        user_modified: false,
+        requires_review: false
+      },
+      {
+        field_id: 'f-xlsx',
+        label: '联系电话',
+        required: true,
+        status: 'Conflict',
+        proposed_value: null,
+        reason: '两份材料号码不一致',
+        candidates: [
+          {
+            value: '13800000000',
+            sources: [
+              {
+                source_id: 'src-xlsx',
+                file_name: '通讯录.xlsx',
+                location: { sheet: '联系人', range: 'B2:C4' }
+              }
+            ],
+            confidence: 0.9
+          },
+          {
+            value: '13900000000',
+            sources: [{ source_id: 'src-xlsx', file_name: '通讯录.xlsx' }]
+          }
+        ],
+        alternatives: [
+          {
+            value: '13800000000',
+            sources: [{ source_id: 'src-xlsx', file_name: '通讯录.xlsx' }]
+          },
+          {
+            value: '13900000000',
+            sources: [{ source_id: 'src-xlsx', file_name: '通讯录.xlsx' }]
+          }
+        ],
+        sources: null,
+        user_modified: false,
+        requires_review: true
+      },
+      {
+        field_id: 'f-docx',
+        label: '毕业院校',
+        required: true,
+        status: 'Inferred',
+        proposed_value: '上海第二工业大学',
+        reason: '简历教育经历节推断',
+        candidates: [],
+        sources: [
+          {
+            source_id: 'src-docx',
+            file_name: '个人简历.docx',
+            location: { section: '教育经历', paragraph: 2 }
+          }
+        ],
+        user_modified: false,
+        requires_review: true
+      },
+      {
+        field_id: 'f-txt',
+        label: '绩点',
+        required: false,
+        status: 'Confirmed',
+        proposed_value: '3.6',
+        reason: '成绩说明原文摘录',
+        candidates: [],
+        sources: [
+          {
+            source_id: 'src-txt',
+            file_name: '成绩说明.txt',
+            location: { line_start: 10, line_end: 42 }
+          }
+        ],
+        user_modified: false,
+        requires_review: false
+      },
+      {
+        field_id: 'f-img',
+        label: '获奖等级',
+        required: false,
+        status: 'Confirmed',
+        proposed_value: '金牌',
+        reason: '奖牌图片识别',
+        candidates: [],
+        sources: [
+          {
+            source_id: 'src-img',
+            file_name: '奖牌.png',
+            location: { bbox: [0.1, 0.2, 0.5, 0.9] }
+          }
+        ],
+        user_modified: false,
+        requires_review: false
+      },
+      {
+        field_id: 'f-missing',
+        label: '紧急联系人',
+        required: false,
+        status: 'Missing',
+        proposed_value: null,
+        reason: '所有来源均未提及',
+        candidates: [],
+        sources: null,
+        user_modified: false,
+        requires_review: true
+      }
+    ]
+  }
+
+  it('含 analysis_result：决策映射为客户端 FieldDecision 形状，五类定位改名正确、null 收敛为缺省', async () => {
+    const { client } = stubClient([{ ...baseStatus, analysis_result: analysisResultPayload }])
+    const status = await createTaskApi({ client }).getTaskStatus('task-1')
+
+    expect(status.analysisResult).toEqual({
+      taskId: 'remote-uuid-1',
+      status: 'analyzed',
+      analysisVersion: 3,
+      fields: [
+        {
+          fieldId: 'f-pdf',
+          label: '证书编号',
+          required: true,
+          status: 'Confirmed',
+          proposedValue: 'CERT-001',
+          candidates: [],
+          sources: [
+            {
+              sourceId: 'src-pdf',
+              fileName: '证书.pdf',
+              location: { page: 2 },
+              excerpt: '证书编号：CERT-001'
+            }
+          ],
+          userModified: false,
+          requiresReview: false
+        },
+        {
+          fieldId: 'f-xlsx',
+          label: '联系电话',
+          required: true,
+          status: 'Conflict',
+          reason: '两份材料号码不一致',
+          candidates: [
+            {
+              value: '13800000000',
+              sources: [
+                {
+                  sourceId: 'src-xlsx',
+                  fileName: '通讯录.xlsx',
+                  location: { sheet: '联系人', range: 'B2:C4' }
+                }
+              ],
+              confidence: 0.9
+            },
+            {
+              value: '13900000000',
+              sources: [{ sourceId: 'src-xlsx', fileName: '通讯录.xlsx' }]
+            }
+          ],
+          alternatives: [
+            {
+              value: '13800000000',
+              sources: [{ sourceId: 'src-xlsx', fileName: '通讯录.xlsx' }]
+            },
+            {
+              value: '13900000000',
+              sources: [{ sourceId: 'src-xlsx', fileName: '通讯录.xlsx' }]
+            }
+          ],
+          userModified: false,
+          requiresReview: true
+        },
+        {
+          fieldId: 'f-docx',
+          label: '毕业院校',
+          required: true,
+          status: 'Inferred',
+          proposedValue: '上海第二工业大学',
+          reason: '简历教育经历节推断',
+          candidates: [],
+          sources: [
+            {
+              sourceId: 'src-docx',
+              fileName: '个人简历.docx',
+              location: { section: '教育经历', paragraph: 2 }
+            }
+          ],
+          userModified: false,
+          requiresReview: true
+        },
+        {
+          fieldId: 'f-txt',
+          label: '绩点',
+          required: false,
+          status: 'Confirmed',
+          proposedValue: '3.6',
+          reason: '成绩说明原文摘录',
+          candidates: [],
+          sources: [
+            {
+              sourceId: 'src-txt',
+              fileName: '成绩说明.txt',
+              location: { lineStart: 10, lineEnd: 42 }
+            }
+          ],
+          userModified: false,
+          requiresReview: false
+        },
+        {
+          fieldId: 'f-img',
+          label: '获奖等级',
+          required: false,
+          status: 'Confirmed',
+          proposedValue: '金牌',
+          reason: '奖牌图片识别',
+          candidates: [],
+          sources: [
+            {
+              sourceId: 'src-img',
+              fileName: '奖牌.png',
+              location: { bbox: [0.1, 0.2, 0.5, 0.9] }
+            }
+          ],
+          userModified: false,
+          requiresReview: false
+        },
+        {
+          fieldId: 'f-missing',
+          label: '紧急联系人',
+          required: false,
+          status: 'Missing',
+          reason: '所有来源均未提及',
+          candidates: [],
+          userModified: false,
+          requiresReview: true
+        }
+      ]
+    })
+    // txt 行定位改名断言：snake 键不得残留在映射产物上。
+    const txtLocation = status.analysisResult?.fields[3]?.sources?.[0]?.location
+    expect(Object.keys(txtLocation ?? {})).toEqual(['lineStart', 'lineEnd'])
+  })
+
+  it('无 analysis_result：既有形状零破坏，analysisResult 为 undefined', async () => {
+    const { client } = stubClient([baseStatus])
+    const status = await createTaskApi({ client }).getTaskStatus('task-1')
+
+    expect(status).toEqual({
+      taskId: 'remote-uuid-1',
+      status: 'analyzed',
+      taskType: 'form_fill',
+      analysisVersion: 3,
+      errorCode: null,
+      providerBinding: {
+        providerId: 'mock',
+        modelId: 'easyfill-direct-mock-v1',
+        adapterVersion: '1.0.0',
+        capabilityVersion: 'direct-context-v1'
+      }
+    })
+    expect(status.analysisResult).toBeUndefined()
+  })
+
+  it('analysis_result 违背冻结契约（fields 为空）：Zod 校验拒绝，不产出半映射结果', async () => {
+    const { client } = stubClient([
+      {
+        ...baseStatus,
+        analysis_result: {
+          task_id: 'remote-uuid-1',
+          status: 'analyzed',
+          analysis_version: 3,
+          fields: []
+        }
+      }
+    ])
+    await expect(createTaskApi({ client }).getTaskStatus('task-1')).rejects.toBeInstanceOf(Error)
+  })
+})
+
+describe('task-api 阶段 6 analyze 错误码映射', () => {
+  it('TARGET_FILE_REQUIRED / SOURCE_FILE_REQUIRED 归一为来源读取失败族（retryable）', () => {
+    for (const code of ['TARGET_FILE_REQUIRED', 'SOURCE_FILE_REQUIRED']) {
+      expect(mapRemoteTaskError(createEasyFillError(code, 'x', false))).toMatchObject({
+        code: 'TASK_FILE_READ_FAILED',
+        retryable: true
+      })
+    }
+  })
+
+  it('FORM_SCHEMA_INVALID 不入映射表：原码直传（客户端本地构建产物缺陷，语义清晰）', () => {
+    const error = createEasyFillError('FORM_SCHEMA_INVALID', '表单结构非法', false)
+    expect(mapRemoteTaskError(error)).toEqual(error)
   })
 })
