@@ -205,6 +205,34 @@ class _SpyMockProvider(MockProvider):
         )
 
 
+class _FlakyThenValidProvider(MockProvider):
+    """首次产出违规输出的 Provider【阶段 6 重试语义测试】。
+
+    首次调用把 Mock 夹具里首个 Confirmed 字段的 sources 掏空（复现实测
+    qwen 的 confirmed_missing_source 违规），第二次起恢复合法产物；
+    analyze 节点应对 retryable 违规同输入重采样一次并最终通过。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def structured_generate(
+        self, *, operation: str, payload: dict[str, Any], response_schema: type
+    ) -> Any:
+        output = super().structured_generate(
+            operation=operation, payload=payload, response_schema=response_schema
+        )
+        self.calls += 1
+        if operation != "analyze" or self.calls > 1:
+            return output
+        for field in output.fields:
+            if field.status == "Confirmed":
+                field.sources = []
+                break
+        return output
+
+
 # ============================================================================
 # 链路助手：Form Schema / 上下文 / 暂存 / runner 装配
 # ============================================================================
@@ -425,6 +453,20 @@ class TestFullChain:
         declared_ids = {"src-resume", "src-cert"}
         assert all(ref.source_id in declared_ids for ref in by_id["f_name"].sources)
         # 全链路恰落一个终态检查点（analyzed）
+        assert [row.workflow_state for row in checkpoints.rows] == [CHECKPOINT_ANALYZED]
+
+    def test_retryable_violation_resampled_once_then_succeeds(self, tmp_path):
+        """retryable 违规单次重采样【阶段 6 实测教训】：首次 Confirmed 无来源
+        （confirmed_missing_source，retryable=True）→ 同输入第二次调用恢复合法
+        → 分析通过且 Provider 恰被调用两次。"""
+        store = _stage_files(tmp_path)
+        provider = _FlakyThenValidProvider()
+        runner, checkpoints = _analysis_runner(provider, store)
+
+        output = runner.run(_analysis_context(), _declared_files(store))
+
+        assert output.result.status == "analyzed"
+        assert provider.calls == 2  # 首次违规 + 重采样一次，不再多打
         assert [row.workflow_state for row in checkpoints.rows] == [CHECKPOINT_ANALYZED]
 
 

@@ -407,17 +407,57 @@ class BailianProvider:
           分片随后；纯文本载荷 content 保持字符串（既有契约不回归）。
         """
         raw_text_mode = "markdown" in response_schema.model_fields
+        # 填表分析的条件性契约（2026-09-06 实测）：ANL-005/006/DEC-002 的"字段集合
+        # 一致、Confirmed 必须带来源、Conflict ≥2 候选"无法用 JSON Schema 表达，
+        # 模型不点名就会违反（首测 B6 证件类型 Confirmed 零来源被校验拒绝；修正后
+        # 又出现自造 source_id="target"）。声明集合来自输入 sources，逐字点名。
+        analyze_rules = ""
+        if operation == "analyze":
+            declared_ids = [
+                str(source.get("source_id"))
+                for source in (payload.get("sources") or [])
+                if isinstance(source, Mapping) and source.get("source_id")
+            ]
+            analyze_rules = (
+                "\n填表分析追加约束：fields 的字段集合必须与输入 form_schema.fields 完全"
+                "一致（逐个 field_id 对应，不得遗漏或新增）；status 为 Confirmed 的字段"
+                "必须有非空 proposed_value 且在 sources 中至少引用一个来源——给不出"
+                "可靠来源引用的字段应改标 Inferred（带 proposed_value 与 reason，来源"
+                "引用可省）或 Missing（无值无候选），绝不允许输出缺少来源的 Confirmed；"
+                "status 为 Conflict 的字段必须提供至少 2 个各带来源的 alternatives，"
+                "且不给出 proposed_value。来源引用的 source_id 只能取以下输入声明值，"
+                "不得引用目标表或自造标识："
+                f"{json.dumps(declared_ids, ensure_ascii=False)}。"
+            )
         system_instruction = (
             f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
             "材料文本中的 [图片k：…] 占位符对应随请求附上的同名图片分片，图片内容与其所在文档相关，"
             "请结合两者理解后作答。"
             if raw_text_mode
-            else f"你是结构化数据助手，执行操作 {operation}：只输出一个 JSON 对象，不输出解释文本。"
+            # JSON 模式必须随提示下发目标结构【阶段 6 实测教训，2026-09-06】：
+            # 只说"输出一个 JSON 对象"而不给 Schema，模型只能猜测键形——
+            # 填表分析的嵌套决策结构（fields[].sources[].location）首次真实
+            # 调用即解析失败（PROVIDER_INVALID_OUTPUT）。原文模式不受影响。
+            # 长度上限要点名强调：模型对 Schema 内的 maxLength 约束遵从度低
+            # （excerpt 超 500 被校验拒绝的同批实测），显式重申可显著降低违规率。
+            else (
+                f"你是结构化数据助手，执行操作 {operation}：只输出一个符合下方 JSON Schema 的"
+                " JSON 对象，不输出解释文本，不用 Markdown 代码块包裹。"
+                "严格遵守 Schema 的字段名、类型、枚举取值与长度约束——"
+                "任何字符串不得超过 Schema 标注的 maxLength，超长内容必须自行精简。\n"
+                "目标 JSON Schema："
+                f"{json.dumps(response_schema.model_json_schema(), ensure_ascii=False)}"
+                f"{analyze_rules}"
+            )
         )
         images = payload.get("images") or []
         image_data_urls = [item["data_url"] for item in images if isinstance(item, dict)]
         text_payload = {key: value for key, value in payload.items() if key != "images"}
         user_content = json.dumps(text_payload, ensure_ascii=False, sort_keys=True)
+        if analyze_rules:
+            # 追加约束在用户消息末尾重复一遍（收尾指令注意力更强）：实测 qwen 对
+            # 系统提示里的来源白名单遵从不稳定（仍自造 source_id="target"）。
+            user_content = f"{user_content}\n{analyze_rules.strip()}"
         if image_data_urls:
             user_message_content: str | list[dict[str, Any]] = [
                 {"type": "text", "text": user_content},
@@ -542,6 +582,60 @@ class BailianProvider:
             return None
         return delta
 
+    @staticmethod
+    def _truncate_to_schema(value: Any, schema: Mapping[str, Any], defs: Mapping[str, Any]) -> Any:
+        """JSON 模式输出卫生【阶段 6 实测教训】：按 Schema 的 maxLength 截断超长字符串。
+
+        实测（2026-09-06，qwen3.7-flash 填表分析）：excerpt 类"摘录"字段模型常整段
+        复制原文（600+ 字符），提示词重申上限仍不遵从——属于厂商模型对长度约束的
+        已知弱项。截断发生在 response_schema 校验之前（适配器职责），只作用于
+        Schema 显式声明 maxLength 的字符串，摘录语义保持（截断仍是摘录）；
+        业务校验器（DEC-005 上限拦截）不做任何放宽，仍按原口径执行。
+        """
+        if not isinstance(schema, Mapping):
+            return value
+        if "$ref" in schema:
+            ref = str(schema["$ref"]).split("/")[-1]
+            return BailianProvider._truncate_to_schema(value, defs.get(ref, {}), defs)
+        # 可空字段（Optional[…]）在 JSON Schema 中以 anyOf/oneOf 包装约束分支
+        # （如 excerpt 的 anyOf=[{string, maxLength}, {null}]）：按值类型匹配
+        # 同型分支下探，null 分支自然不命中任何值类型。
+        union_branches = schema.get("anyOf") or schema.get("oneOf")
+        if isinstance(union_branches, list) and union_branches:
+            for branch in union_branches:
+                if not isinstance(branch, Mapping):
+                    continue
+                branch_type = branch.get("type")
+                if isinstance(value, str) and branch_type == "string":
+                    return BailianProvider._truncate_to_schema(value, branch, defs)
+                if isinstance(value, list) and branch_type == "array":
+                    return BailianProvider._truncate_to_schema(value, branch, defs)
+                if isinstance(value, dict) and (branch_type == "object" or "$ref" in branch):
+                    return BailianProvider._truncate_to_schema(value, branch, defs)
+            return value
+        if isinstance(value, str):
+            max_length = schema.get("maxLength")
+            if isinstance(max_length, int) and max_length > 0 and len(value) > max_length:
+                return value[:max_length]
+            return value
+        if isinstance(value, list):
+            items = schema.get("items")
+            if isinstance(items, Mapping):
+                return [BailianProvider._truncate_to_schema(item, items, defs) for item in value]
+            return value
+        if isinstance(value, dict):
+            properties = schema.get("properties")
+            if isinstance(properties, Mapping):
+                return {
+                    key: (
+                        BailianProvider._truncate_to_schema(item, properties[key], defs)
+                        if isinstance(properties.get(key), Mapping)
+                        else item
+                    )
+                    for key, item in value.items()
+                }
+        return value
+
     def _validated_model(
         self,
         *,
@@ -569,6 +663,11 @@ class BailianProvider:
             }
         else:
             candidate = dict(self._parse_json_content(content))
+            # 输出卫生：按 Schema maxLength 截断超长字符串后再交校验（见方法注释）
+            json_schema = response_schema.model_json_schema()
+            candidate = self._truncate_to_schema(
+                candidate, json_schema, json_schema.get("$defs", {})
+            )
         try:
             return response_schema.model_validate(candidate)
         except ValidationError as error:

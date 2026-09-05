@@ -245,15 +245,34 @@ def build_analyze_direct_context_node(ctx: AnalysisRunContext):
         if image_parts:
             payload["images"] = image_parts
 
-        # 4) 唯一模型调用：operation="analyze"，response_schema 为冻结的
-        # AnalysisModelOutput（Provider 侧已把超时归一 PROVIDER_TIMEOUT、
-        # 结构化校验失败归一 PROVIDER_INVALID_OUTPUT，本节点原样透传）。
-        # 与生成节点同款信任口径：返回模型即所传 response_schema 的实例
+        # 4) 唯一模型调用（同输入违规时单次重试）：operation="analyze"，
+        # response_schema 为冻结的 AnalysisModelOutput（Provider 侧已把超时归一
+        # PROVIDER_TIMEOUT、结构化校验失败归一 PROVIDER_INVALID_OUTPUT，本节点
+        # 原样透传）。与生成节点同款信任口径：返回模型即所传 response_schema 实例。
+        # 【阶段 6 实测教训，2026-09-06】qwen 对条件性契约（Confirmed 必须带声明
+        # 来源）单次遵从率约五成——校验器判定 retryable 的违规先同输入重采样
+        # 一次（重新掷骰），二次仍违规则按原口径失败；不可重试错误不重试。
         model_output = provider.structured_generate(
             operation="analyze",
             payload=payload,
             response_schema=AnalysisModelOutput,
         )
+        try:
+            validate_analysis_output(
+                ctx.form_schema,
+                ctx.declared_sources,
+                model_output,
+                task_id=ctx.context.task_id,
+                analysis_version=ctx.context.analysis_version,
+            )
+        except EasyFillError as violation:
+            if not violation.retryable:
+                raise
+            model_output = provider.structured_generate(
+                operation="analyze",
+                payload=payload,
+                response_schema=AnalysisModelOutput,
+            )
 
         # 5) 独立校验器复核：字段集合/四状态语义/来源归属/可解析性全量规则，
         # 通过则派生 AnalysisResultData（status=analyzed 的结构化决策载荷）

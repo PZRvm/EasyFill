@@ -20,7 +20,7 @@ import json
 
 import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.agent.providers.auth.api_key import ApiKeyMaterial
 from src.agent.providers.bailian import BailianProvider
@@ -115,10 +115,48 @@ class TestStructuredGenerate:
         assert body["model"] == "qwen-plus"
         assert body["response_format"] == {"type": "json_object"}
         assert body["messages"][0]["role"] == "system"
-        # JSON 模式系统提示保持不变：不携带原文模式的图片占位符关联口径
-        assert body["messages"][0]["content"] == (
-            "你是结构化数据助手，执行操作 extract：只输出一个 JSON 对象，不输出解释文本。"
+        # JSON 模式系统提示【阶段 6 修正】：必须携带目标 JSON Schema（不给结构
+        # 模型只能猜键形，填表分析嵌套决策首次真实调用即解析失败），且不携带
+        # 原文模式的图片占位符关联口径。
+        system_content = body["messages"][0]["content"]
+        assert system_content.startswith("你是结构化数据助手，执行操作 extract：")
+        assert "只输出一个符合下方 JSON Schema 的 JSON 对象" in system_content
+        assert "目标 JSON Schema：" in system_content
+        assert '"answer"' in system_content  # Schema 序列化包含字段名
+        assert "占位符对应随请求附上的同名图片" not in system_content
+
+    def test_json_mode_truncates_overlong_strings_to_schema_max_length(self):
+        """输出卫生【阶段 6 实测教训】：模型对 maxLength 遵从度低（excerpt 整段
+        复制 600+ 字符），适配器按 Schema maxLength 截断后再交校验——只影响
+        Schema 显式声明上限的字符串，未声明上限的字符串原样保留。可空字段
+        （Optional[str]）的约束藏在 anyOf 分支里，同样必须截断（实测首版
+        漏下探 anyOf 导致填表分析 excerpt 仍超限）。"""
+
+        class Capped(BaseModel):
+            excerpt: str = Field(max_length=10)
+            optional_excerpt: str | None = Field(default=None, max_length=10)
+            note: str
+
+        provider = _provider(
+            lambda request: _chat_response(
+                json.dumps(
+                    {
+                        "excerpt": "x" * 25,
+                        "optional_excerpt": "o" * 25,
+                        "note": "y" * 25,
+                    }
+                )
+            )
         )
+        result = provider.structured_generate(
+            operation="analyze",
+            payload={"task_id": "t1", "sources": []},
+            response_schema=Capped,
+        )
+        assert isinstance(result, Capped)
+        assert result.excerpt == "x" * 10  # 超长截断到 Schema 上限
+        assert result.optional_excerpt == "o" * 10  # anyOf 可空分支同样截断
+        assert result.note == "y" * 25  # 无上限声明的字符串不截断
 
     def test_markdown_mode_returns_raw_content(self):
         captured: list[httpx.Request] = []
