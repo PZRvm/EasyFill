@@ -1,8 +1,7 @@
-import { useMemo, useState, type CSSProperties } from 'react'
+import { useState } from 'react'
 import {
   ArrowLeft,
   CheckCircle2,
-  CircleAlert,
   CircleHelp,
   ClipboardEdit,
   Clock3,
@@ -12,7 +11,6 @@ import {
   FolderOpen,
   LibraryBig,
   LoaderCircle,
-  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -20,12 +18,7 @@ import {
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
-import type {
-  ContextBudgetStatus,
-  TaskFile,
-  TaskFileStatus,
-  TaskType
-} from '@shared/contracts/task'
+import type { TaskFile, TaskFileStatus, TaskType } from '@shared/contracts/task'
 import { useAppShellContext } from '../../app/app-shell-context'
 import { Button } from '../../components/Button/Button'
 import { ErrorPanel } from '../../components/ErrorPanel/ErrorPanel'
@@ -35,20 +28,6 @@ import { useTaskDraft } from '../../features/task-create/use-task-draft'
 import { LibrarySourcePicker } from './components/LibrarySourcePicker'
 import { PromptField } from './components/PromptField'
 import { SourceFileRow } from '../../components/SourceFileRow/SourceFileRow'
-
-const budgetStatusLabels: Record<ContextBudgetStatus, string> = {
-  checking: '正在检查容量',
-  fits: '容量可用',
-  exceeded: '容量已超限',
-  unknown: '容量尚未确认'
-}
-
-const budgetStatusIcons: Record<ContextBudgetStatus, LucideIcon> = {
-  checking: LoaderCircle,
-  fits: ShieldCheck,
-  exceeded: CircleAlert,
-  unknown: CircleHelp
-}
 
 // 任务类型二选一【阶段 4】：创建后不可更改；生成任务无目标表，不新增路由，
 // 由 taskType 驱动本页条件渲染（frontend-structure §6.1）。
@@ -139,13 +118,6 @@ const Wrapper = styled.div`
   .task-create__empty-title,
   .task-create__empty-copy,
   .task-create__notice,
-  .task-create__budget-label,
-  .task-create__budget-value,
-  .task-create__privacy-copy,
-  .task-create__gate-note {
-    margin: 0;
-  }
-
   .task-create__title {
     color: ${({ theme }) => theme.colors.text.primary};
     font-family: ${({ theme }) => theme.typography.fontFamilyDisplay};
@@ -607,10 +579,6 @@ const Wrapper = styled.div`
     border-bottom: 1px solid ${({ theme }) => theme.colors.border.subtle};
   }
 
-  .task-create__prepare .button__control {
-    width: 100%;
-  }
-
   .task-create__file-gate {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
@@ -667,14 +635,6 @@ const Wrapper = styled.div`
     background: ${({ theme }) => theme.colors.action.primary};
   }
 
-  .task-create__budget-segment--output {
-    opacity: 0.55;
-  }
-
-  .task-create__budget-segment--margin {
-    opacity: 0.25;
-  }
-
   /* 超限时输入与输出两段转警示红：这两段是真实用量，安全余量保持浅色。 */
   .task-create__budget-track--exceeded .task-create__budget-segment--input,
   .task-create__budget-track--exceeded .task-create__budget-segment--output {
@@ -697,14 +657,6 @@ const Wrapper = styled.div`
     flex: 0 0 auto;
     border-radius: 9999px;
     background: ${({ theme }) => theme.colors.action.primary};
-  }
-
-  .task-create__budget-dot--output {
-    opacity: 0.55;
-  }
-
-  .task-create__budget-dot--margin {
-    opacity: 0.25;
   }
 
   .task-create__budget-list {
@@ -840,12 +792,6 @@ function formatUnits(value: number | undefined): string {
   return value === undefined ? '待估算' : `${value.toLocaleString('zh-CN')} 单位`
 }
 
-/* 预算分段比例：单段构成占 Provider 上限的比例，封顶 1；
-   三段之和恰为预计总量（契约强校验），溢出部分由轨道 overflow 裁切。 */
-function budgetSegmentRatio(value: number, providerLimit: number): number {
-  return Math.min(1, value / Math.max(1, providerLimit))
-}
-
 function FileStatus({ status }: { status: TaskFileStatus }): React.JSX.Element {
   const StatusIcon = fileStatusIcons[status]
 
@@ -853,17 +799,6 @@ function FileStatus({ status }: { status: TaskFileStatus }): React.JSX.Element {
     <span className={`task-create__status task-create__status--${status}`} role="status">
       <StatusIcon size={14} strokeWidth={2.2} aria-hidden="true" />
       {fileStatusLabels[status]}
-    </span>
-  )
-}
-
-function BudgetStatus({ status }: { status: ContextBudgetStatus }): React.JSX.Element {
-  const StatusIcon = budgetStatusIcons[status]
-
-  return (
-    <span className={`task-create__status task-create__status--${status}`} role="status">
-      <StatusIcon size={14} strokeWidth={2.2} aria-hidden="true" />
-      {budgetStatusLabels[status]}
     </span>
   )
 }
@@ -952,7 +887,6 @@ export function TaskCreateView(): React.JSX.Element {
     task,
     targetFile,
     sourceFiles,
-    budget,
     privacyConfirmed,
     setPrivacyConfirmed,
     busyAction,
@@ -962,7 +896,6 @@ export function TaskCreateView(): React.JSX.Element {
     handleAddSources,
     handleAddSourcesFromLibrary,
     handleRemoveFile,
-    handlePrepareAndCheck,
     handleStart,
     retryAction
   } = useTaskDraft()
@@ -972,56 +905,34 @@ export function TaskCreateView(): React.JSX.Element {
   // 类型只在草稿建立前可切换：createDraft 落库后不可更改（契约约束）。
   const typeLocked = Boolean(task)
 
-  const allFiles = useMemo(
-    () => [targetFile, ...sourceFiles].filter((file): file is TaskFile => Boolean(file)),
-    [sourceFiles, targetFile]
-  )
-  // 就绪口径按类型分叉：填表需要目标表 + 全部来源就绪；生成只要来源 ≥1 且全部就绪。
-  const allFilesReady = isGenerate
-    ? sourceFiles.length > 0 && sourceFiles.every((file) => file.status === 'ready')
-    : Boolean(targetFile) &&
-      sourceFiles.length > 0 &&
-      allFiles.every((file) => file.status === 'ready')
-  const capacityStatus: ContextBudgetStatus =
-    busyAction === 'capacity' ? 'checking' : (budget?.status ?? 'unknown')
-  // 主按钮门控：填表任务保持既有口径（提示词选填不参与）；生成任务额外要求
-  // 提示词非空（trim）——来源 ≥1 已含在 allFilesReady 中。
-  const canSubmit =
-    aiTaskAvailable &&
-    task?.status === 'checking_context' &&
-    allFilesReady &&
-    capacityStatus === 'fits' &&
-    privacyConfirmed &&
-    (!isGenerate || Boolean(prompt.trim())) &&
-    !busyAction
-  const providerId = budget?.providerId ?? task?.providerBinding.providerId ?? provider?.providerId
-  const modelId = budget?.modelId ?? task?.providerBinding.modelId ?? provider?.modelId
+  // 发送范围就绪【容量门禁已移除，2026-09】：类型齐备（填表需目标表）+ 来源 ≥1 +
+  // 必填信息齐（名称恒必填、生成任务提示词必填；填表提示词契约选填）。文件就绪
+  // 不再是前置门禁——准备（读文件/上传）由开始动作一体完成，失败就地呈现。
+  const sendScopeReady =
+    Boolean(task) &&
+    (isGenerate || Boolean(targetFile)) &&
+    sourceFiles.length > 0 &&
+    !(!name.trim() || (isGenerate && !prompt.trim()))
+  // 主按钮门控：发送范围就绪 + 隐私确认 + Provider 可用 + 无互斥动作。
+  const canSubmit = aiTaskAvailable && sendScopeReady && privacyConfirmed && !busyAction
+  const providerId = task?.providerBinding.providerId ?? provider?.providerId
+  const modelId = task?.providerBinding.modelId ?? provider?.modelId
 
-  // 门禁提示：首道门按类型分叉（生成 = 必填提示词，填表 = 目标表），其余门禁
-  // （来源数量 → 就绪 → 容量 → 隐私 → Provider）两种类型共享同一条链，
-  // 仅"全部文件准备完成"一句按类型切换动词，避免双链文案漂移。
-  const firstGateMessage = isGenerate
-    ? !prompt.trim()
+  // 门禁提示：首道门按完整性收口（名称 → 生成提示词 → 填表目标表 → 来源 →
+  // 隐私 → Provider），两种类型共享同一条链，避免双链文案漂移。
+  const gateMessage = !name.trim()
+    ? '请填写任务名称'
+    : isGenerate && !prompt.trim()
       ? '先填写任务提示词，告诉 AI 要生成什么'
-      : null
-    : !targetFile
-      ? '先选择一张非空 .xlsx 目标表'
-      : null
-  const gateMessage =
-    firstGateMessage ??
-    (sourceFiles.length === 0
-      ? '至少加入一份来源材料'
-      : !allFilesReady
-        ? isGenerate
-          ? '全部文件准备完成后才能生成'
-          : '全部文件准备完成后才能分析'
-        : capacityStatus !== 'fits'
-          ? '上下文容量必须检查通过'
+      : !isGenerate && !targetFile
+        ? '先选择一张非空 .xlsx 目标表'
+        : sourceFiles.length === 0
+          ? '至少加入一份来源材料'
           : !privacyConfirmed
             ? '请确认完整发送范围'
             : !aiTaskAvailable
               ? '当前 Provider 不可用，请稍后重试'
-              : '全部门禁已通过')
+              : '全部门禁已通过，可以开始'
 
   return (
     <Wrapper>
@@ -1139,12 +1050,12 @@ export function TaskCreateView(): React.JSX.Element {
                   error={nameError}
                   description={
                     task
-                      ? '任务名已随草稿保存；如需更名，请返回任务列表重新建立草稿。'
-                      : '首次选择文件时会自动建立本地草稿，并锁定当前名称。'
+                      ? '名称可随时修改，在准备文件并检查容量前最终确定。'
+                      : '首次选择文件时会自动建立本地草稿；名称留空时以「未命名任务」暂存。'
                   }
                   required
                   maxLength={80}
-                  disabled={Boolean(task) || busyAction === 'resume'}
+                  disabled={busyAction === 'resume'}
                   onChange={(event) => updateName(event.target.value)}
                 />
                 {scopedError?.scope === 'draft' ? (
@@ -1215,10 +1126,12 @@ export function TaskCreateView(): React.JSX.Element {
                   <div className="task-create__section-copy">
                     <h2 className="task-create__section-title">来源材料</h2>
                     <p className="task-create__section-note">
-                      支持 PDF、Word、Excel、TXT 与图片，可一次选择多份。
+                      支持 PDF、Word、Excel、TXT、Markdown 与图片，可一次选择多份。
                     </p>
                   </div>
                   <div className="task-create__source-actions">
+                    {/* 文件入口随时可用【用户实测反馈】：必填校验收口在准备/开始
+                        生成侧，不阻塞文件选择（先选文件、后补名称与提示词合法）。 */}
                     <Button
                       variant="outlined"
                       disabled={Boolean(busyAction)}
@@ -1312,152 +1225,23 @@ export function TaskCreateView(): React.JSX.Element {
             ) : null}
           </section>
 
-          <aside className="task-create__capacity" aria-labelledby="context-budget-title">
+          <aside className="task-create__capacity" aria-label="启动门禁与确认">
             <div className="task-create__capacity-body">
-              {/* 准备与容量检查动作收进门禁中枢：左栏只负责收集输入，右栏负责
-                  校验与启动，证据（状态/进度/清单）与其触发动作同栏呈现。 */}
-              <div className="task-create__prepare">
-                <Button
-                  variant="secondary"
-                  className="task-create__prepare-button"
-                  disabled={
-                    !task ||
-                    (!isGenerate && !targetFile) ||
-                    sourceFiles.length === 0 ||
-                    Boolean(busyAction)
-                  }
-                  isLoading={busyAction === 'prepare' || busyAction === 'capacity'}
-                  loadingLabel={busyAction === 'capacity' ? '正在检查容量' : '正在准备文件'}
-                  leadingIcon={<RefreshCw size={16} strokeWidth={2.1} aria-hidden="true" />}
-                  onClick={() => void handlePrepareAndCheck()}
-                >
-                  {allFiles.some((file) => file.status === 'failed')
-                    ? '重新准备并检查容量'
-                    : '准备文件并检查容量'}
-                </Button>
-                <p className="task-create__file-gate">
-                  {allFilesReady
-                    ? `${allFiles.length} 份文件已全部准备完成`
-                    : '文件集合改变后必须重新准备并检查容量'}
-                </p>
-              </div>
-
+              {/* 容量面板（Context Budget）已按产品决策移除（2026-09）：1M 上下文
+                  模型下容量门禁不再有意义，图片类材料也无法估算。右栏只保留
+                  Provider 绑定信息、错误面板与启动确认。 */}
               <div className="task-create__capacity-head">
                 <div className="task-create__section-copy">
-                  <h2 id="context-budget-title" className="task-create__section-title">
-                    Context Budget
-                  </h2>
+                  <h2 className="task-create__section-title">Provider</h2>
                   <p className="task-create__provider">
                     {providerId && modelId
                       ? `${providerId} / ${modelId}`
                       : '建立草稿后确定 Provider / model'}
                   </p>
                 </div>
-                <BudgetStatus status={capacityStatus} />
               </div>
 
-              <div
-                className={`task-create__budget-track${
-                  capacityStatus === 'exceeded' ? ' task-create__budget-track--exceeded' : ''
-                }`}
-                role="progressbar"
-                aria-label="上下文预计总量占 Provider 上限"
-                aria-valuemin={0}
-                aria-valuemax={budget?.providerLimit ?? 1}
-                aria-valuenow={budget?.estimatedTotal ?? 0}
-              >
-                <div
-                  className="task-create__budget-segment task-create__budget-segment--input"
-                  style={
-                    {
-                      '--segment-ratio': budget
-                        ? String(budgetSegmentRatio(budget.estimatedInput, budget.providerLimit))
-                        : '0'
-                    } as CSSProperties
-                  }
-                />
-                <div
-                  className="task-create__budget-segment task-create__budget-segment--output"
-                  style={
-                    {
-                      '--segment-ratio': budget
-                        ? String(budgetSegmentRatio(budget.reservedOutput, budget.providerLimit))
-                        : '0'
-                    } as CSSProperties
-                  }
-                />
-                <div
-                  className="task-create__budget-segment task-create__budget-segment--margin"
-                  style={
-                    {
-                      '--segment-ratio': budget
-                        ? String(budgetSegmentRatio(budget.safetyMargin, budget.providerLimit))
-                        : '0'
-                    } as CSSProperties
-                  }
-                />
-              </div>
-
-              <dl className="task-create__budget-list">
-                <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">Provider 上限</dt>
-                  <dd className="task-create__budget-value">
-                    {budget ? formatUnits(budget.providerLimit) : '—'}
-                  </dd>
-                </div>
-                <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">
-                    <span className="task-create__budget-dot" aria-hidden="true" />
-                    预计输入
-                  </dt>
-                  <dd className="task-create__budget-value">
-                    {budget ? formatUnits(budget.estimatedInput) : '—'}
-                  </dd>
-                </div>
-                <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">
-                    <span
-                      className="task-create__budget-dot task-create__budget-dot--output"
-                      aria-hidden="true"
-                    />
-                    输出预留
-                  </dt>
-                  <dd className="task-create__budget-value">
-                    {budget ? formatUnits(budget.reservedOutput) : '—'}
-                  </dd>
-                </div>
-                <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">
-                    <span
-                      className="task-create__budget-dot task-create__budget-dot--margin"
-                      aria-hidden="true"
-                    />
-                    安全余量
-                  </dt>
-                  <dd className="task-create__budget-value">
-                    {budget ? formatUnits(budget.safetyMargin) : '—'}
-                  </dd>
-                </div>
-                <div className="task-create__budget-row">
-                  <dt className="task-create__budget-label">预计总量</dt>
-                  <dd className="task-create__budget-value">
-                    {budget ? formatUnits(budget.estimatedTotal) : '—'}
-                  </dd>
-                </div>
-              </dl>
-
-              {budget && budget.blockingReasons.length > 0 ? (
-                <ul className="task-create__blocking" aria-label="容量阻断原因">
-                  {budget.blockingReasons.map((reason) => (
-                    <li key={reason}>{reason}</li>
-                  ))}
-                  {budget.status === 'exceeded' ? (
-                    <li>请移除或替换材料，或联系管理员切换更大上下文的 Provider；不能强行继续。</li>
-                  ) : null}
-                </ul>
-              ) : null}
-
-              {scopedError && ['capacity', 'analysis'].includes(scopedError.scope) ? (
+              {scopedError?.scope === 'analysis' ? (
                 <div className="task-create__error">
                   <ErrorPanel error={scopedError.error} onRetry={retryAction} />
                 </div>
@@ -1470,7 +1254,7 @@ export function TaskCreateView(): React.JSX.Element {
                   className="task-create__privacy-input"
                   type="checkbox"
                   checked={privacyConfirmed}
-                  disabled={!allFilesReady || capacityStatus !== 'fits' || Boolean(busyAction)}
+                  disabled={!sendScopeReady || Boolean(busyAction)}
                   onChange={(event) => setPrivacyConfirmed(event.target.checked)}
                 />
                 <span className="task-create__privacy-copy">
@@ -1483,18 +1267,21 @@ export function TaskCreateView(): React.JSX.Element {
               <div className="task-create__primary">
                 {/* 主操作按类型分叉【阶段 4】：填表"开始分析"走 analyze；生成"开始生成"
                     走 confirm（服务层生成分支直接产出 markdown 产物，无人工审核）。
-                    重新执行编辑态统一为"保存并重新执行"（PRD §5.15：保存后新版本
-                    完整重跑），底层仍是同一条 prepare → capacity → analyze/confirm 链路。 */}
+                    一次动作串行完成 名称/提示词落库 → 文件准备 → 分析/生成（容量
+                    门禁已移除，2026-09）。重新执行编辑态统一为"保存并重新执行"
+                    （PRD §5.15：保存后新版本完整重跑），底层是同一条链路。 */}
                 <Button
                   variant="primary"
                   disabled={!canSubmit}
-                  isLoading={busyAction === 'analysis'}
+                  isLoading={busyAction === 'prepare' || busyAction === 'analysis'}
                   loadingLabel={
-                    isRerunEditing
-                      ? '正在重新执行'
-                      : isGenerate
-                        ? '正在开始生成'
-                        : '正在提交完整文件集合'
+                    busyAction === 'prepare'
+                      ? '正在准备文件'
+                      : isRerunEditing
+                        ? '正在重新执行'
+                        : isGenerate
+                          ? '正在开始生成'
+                          : '正在提交完整文件集合'
                   }
                   leadingIcon={
                     isGenerate ? (

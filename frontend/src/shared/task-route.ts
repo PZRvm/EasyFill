@@ -14,7 +14,6 @@ export function getTaskRoute(taskId: string, status: TaskStatus): string {
     case 'completed':
       return `${routeBase}/result`
     case 'preparing_files':
-    case 'checking_context':
     case 'analyzing':
     case 'filling':
     case 'validating':

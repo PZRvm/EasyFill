@@ -1,12 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import type {
-  ContextBudget,
-  FillTaskState,
-  TaskArtifact,
-  TaskFile,
-  TaskType
-} from '@shared/contracts/task'
+import type { FillTaskState, TaskArtifact, TaskFile, TaskType } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
@@ -38,8 +32,7 @@ export function hasResultArtifacts(artifacts: readonly TaskArtifact[] | undefine
 // 永远不接触 File 对象或本机路径。
 
 /** 错误面板按来源定位重试动作；resume 为恢复草稿专用。 */
-export type TaskDraftErrorScope =
-  'resume' | 'draft' | 'target' | 'source' | 'files' | 'capacity' | 'analysis'
+export type TaskDraftErrorScope = 'resume' | 'draft' | 'target' | 'source' | 'files' | 'analysis'
 
 export interface ScopedTaskDraftError {
   error: EasyFillError
@@ -48,18 +41,27 @@ export interface ScopedTaskDraftError {
 
 /** busyAction 的互斥键：同一时刻只允许一个任务动作（移除按文件 ID 细分）。 */
 export type TaskDraftBusyAction =
-  | 'resume'
-  | 'draft'
-  | 'target'
-  | 'source'
-  | 'prepare'
-  | 'capacity'
-  | 'analysis'
-  | `remove:${string}`
-  | undefined
+  'resume' | 'draft' | 'target' | 'source' | 'prepare' | 'analysis' | `remove:${string}` | undefined
 
 // 用户取消系统文件对话框不是失败：不触发错误面板，只提示"未做任何更改"。
 const FILE_SELECTION_CANCELLED = 'FILE_SELECTION_CANCELLED'
+
+/**
+ * 元凶点名【2026-09】：服务端/主进程错误在 details.fileName（或 file_name）里
+ * 携带具体文件时，把文件名前置到错误消息——"哪个文件不符合格式"一眼可见，
+ * 不再只给笼统的类型性文案。无定位信息（网络/状态机等）时原样返回。
+ */
+function nameCulpritFile(error: EasyFillError): EasyFillError {
+  const details = error.details as { fileName?: unknown; file_name?: unknown } | undefined
+  const name =
+    typeof details?.fileName === 'string'
+      ? details.fileName
+      : typeof details?.file_name === 'string'
+        ? details.file_name
+        : undefined
+  if (!name || error.message.includes(name)) return error
+  return { ...error, message: `「${name}」${error.message}` }
+}
 
 function isFileSelectionCancelled(error: unknown): boolean {
   return (
@@ -70,12 +72,7 @@ function isFileSelectionCancelled(error: unknown): boolean {
 }
 
 /** 可恢复编辑的任务状态（对齐 Main 的文件集合可编辑前置条件）。 */
-const EDITABLE_STATUSES: FillTaskState['status'][] = [
-  'draft',
-  'failed',
-  'cancelled',
-  'checking_context'
-]
+const EDITABLE_STATUSES: FillTaskState['status'][] = ['draft', 'failed', 'cancelled']
 
 export interface UseTaskDraftResult {
   name: string
@@ -100,7 +97,6 @@ export interface UseTaskDraftResult {
   task: FillTaskState | null
   targetFile: TaskFile | undefined
   sourceFiles: TaskFile[]
-  budget: ContextBudget | undefined
   privacyConfirmed: boolean
   setPrivacyConfirmed: (value: boolean) => void
   busyAction: TaskDraftBusyAction
@@ -111,7 +107,6 @@ export interface UseTaskDraftResult {
   /** 从资料库选择器确认加入【3.2 追加】：入参只有 entryId 列表，复制由 Main 完成。 */
   handleAddSourcesFromLibrary: (entryIds: string[]) => Promise<void>
   handleRemoveFile: (file: TaskFile) => Promise<void>
-  handlePrepareAndCheck: () => Promise<void>
   /** 触发开始分析（填表走 analyze）/开始生成（生成走 confirm）；按钮已由门禁禁用。 */
   handleStart: () => void
   retryAction: (() => void) | undefined
@@ -133,7 +128,6 @@ export function useTaskDraft(): UseTaskDraftResult {
   const [task, setTask] = useState<FillTaskState | null>(null)
   const [targetFile, setTargetFile] = useState<TaskFile>()
   const [sourceFiles, setSourceFiles] = useState<TaskFile[]>([])
-  const [budget, setBudget] = useState<ContextBudget>()
   const [privacyConfirmed, setPrivacyConfirmed] = useState(false)
   const [busyAction, setBusyAction] = useState<TaskDraftBusyAction>(
     resumeTaskId ? 'resume' : undefined
@@ -143,6 +137,11 @@ export function useTaskDraft(): UseTaskDraftResult {
   // 最近一次失败的资料库选择入参：source 作用域的错误面板重试需要区分
   // "重开系统文件对话框"与"重发资料库复制请求"，否则重试动作会指错入口。
   const failedLibraryEntryIds = useRef<string[] | null>(null)
+  // 在途建草稿 Promise【用户实测反馈 UNIQUE 主键冲突】：确认添加连点两次会让
+  // 两个 handleAddSourcesFromLibrary 在 task 状态回填前同时跑 ensureDraft，
+  // 各自建一个草稿（真实服务层曾因序号窗口撞主键）。共享同一在途 Promise，
+  // 一次动作只建一个草稿。
+  const draftInFlight = useRef<Promise<FillTaskState | undefined> | null>(null)
 
   // 生效类型与提示词必填错误：草稿建立后以落库 taskType 为准（类型不可更改），
   // 建立前消费本地切换状态；错误只在生成任务 + 编辑过 + 为空时出现。
@@ -176,7 +175,16 @@ export function useTaskDraft(): UseTaskDraftResult {
         // 类型与提示词随任务快照恢复：生成任务的提示词已落库且必填保留。
         setTaskType(restoredTask.taskType)
         setPrompt(restoredTask.prompt ?? '')
-        setNotice('已恢复本地任务草稿，可从上次文件状态继续。')
+        // 恢复提示按文件就绪状态分流：存在未就绪文件时直接点名下一步动作，
+        // 避免恢复后面对整列"等待读取"却无从下手（用户实测反馈的交互断点）。
+        const unreadyCount = [restoredTask.targetFile, ...(restoredTask.sourceFiles ?? [])].filter(
+          (file) => file && file.status !== 'ready'
+        ).length
+        setNotice(
+          unreadyCount > 0
+            ? '已恢复本地任务草稿；确认发送范围后点击「开始」继续。'
+            : '已恢复本地任务草稿，可从上次文件状态继续。'
+        )
       })
       .catch((error: unknown) => {
         if (active) setScopedError({ scope: 'resume', error: handleApiError(error) })
@@ -194,29 +202,33 @@ export function useTaskDraft(): UseTaskDraftResult {
     setTask(nextTask)
     setTargetFile(nextTask.targetFile)
     setSourceFiles(nextTask.sourceFiles ?? [])
-    setBudget(nextTask.contextBudget)
   }
 
-  /** 惰性建草稿：首次文件动作前确保任务存在；名称缺失就地提示。 */
-  async function ensureDraft(): Promise<FillTaskState | undefined> {
+  /**
+   * 惰性建草稿（并发去重包装）：同一时刻只允许一个在途建草稿请求，并发调用共享
+   * 同一 Promise；完成后清空引用，后续动作重新走完整流程。
+   */
+  function ensureDraft(): Promise<FillTaskState | undefined> {
+    if (task) return Promise.resolve(task)
+    if (draftInFlight.current) return draftInFlight.current
+    const inFlight = doEnsureDraft().finally(() => {
+      draftInFlight.current = null
+    })
+    draftInFlight.current = inFlight
+    return inFlight
+  }
+
+  /** 惰性建草稿本体：名称留空以默认名「未命名任务」暂存（建立后仍可编辑）。 */
+  async function doEnsureDraft(): Promise<FillTaskState | undefined> {
     if (task) return task
-    const trimmedName = name.trim()
-    if (!trimmedName) {
-      setNameError('请先输入任务名称，再选择文件')
-      return undefined
-    }
-    // 生成任务的提示词必填（契约 superRefine 会在 IPC 边界拒绝缺失入参）：
-    // 建草稿前就地拦截并提示，避免产生注定失败的请求与半途错误面板。
+    const trimmedName = name.trim() || '未命名任务'
     const trimmedPrompt = prompt.trim()
-    if (taskType === 'generate' && !trimmedPrompt) {
-      setPromptTouched(true)
-      return undefined
-    }
+    const nameDefaulted = !name.trim()
 
     setBusyAction('draft')
     setScopedError(undefined)
     try {
-      // 提示词非空才随草稿提交（填表任务选填、生成任务必填已由上方守卫保证）。
+      // 提示词非空才随草稿提交（两种类型一致：填表选填，生成允许建后再补）。
       const createdTask = await easyfillApi.tasks.createDraft(
         trimmedPrompt
           ? { taskType, name: trimmedName, prompt: trimmedPrompt }
@@ -225,7 +237,11 @@ export function useTaskDraft(): UseTaskDraftResult {
       syncTaskSnapshot(createdTask)
       setName(createdTask.name)
       setNameError(undefined)
-      setNotice('草稿已安全建立；文件选择由系统窗口完成，页面不会接收本机路径。')
+      setNotice(
+        nameDefaulted
+          ? '草稿已以「未命名任务」建立；名称与提示词可稍后补填，准备文件前最终确定。'
+          : '草稿已安全建立；文件选择由系统窗口完成，页面不会接收本机路径。'
+      )
       return createdTask
     } catch (error: unknown) {
       setScopedError({ scope: 'draft', error: handleApiError(error) })
@@ -248,11 +264,10 @@ export function useTaskDraft(): UseTaskDraftResult {
         current
           ? reused
             ? current
-            : { ...current, status: 'draft', targetFile: selectedFile, contextBudget: undefined }
+            : { ...current, status: 'draft', targetFile: selectedFile }
           : current
       )
       if (!reused) {
-        setBudget(undefined)
         setPrivacyConfirmed(false)
       }
       setNotice(
@@ -286,13 +301,14 @@ export function useTaskDraft(): UseTaskDraftResult {
         current
           ? additions.length === 0
             ? current
-            : { ...current, status: 'draft', sourceFiles: selectedFiles, contextBudget: undefined }
+            : { ...current, status: 'draft', sourceFiles: selectedFiles }
           : current
       )
       if (additions.length > 0) {
-        setBudget(undefined)
         setPrivacyConfirmed(false)
-        setNotice(`已加入 ${additions.length} 份来源材料；全部材料将作为不可拆分集合检查容量。`)
+        // 新加入文件停留在"等待读取"，就绪与生成由"开始分析/开始生成"一体完成
+        //（容量门禁已移除，2026-09）。
+        setNotice(`已加入 ${additions.length} 份来源材料；确认发送范围后即可开始。`)
       } else {
         setNotice('所选内容已存在，已按内容 Hash 复用，未重复加入或累计容量。')
       }
@@ -333,18 +349,12 @@ export function useTaskDraft(): UseTaskDraftResult {
         current
           ? additions.length === 0
             ? current
-            : {
-                ...current,
-                status: 'draft',
-                sourceFiles: nextSourceFiles,
-                contextBudget: undefined
-              }
+            : { ...current, status: 'draft', sourceFiles: nextSourceFiles }
           : current
       )
       if (additions.length > 0) {
-        setBudget(undefined)
         setPrivacyConfirmed(false)
-        setNotice(`已加入 ${additions.length} 份来源材料；全部材料将作为不可拆分集合检查容量。`)
+        setNotice(`已加入 ${additions.length} 份来源材料；确认发送范围后即可开始。`)
       } else {
         setNotice('所选内容已存在，已按内容 Hash 复用，未重复加入或累计容量。')
       }
@@ -367,18 +377,16 @@ export function useTaskDraft(): UseTaskDraftResult {
       const nextSources = sourceFiles.filter((source) => source.id !== file.id)
       setTargetFile(nextTarget)
       setSourceFiles(nextSources)
-      setBudget(undefined)
       setPrivacyConfirmed(false)
       setTask({
         ...task,
         status: 'draft',
         targetFile: nextTarget,
         sourceFiles: nextSources,
-        contextBudget: undefined,
         decisions: [],
         error: undefined
       })
-      setNotice(`已移除“${file.fileName}”；容量结果已失效，需要重新准备并检查。`)
+      setNotice(`已移除“${file.fileName}”；如已确认发送范围，请重新勾选后开始。`)
     } catch (error: unknown) {
       setScopedError({ scope: 'files', error: handleApiError(error) })
     } finally {
@@ -386,29 +394,40 @@ export function useTaskDraft(): UseTaskDraftResult {
     }
   }
 
-  async function checkCapacity(taskId: string): Promise<void> {
-    setBusyAction('capacity')
+  /**
+   * 名称落库【用户实测反馈】：草稿建立后名称仍可编辑（先选文件时以「未命名任务」
+   * 暂存，需要可修正），与提示词一样在推进流程的动作前统一提交。名称不参与输入
+   * 指纹——改名不派生新 Analysis Version、不使容量结论失效，因此提交后无需复位
+   * 隐私确认。返回值：ok=false 表示名称被清空（必填，就地提示）或提交失败，调用
+   * 方必须中止。
+   */
+  async function commitName(): Promise<boolean> {
+    if (!task) return true
+    const trimmedName = name.trim()
+    if (!trimmedName) {
+      setNameError('请填写任务名称')
+      return false
+    }
+    if (task.name === trimmedName) return true
+    setBusyAction('draft')
     setScopedError(undefined)
     try {
-      const nextBudget = await easyfillApi.tasks.checkCapacity(taskId)
-      setBudget(nextBudget)
-      setTask((current) => (current ? { ...current, contextBudget: nextBudget } : current))
-      setNotice(
-        nextBudget.status === 'fits'
-          ? '容量检查通过；确认完整发送范围后即可开始分析。'
-          : '容量未通过。请移除或替换材料后重新检查，系统不会摘要、截断或部分提交。'
-      )
+      const nextTask = await easyfillApi.tasks.updateName(task.taskId, trimmedName)
+      syncTaskSnapshot(nextTask)
+      setName(trimmedName)
+      return true
     } catch (error: unknown) {
-      setScopedError({ scope: 'capacity', error: handleApiError(error) })
+      setScopedError({ scope: 'draft', error: handleApiError(error) })
+      return false
     } finally {
       setBusyAction(undefined)
     }
   }
 
   /**
-   * 提示词落库【阶段 4】：草稿建立后提示词仍可在本页编辑，但只在推进流程的动作
-   * （准备文件 / 开始分析或生成）前提交 updatePrompt——服务层语义是"实际变化即新
-   * Analysis Version（回 draft、容量失效）"，按动作提交避免每次按键都派生新版本。
+   * 提示词落库【阶段 4】：草稿建立后提示词仍可在本页编辑，但只在开始动作前提交
+   * updatePrompt——服务层语义是"实际变化即新 Analysis Version（回 draft）"，按动作
+   * 提交避免每次按键都派生新版本。
    * 返回值：ok=false 表示本地清空了生成任务的必填提示词或提交失败，调用方必须中止；
    * task 为已提交后的最新快照（无变化时缺省，调用方沿用当前 task）。
    */
@@ -427,8 +446,8 @@ export function useTaskDraft(): UseTaskDraftResult {
     try {
       const nextTask = await easyfillApi.tasks.updatePrompt(task.taskId, nextPrompt)
       syncTaskSnapshot(nextTask)
-      // 提示词变化使容量结论失效（applyPromptChanged 清空 contextBudget），
-      // 隐私确认与门禁状态一并复位，与文件集合变化的行为保持一致。
+      // 提示词变化派生新版本（输入集合语义变化），隐私确认一并复位，
+      // 与文件集合变化的行为保持一致。
       setPrivacyConfirmed(false)
       return { ok: true, task: nextTask }
     } catch (error: unknown) {
@@ -439,22 +458,13 @@ export function useTaskDraft(): UseTaskDraftResult {
     }
   }
 
-  async function handlePrepareAndCheck(): Promise<void> {
-    if (!task) return
-    // 门禁按任务类型分叉【阶段 4】：填表需要目标表 + 来源；生成无目标表概念，
-    // 来源 ≥1 且提示词非空即可（按钮侧同口径禁用，这里是动作侧的第二道防线）。
-    if (task.taskType === 'generate') {
-      if (!prompt.trim()) {
-        setPromptTouched(true)
-        return
-      }
-      if (sourceFiles.length === 0) return
-    } else if (!targetFile || sourceFiles.length === 0) {
-      return
-    }
-    // 推进前先把提示词落库：变化即新版本并回到 draft，随后的准备动作天然合法。
-    const commit = await commitPrompt()
-    if (!commit.ok) return
+  /**
+   * 文件准备（容量门禁已移除，2026-09）：读文件/上传并标记就绪。作为开始动作的
+   * 第一步被 handleStart 串行调用；失败（含服务端 FILE_* 的文件级定位）就地呈现，
+   * 返回 ok=false 时调用方中止。
+   */
+  async function prepareFilesForStart(): Promise<boolean> {
+    if (!task) return false
     setBusyAction('prepare')
     setScopedError(undefined)
     try {
@@ -467,33 +477,44 @@ export function useTaskDraft(): UseTaskDraftResult {
         if (preparedTask.error) {
           setScopedError({ scope: 'files', error: preparedTask.error })
         }
-        setNotice('至少一份文件未准备完成；整批分析已阻止，请就地重试或移除失败材料。')
-        setBusyAction(undefined)
-        return
+        // 点名到具体文件【2026-09】：轻提示列出每个失败文件及其原因（行级红字
+        // 之外给一眼可读的清单），用户不必逐行扫视就能知道移除哪份。
+        const nameAndReason = failedFiles.map(
+          (file) => `「${file?.fileName}」${file?.error?.message ?? '未通过检查'}`
+        )
+        setNotice(
+          nameAndReason.length > 0
+            ? `以下文件未通过检查：${nameAndReason.join('；')}。请移除或替换后重试。`
+            : '至少一份文件未准备完成；请移除失败材料后重试。'
+        )
+        return false
       }
-      await checkCapacity(preparedTask.taskId)
+      return true
     } catch (error: unknown) {
-      setScopedError({ scope: 'files', error: handleApiError(error) })
+      setScopedError({ scope: 'files', error: nameCulpritFile(handleApiError(error)) })
+      return false
+    } finally {
       setBusyAction(undefined)
     }
   }
 
-  // 开始分析 / 开始生成【阶段 4】：填表任务走 analyze（既有链路）；生成任务走
-  // confirm（服务层生成分支：生成 → markdown 产物登记 → completed，无人工审核）。
+  // 开始分析 / 开始生成【容量门禁已移除，2026-09】：一次动作串行完成
+  // 名称/提示词落库 → 文件准备（读文件/上传）→ 分析或生成。填表任务走 analyze
+  // （既有链路）；生成任务走 confirm（服务层生成分支：生成 → markdown 产物登记
+  // → completed，无人工审核）。
   async function handleStart(): Promise<void> {
     if (!task) return
     if (task.taskType === 'generate' && !prompt.trim()) {
       setPromptTouched(true)
       return
     }
-    // 提示词先行落库：若本次编辑产生了新版本（回到 draft），既有容量结论已失效，
-    // 中止并提示重新准备——不能拿旧容量结论直接提交模型。
+    // 名称先行落库（清空就地拦截）；提示词随后落库（变化即新版本、回 draft）。
+    if (!(await commitName())) return
     const commit = await commitPrompt()
     if (!commit.ok) return
-    if (commit.task && commit.task.status !== 'checking_context') {
-      setNotice('任务提示词已更新；文件集合需要重新准备并检查容量后才能继续。')
-      return
-    }
+    // 文件准备：提示词变化产生的新版本需要重新走准备（上传/读文件），
+    // 已就绪且未变化的输入集合同样幂等无害。
+    if (!(await prepareFilesForStart())) return
     setBusyAction('analysis')
     setScopedError(undefined)
     try {
@@ -503,7 +524,7 @@ export function useTaskDraft(): UseTaskDraftResult {
           : await easyfillApi.tasks.analyze(task.taskId)
       navigate(getTaskRoute(nextTask.taskId, nextTask.status))
     } catch (error: unknown) {
-      setScopedError({ scope: 'analysis', error: handleApiError(error) })
+      setScopedError({ scope: 'analysis', error: nameCulpritFile(handleApiError(error)) })
     } finally {
       setBusyAction(undefined)
     }
@@ -523,12 +544,10 @@ export function useTaskDraft(): UseTaskDraftResult {
           ? () => void handleAddSourcesFromLibrary(failedLibraryIds)
           : () => void handleAddSources()
         : scopedError?.scope === 'files'
-          ? () => void handlePrepareAndCheck()
-          : scopedError?.scope === 'capacity' && task
-            ? () => void checkCapacity(task.taskId)
-            : scopedError?.scope === 'analysis'
-              ? () => void handleStart()
-              : undefined
+          ? () => void handleStart()
+          : scopedError?.scope === 'analysis'
+            ? () => void handleStart()
+            : undefined
 
   return {
     name,
@@ -555,7 +574,6 @@ export function useTaskDraft(): UseTaskDraftResult {
     task,
     targetFile,
     sourceFiles,
-    budget,
     privacyConfirmed,
     setPrivacyConfirmed,
     busyAction,
@@ -565,7 +583,6 @@ export function useTaskDraft(): UseTaskDraftResult {
     handleAddSources,
     handleAddSourcesFromLibrary,
     handleRemoveFile,
-    handlePrepareAndCheck,
     handleStart: () => {
       void handleStart()
     },

@@ -60,7 +60,6 @@ describe('类型化 Preload API', () => {
     await tasksApi.addSourceFilesFromLibrary('task-1', ['library-entry-1'])
     await tasksApi.removeTaskFile('task-1', 'task-file-1')
     await tasksApi.prepareFiles('task-1')
-    await tasksApi.checkCapacity('task-1')
     await tasksApi.analyze('task-1')
     await tasksApi.cancel('task-1')
     await tasksApi.retry('task-1')
@@ -70,6 +69,7 @@ describe('类型化 Preload API', () => {
     await tasksApi.export('task-1', 'artifact-1')
     await tasksApi.updatePrompt('task-1', '新的填写口径')
     await tasksApi.updatePrompt('task-1')
+    await tasksApi.updateName('task-1', '改名后的任务')
     await tasksApi.startRerun('task-1')
     await tasksApi.readArtifactContent('task-1', 'artifact-1')
     await tasksApi.delete('task-1')
@@ -83,7 +83,7 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 17→20 方法（阶段 4 新增提示词修改/重执行/产物正文读取）：唯一 Channel，无重复。
+    // tasks 域 21→20 方法（容量检查移除、名称修改并入）：唯一 Channel，无重复。
     expect(taskChannels).toHaveLength(20)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     expect(electronMocks.invoke.mock.calls).toEqual([
@@ -107,7 +107,6 @@ describe('类型化 Preload API', () => {
       ],
       [IPC_CHANNELS.tasks.removeTaskFile, { taskId: 'task-1', taskFileId: 'task-file-1' }],
       [IPC_CHANNELS.tasks.prepareFiles, { taskId: 'task-1' }],
-      [IPC_CHANNELS.tasks.checkCapacity, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.analyze, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.cancel, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.retry, { taskId: 'task-1' }],
@@ -117,6 +116,7 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.export, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.updatePrompt, { taskId: 'task-1', prompt: '新的填写口径' }],
       [IPC_CHANNELS.tasks.updatePrompt, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.updateName, { taskId: 'task-1', name: '改名后的任务' }],
       [IPC_CHANNELS.tasks.startRerun, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.readArtifactContent, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.delete, { taskId: 'task-1' }],

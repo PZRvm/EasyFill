@@ -11,7 +11,6 @@ import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
 import type { SystemDiagnostics } from './contracts/system'
 import type {
-  ContextBudget,
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
@@ -47,7 +46,6 @@ export interface EasyFillAPI {
     addSourceFilesFromLibrary(taskId: string, entryIds: string[]): Promise<TaskFile[]>
     removeTaskFile(taskId: string, taskFileId: string): Promise<void>
     prepareFiles(taskId: string): Promise<FillTaskState>
-    checkCapacity(taskId: string): Promise<ContextBudget>
     analyze(taskId: string): Promise<FillTaskState>
     cancel(taskId: string): Promise<FillTaskState>
     retry(taskId: string): Promise<FillTaskState>
@@ -57,6 +55,9 @@ export interface EasyFillAPI {
     // 导出必须携带当前任务已登记的产物 ID，由 Main 校验归属后登记导出记录。
     // 阶段 4：修改任务提示词（prompt 缺省表示清空，能否清空由 Main 按任务类型裁决）。
     updatePrompt(taskId: string, prompt?: string): Promise<FillTaskState>
+    // 修改任务名称【用户实测反馈】：草稿建立后名称仍可编辑，仅可编辑状态接受；
+    // 名称不参与输入指纹，改名不派生新 Analysis Version。
+    updateName(taskId: string, name: string): Promise<FillTaskState>
     // 阶段 4：重新执行入口——完成/失败任务进入编辑态，保存后完整重跑产生新版本。
     startRerun(taskId: string): Promise<FillTaskState>
     // 阶段 4：读取 markdown/report 产物正文（超 1MB 截断并标记 truncated）。

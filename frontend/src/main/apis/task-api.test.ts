@@ -33,24 +33,6 @@ function stubClient(responses: unknown[] = []): {
 }
 
 /** 成功精算预算样本（snake_case，与后端 CapacityBudget 冻结字段一致）。 */
-const PASSED_BUDGET_PAYLOAD = {
-  files: [
-    {
-      file_name: '个人简历.docx',
-      content_hash: HASH_64,
-      character_count: 120,
-      estimated_tokens: 30
-    }
-  ],
-  file_count: 1,
-  total_input_tokens: 30,
-  reserved_output_tokens: 4000,
-  safety_margin_tokens: 500,
-  context_limit_tokens: 32000,
-  total_required_tokens: 4530,
-  remaining_tokens: 27470,
-  passed: true
-}
 
 const tempDirs: string[] = []
 
@@ -194,117 +176,6 @@ describe('task-api 端点映射', () => {
   })
 })
 
-describe('task-api 容量预算映射（snake_case → 客户端 ContextBudget）', () => {
-  it('精算通过：passed=true 映射为 fits 预算，字段一一对应且无阻断原因', async () => {
-    const { client } = stubClient([PASSED_BUDGET_PAYLOAD])
-    const api = createTaskApi({ client })
-
-    const budget = await api.checkCapacity({
-      taskId: 'task-1',
-      binding: {
-        providerId: 'mock',
-        modelId: 'easyfill-direct-mock-v1',
-        adapterVersion: '1.0.0',
-        capabilityVersion: 'direct-context-v1'
-      }
-    })
-    expect(budget).toMatchObject({
-      providerId: 'mock',
-      modelId: 'easyfill-direct-mock-v1',
-      capabilityVersion: 'direct-context-v1',
-      providerLimit: 32000,
-      estimatedInput: 30,
-      reservedOutput: 4000,
-      safetyMargin: 500,
-      estimatedTotal: 4530,
-      status: 'fits',
-      blockingReasons: []
-    })
-  })
-
-  it('容量超限（422 CONTEXT_CAPACITY_EXCEEDED）：details 数字预算映射为 exceeded 预算，不抛错', async () => {
-    const exceeded = createEasyFillError(
-      'CONTEXT_CAPACITY_EXCEEDED',
-      '完整文件集合超出模型上下文上限',
-      false,
-      {
-        file_count: 1,
-        total_input_tokens: 40000,
-        reserved_output_tokens: 4000,
-        safety_margin_tokens: 500,
-        total_required_tokens: 44500,
-        context_limit_tokens: 32000,
-        remaining_tokens: -12500,
-        exceeded_tokens: 12500
-      }
-    )
-    const request = vi.fn().mockRejectedValue(exceeded)
-    const client = { request } as unknown as BackendClient
-    const api = createTaskApi({ client })
-
-    const budget = await api.checkCapacity({
-      taskId: 'task-1',
-      binding: {
-        providerId: 'mock',
-        modelId: 'easyfill-direct-mock-v1',
-        adapterVersion: '1.0.0',
-        capabilityVersion: 'direct-context-v1'
-      }
-    })
-    expect(budget).toMatchObject({
-      status: 'exceeded',
-      providerLimit: 32000,
-      estimatedInput: 40000,
-      estimatedTotal: 44500,
-      // 阻断原因如实转述服务端固定文案
-      blockingReasons: ['完整文件集合超出模型上下文上限']
-    })
-  })
-
-  it('容量阶段的其他服务端错误按映射表归一后抛出', async () => {
-    const request = vi
-      .fn()
-      .mockRejectedValue(
-        createEasyFillError('FILE_UNREADABLE', '来源文件无法读取：文件为空', false)
-      )
-    const client = { request } as unknown as BackendClient
-    const api = createTaskApi({ client })
-
-    await expect(
-      api.checkCapacity({
-        taskId: 'task-1',
-        binding: {
-          providerId: 'mock',
-          modelId: 'm',
-          adapterVersion: '1',
-          capabilityVersion: 'v1'
-        }
-      })
-    ).rejects.toMatchObject({ code: 'TASK_FILE_READ_FAILED', retryable: true })
-  })
-
-  it('422 超限但 details 缺数字键：不编造预算，原错误上抛', async () => {
-    const malformed = createEasyFillError('CONTEXT_CAPACITY_EXCEEDED', '容量超限', false, {
-      file_count: 1
-    })
-    const request = vi.fn().mockRejectedValue(malformed)
-    const client = { request } as unknown as BackendClient
-    const api = createTaskApi({ client })
-
-    await expect(
-      api.checkCapacity({
-        taskId: 'task-1',
-        binding: {
-          providerId: 'mock',
-          modelId: 'm',
-          adapterVersion: '1',
-          capabilityVersion: 'v1'
-        }
-      })
-    ).rejects.toMatchObject({ code: 'CONTEXT_CAPACITY_EXCEEDED' })
-  })
-})
-
 describe('task-api 错误码映射（mapRemoteTaskError）', () => {
   it('映射表命中：服务端码替换为客户端既有码，message/details 保留', () => {
     const mapped = mapRemoteTaskError(
@@ -320,16 +191,13 @@ describe('task-api 错误码映射（mapRemoteTaskError）', () => {
     expect(mapped.details).toEqual({ reason: 'x' })
   })
 
-  it('FILE_* / 容量码归一为客户端来源读取失败码（retryable 对齐客户端语义表）', () => {
+  it('FILE_* / 输入一致性码归一为客户端来源读取失败码（retryable 对齐客户端语义表）', () => {
     for (const code of ['FILE_UNSUPPORTED', 'FILE_UNREADABLE', 'CONTEXT_CHECK_FAILED']) {
       expect(mapRemoteTaskError(createEasyFillError(code, 'x', false))).toMatchObject({
         code: 'TASK_FILE_READ_FAILED',
         retryable: true
       })
     }
-    expect(
-      mapRemoteTaskError(createEasyFillError('CONTEXT_CAPACITY_EXCEEDED', 'x', false))
-    ).toMatchObject({ code: 'PROVIDER_CONTEXT_REJECTED', retryable: true })
     expect(mapRemoteTaskError(createEasyFillError('TOKEN_EXPIRED', 'x', false))).toMatchObject({
       code: 'AUTH_TOKEN_EXPIRED',
       retryable: false

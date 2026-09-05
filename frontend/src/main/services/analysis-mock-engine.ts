@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import type {
   AnalysisStep,
-  ContextBudget,
   FieldDecision,
   FillTaskState,
   TaskFile,
@@ -40,7 +39,6 @@ export type MockScenario =
   | 'export_failure'
   | 'local_startup_failure'
   | 'file_read_failed'
-  | 'context_exceeded'
   | 'provider_rejected'
   | 'invalid_output'
   | 'write_failure'
@@ -54,7 +52,6 @@ const mockScenarios = new Set<MockScenario>([
   'export_failure',
   'local_startup_failure',
   'file_read_failed',
-  'context_exceeded',
   'provider_rejected',
   'invalid_output',
   'write_failure'
@@ -77,11 +74,10 @@ export function defaultProviderBinding(): FillTaskState['providerBinding'] {
   }
 }
 
-/** 六个固定分析步骤（全部 pending），对齐 mock 的 createMockAnalysisSteps。 */
+/** 五个固定分析步骤（全部 pending）；容量复核步骤已按产品决策移除（2026-09）。 */
 export function initialAnalysisSteps(): AnalysisStep[] {
   return [
     { id: 'prepare-files', label: '准备任务文件', status: 'pending' },
-    { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
     { id: 'submit-batch', label: '整批提交文件', status: 'pending' },
     { id: 'direct-analysis', label: '执行直接模型分析', status: 'pending' },
     { id: 'validate-output', label: '校验结构化输出', status: 'pending' },
@@ -145,14 +141,12 @@ export function completedAnalysisSteps(): AnalysisStep[] {
 // ===== 生成任务（generate）专用步骤序列与产物夹具 =====
 
 /**
- * 生成任务四步序列（全部 pending）：适配 → 容量 → 生成 → 产物登记。
- * id/label/status 结构与填表步骤同构（analysisStepSchema），供 task-progress
- * 按 taskType 切换渲染；check-capacity 与填表序列共用同一 id，保持容量语义对齐。
+ * 生成任务三步序列（全部 pending）：适配 → 生成 → 产物登记（容量复核步骤已
+ * 按产品决策移除，2026-09）。id/label/status 结构与填表步骤同构。
  */
 export function initialGenerationSteps(): AnalysisStep[] {
   return [
     { id: 'adapt-inputs', label: '适配来源材料', status: 'pending' },
-    { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
     { id: 'generate-output', label: '执行内容生成', status: 'pending' },
     { id: 'register-artifacts', label: '登记生成产物', status: 'pending' }
   ]
@@ -164,7 +158,7 @@ export function completedGenerationSteps(): AnalysisStep[] {
 }
 
 /**
- * 按任务类型取初始步骤序列：生成任务四步、填表任务六步。
+ * 按任务类型取初始步骤序列：生成任务三步、填表任务五步。
  * fill_task.taskType 落库前后共用的唯一分叉点，保证 draft 派生态与
  * 输入变化重置（applyFileCollectionChanged / applyPromptChanged）的步骤口径一致。
  */
@@ -371,69 +365,6 @@ export function deriveDraftTaskState(
     }
   }
   return state
-}
-
-// ===== 容量计算（含 context_exceeded 注入）=====
-
-/** 容量复核结果：budget 供落库与返回，progress/steps 供任务状态推进。 */
-export interface CapacityOutcome {
-  budget: ContextBudget
-  progress: number
-  steps: AnalysisStep[]
-}
-
-/**
- * Mock 容量计算：estimatedInput 与 mock 时代取同一组字面值（fits=11 000、
- * exceeded=36 000），文件真实内容在阶段 3 前不读取，因此不按文件推导。
- *
- * 超限注入语义与 mock 等价：scenario=context_exceeded 且来源数 ≥ 2 时判超限，
- * 移除一个来源后确定性恢复 fits（模拟用户缩减不可拆分输入集合后的重新估算）。
- */
-export function computeCapacityOutcome(
-  scenario: MockScenario,
-  sourceCount: number,
-  now: string
-): CapacityOutcome {
-  const exceeded = scenario === 'context_exceeded' && sourceCount >= 2
-  const budget = createMockBudget(exceeded ? 'exceeded' : 'fits', exceeded ? 36_000 : 11_000, now)
-  return {
-    budget,
-    progress: exceeded ? 32 : 42,
-    steps: stepsAt('check-capacity', 'completed')
-  }
-}
-
-/** 未完成容量检查时的占位 budget（文件读取失败路径，对齐 mock 的 unknown 形状）。 */
-export function unknownBudget(now: string): ContextBudget {
-  return createMockBudget('unknown', 0, now)
-}
-
-function createMockBudget(
-  status: ContextBudget['status'],
-  estimatedInput: number,
-  now: string
-): ContextBudget {
-  const reservedOutput = 4_000
-  const safetyMargin = 3_000
-  return {
-    providerId: mockProvider.providerId,
-    modelId: mockProvider.modelId,
-    // 契约中 capabilityVersion/maxContext 为可选字段，缺省回落夹具字面值。
-    capabilityVersion: mockProvider.capabilityVersion ?? 'direct-context-v1',
-    providerLimit: mockProvider.capabilities.maxContext ?? 32_000,
-    estimatedInput,
-    reservedOutput,
-    safetyMargin,
-    estimatedTotal: estimatedInput + reservedOutput + safetyMargin,
-    status,
-    checkedAt: now,
-    blockingReasons:
-      status === 'fits'
-        ? []
-        : status === 'exceeded'
-          ? ['完整文件集合预计超过 Mock Provider 上下文上限']
-          : ['尚未取得可确认的完整文件容量']
-  }
 }
 
 // ===== 分析失败注入 =====
@@ -743,7 +674,6 @@ function applyInputChanged(state: FillTaskState, now: string): FillTaskState {
     validationIssues: [],
     updatedAt: now
   }
-  delete next.contextBudget
   delete next.formSchema
   delete next.report
   delete next.outputFileRef

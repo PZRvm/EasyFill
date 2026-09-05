@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type {
   AnalysisStep,
-  ContextBudget,
   FieldDecision,
   FillReport,
   FillTaskState,
@@ -20,7 +19,7 @@ import {
   insertAnalysisVersion,
   listAnalysisVersions
 } from './analysis-version-repository'
-import type { AnalysisVersionRecord, AnalysisVersionStatus } from './analysis-version-repository'
+import type { AnalysisVersionStatus } from './analysis-version-repository'
 import { getFormSchema, saveFormSchema } from './form-schema-repository'
 import type { FormSchema } from './form-schema-repository'
 import { getFieldDecisions, saveFieldDecisions } from './field-decision-repository'
@@ -60,9 +59,8 @@ import type { StoredTaskArtifact, TaskArtifactType, NewTaskEvent } from './task-
 // - originalFileName ← 目标 task_file 的 name（无目标表时回落占位文案，对齐 Mock）；
 // - providerBinding ← 活动 analysis_version 行（providerId/modelId/adapterVersion/
 //   capabilityVersion）；
-// - contextBudget ← 活动版本行数值列（providerLimit/estimatedInput/reservedOutput/
-//   safetyMargin/status）+ budget_context_json（checkedAt/blockingReasons）；
-//   budget_context_json 缺失或损坏时整字段按"未完成容量检查"处理（省略键）；
+// - contextBudget：已随容量门禁移除（2026-09），聚合态不再派生该字段；
+//   analysis_version 的容量事实列保留但恒写 0/unknown（历史迁移兼容）；
 // - report / outputFileRef / reportRef / outputFileName ← 由 decisions +
 //   validationIssues + artifacts 在 load 时派生；"结果已生成"的判据是存在挂在
 //   当前活动版本行上的 output_excel 产物（版本 +1 后旧产物仅作历史保留，
@@ -80,9 +78,7 @@ import type { StoredTaskArtifact, TaskArtifactType, NewTaskEvent } from './task-
 //    适配器/错误列变化时走 updateTaskFile、库内多余行删除（deleteTaskFile）。
 // 3. 版本行 insert-if-absent：id 用 randomUUID()，fileSetHash 由调用方经 options 传入
 //    （聚合不推导哈希）；版本行已存在时保持身份事实不可变（provider/model/adapter/
-//    capability/file_set_hash/output_schema_version 一律不动），仅当本次携带
-//    contextBudget 时刷新容量事实列——Mock 语义中容量检查不产生新版本号，若不刷新，
-//    同版本稍后完成的容量检查将无法持久化。
+//    capability/file_set_hash/output_schema_version 一律不动）。
 // 4. form_schema 与 field_decision 挂到该版本：新版本直接保存；版本行已存在时按
 //    "先删后插"全量替换（审核流程在版本号不变的情况下修改决策，写一次语义会让
 //    submitReview 无法落库）。旧版本行及其 form_schema/decisions 一律不动（版本不可变）。
@@ -292,6 +288,13 @@ export function listTasksByOwner(db: Database.Database, ownerLocalId: string): T
     )
     .all(ownerLocalId) as Omit<FillTaskRow, 'presentation_json'>[]
   return rows.map(toTaskRecord)
+}
+
+/** 全库任务 ID 清单（仅 id 列，ID 生成专用）：fill_task.id 是表级主键，跨归属唯一。 */
+export function listAllTaskIds(db: Database.Database): string[] {
+  return (db.prepare('SELECT id FROM fill_task').all() as Array<{ id: string }>).map(
+    (row) => row.id
+  )
 }
 
 /** 服务端分页查询：statuses 为 null/空数组表示无状态约束（'all' 筛选）。 */
@@ -509,25 +512,6 @@ function parsePresentationJson(raw: string | null): { progress: number; steps: A
   return { progress, steps }
 }
 
-/** budget_context_json 容错解析：无 checkedAt 即视为该版本未完成容量检查。 */
-function parseBudgetContext(
-  raw: string | null
-): { checkedAt: string; blockingReasons: string[] } | undefined {
-  if (raw === null) return undefined
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null) return undefined
-    const record = parsed as Record<string, unknown>
-    if (typeof record.checkedAt !== 'string') return undefined
-    const blockingReasons = Array.isArray(record.blockingReasons)
-      ? record.blockingReasons.filter((reason): reason is string => typeof reason === 'string')
-      : []
-    return { checkedAt: record.checkedAt, blockingReasons }
-  } catch {
-    return undefined
-  }
-}
-
 /** 判断文件可变列（状态/适配器/错误）是否变化，变化才走 updateTaskFile。 */
 function fileStatusChanged(existing: TaskFile, incoming: TaskFile): boolean {
   return (
@@ -665,42 +649,18 @@ export function saveAggregate(
         capabilityVersion: state.providerBinding.capabilityVersion ?? '',
         // 提示词随版本行落库（§2.4：修改即新版本，版本行存在时此处不再触碰）。
         prompt: state.prompt,
-        // 容量未检查时数值列按 0/unknown 落库；budget_context_json 保持 NULL，
-        // load 端据此把 contextBudget 派生为缺省，不会读出伪容量。
-        contextLimit: state.contextBudget?.providerLimit ?? 0,
-        estimatedInput: state.contextBudget?.estimatedInput ?? 0,
-        reservedOutput: state.contextBudget?.reservedOutput ?? 0,
-        safetyMargin: state.contextBudget?.safetyMargin ?? 0,
-        budgetStatus: state.contextBudget?.status ?? 'unknown',
+        // 容量事实列已退役【2026-09 容量门禁移除】：列保留（历史迁移兼容）但
+        // 固定写 0/unknown，不再承载任何语义；budget_context_json 恒为 NULL。
+        contextLimit: 0,
+        estimatedInput: 0,
+        reservedOutput: 0,
+        safetyMargin: 0,
+        budgetStatus: 'unknown',
         outputSchemaVersion: options.outputSchemaVersion ?? AGGREGATE_OUTPUT_SCHEMA_VERSION,
         status: mapTaskStatusToVersionStatus(state.status)
       })
-      if (state.contextBudget) {
-        writeBudgetContextJson(db, versionRowId, state.contextBudget)
-      }
     } else {
       versionRowId = existingVersion.id
-      if (state.contextBudget) {
-        // Mock 语义中容量检查不产生新版本号：同版本稍后完成的容量检查必须能落库，
-        // 因此仅刷新容量事实列（版本身份列保持不可变）。
-        db.prepare(
-          `UPDATE analysis_version SET budget_status = ?, context_limit = ?,
-             estimated_input = ?, reserved_output = ?, safety_margin = ?,
-             budget_context_json = ?
-           WHERE id = ?`
-        ).run(
-          state.contextBudget.status,
-          state.contextBudget.providerLimit,
-          state.contextBudget.estimatedInput,
-          state.contextBudget.reservedOutput,
-          state.contextBudget.safetyMargin,
-          JSON.stringify({
-            checkedAt: state.contextBudget.checkedAt,
-            blockingReasons: state.contextBudget.blockingReasons
-          }),
-          versionRowId
-        )
-      }
     }
 
     // 4. 表单结构与字段决策挂到该版本：版本行已存在时先清后写（审核流程会在
@@ -780,39 +740,7 @@ export function saveAggregate(
   })
 }
 
-/** 新建版本行后补写 budget_context_json（insertAnalysisVersion 不感知该扩展列）。 */
-function writeBudgetContextJson(
-  db: Database.Database,
-  versionRowId: string,
-  budget: ContextBudget
-): void {
-  db.prepare('UPDATE analysis_version SET budget_context_json = ? WHERE id = ?').run(
-    JSON.stringify({ checkedAt: budget.checkedAt, blockingReasons: budget.blockingReasons }),
-    versionRowId
-  )
-}
-
 // ===== loadAggregate =====
-
-/** 活动版本行 + 检查上下文 → 契约 ContextBudget；数值列即容量事实，estimatedTotal 恒等于三项之和。 */
-function deriveContextBudget(
-  version: AnalysisVersionRecord,
-  context: { checkedAt: string; blockingReasons: string[] }
-): ContextBudget {
-  return {
-    providerId: version.providerId,
-    modelId: version.modelId,
-    capabilityVersion: version.capabilityVersion,
-    providerLimit: version.contextLimit,
-    estimatedInput: version.estimatedInput,
-    reservedOutput: version.reservedOutput,
-    safetyMargin: version.safetyMargin,
-    estimatedTotal: version.estimatedInput + version.reservedOutput + version.safetyMargin,
-    status: version.budgetStatus,
-    checkedAt: context.checkedAt,
-    blockingReasons: context.blockingReasons
-  }
-}
 
 /**
  * 读回完整 FillTaskState（派生域重组规则见模块头注释）。
@@ -873,15 +801,7 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
   // 任务提示词挂当前活动版本行（§2.4）：未填写（NULL）时省略键，与契约可选语义一致。
   if (activeVersion.prompt !== null) state.prompt = activeVersion.prompt
 
-  // 容量上下文：budget_context_json 有 checkedAt 才视为已完成容量检查。
-  const budgetContext = parseBudgetContext(
-    (
-      db
-        .prepare('SELECT budget_context_json FROM analysis_version WHERE id = ?')
-        .get(activeVersion.id) as { budget_context_json: string | null }
-    ).budget_context_json
-  )
-  if (budgetContext) state.contextBudget = deriveContextBudget(activeVersion, budgetContext)
+  // 容量上下文派生已随容量门禁移除（2026-09）：contextBudget 不再出现在聚合态。
 
   if (formSchema) state.formSchema = formSchema
 

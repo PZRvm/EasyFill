@@ -1,5 +1,4 @@
 import type {
-  ContextBudget,
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
@@ -31,8 +30,6 @@ export const tasksApi = Object.freeze({
     invokeEasyFill(IPC_CHANNELS.tasks.removeTaskFile, { taskId, taskFileId }),
   prepareFiles: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.prepareFiles, { taskId }),
-  checkCapacity: (taskId: string): Promise<ContextBudget> =>
-    invokeEasyFill(IPC_CHANNELS.tasks.checkCapacity, { taskId }),
   analyze: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.analyze, { taskId }),
   cancel: (taskId: string): Promise<FillTaskState> =>
@@ -54,6 +51,10 @@ export const tasksApi = Object.freeze({
       IPC_CHANNELS.tasks.updatePrompt,
       prompt === undefined ? { taskId } : { taskId, prompt }
     ),
+  // 修改任务名称【用户实测反馈】：草稿建立后名称仍可编辑（默认名可修正），
+  // 名称不参与输入指纹，改名不派生新 Analysis Version。
+  updateName: (taskId: string, name: string): Promise<FillTaskState> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.updateName, { taskId, name }),
   // 阶段 4：重新执行入口（仅完成/失败任务可进入，编辑后完整重跑产生新版本）。
   startRerun: (taskId: string): Promise<FillTaskState> =>
     invokeEasyFill(IPC_CHANNELS.tasks.startRerun, { taskId }),

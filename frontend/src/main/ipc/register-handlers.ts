@@ -15,7 +15,6 @@ import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
 import {
   addSourceFilesFromLibraryInputSchema,
-  contextBudgetSchema,
   createTaskDraftInputSchema,
   fillTaskStateSchema,
   submitReviewInputSchema,
@@ -25,7 +24,8 @@ import {
   taskFileSchema,
   taskIdInputSchema,
   taskListQuerySchema,
-  updateTaskPromptInputSchema
+  updateTaskPromptInputSchema,
+  updateTaskNameInputSchema
 } from '@shared/contracts/task'
 import { normalizeEasyFillError } from '@shared/errors'
 import { IPC_CHANNELS, type IpcChannel } from '@shared/ipc-channels'
@@ -165,12 +165,8 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     fillTaskStateSchema,
     ({ taskId }) => service.prepareTaskFiles(taskId)
   )
-  registerValidatedHandler(
-    IPC_CHANNELS.tasks.checkCapacity,
-    taskIdInputSchema,
-    contextBudgetSchema,
-    ({ taskId }) => service.checkTaskCapacity(taskId)
-  )
+  // 容量复核 IPC（tasks:check-capacity）已随容量门禁移除（2026-09）：
+  // 客户端不再有独立的容量检查动作，准备与生成由开始动作一体完成。
   registerValidatedHandler(
     IPC_CHANNELS.tasks.analyze,
     taskIdInputSchema,
@@ -214,6 +210,14 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     updateTaskPromptInputSchema,
     fillTaskStateSchema,
     ({ taskId, prompt }) => service.updateTaskPrompt(taskId, prompt)
+  )
+  // 任务名称修改【用户实测反馈】：默认名「未命名任务」需要可修正；名称可编辑，
+  // trim 与长度上限在边界执行，可编辑状态门槛由服务层裁决。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.updateName,
+    updateTaskNameInputSchema,
+    fillTaskStateSchema,
+    ({ taskId, name }) => service.updateTaskName(taskId, name)
   )
   // 阶段 4：重新执行入口——进入编辑态；是否可重执行由服务层状态门槛裁决。
   registerValidatedHandler(

@@ -17,7 +17,7 @@ import { computeFileSetHash } from './analysis-mock-engine'
 // 1. real 登录经后端（login_name 映射、Session 构造、Token 落 credential-store、
 //    任务域请求携带 Bearer 头）；
 // 2. 生成任务 real 全链路：prepare（createTask 幂等键 + remote_task_id 落库 +
-//    multipart 整批上传 + 服务端容量精算映射）→ checkCapacity 读回 → confirm
+//    multipart 整批上传）→ confirm（容量精算已移除，2026-09）
 //    （prompt 原文重提交 + Markdown 产物登记 + 服务端指纹对账）；
 // 3. 同输入重试幂等命中；重新执行改提示词 → 新指纹 → 再次 createTask；
 // 4. 失败路径：容量超限 422 → 超限预算态（非任务错误）；上传失败 → 错误码映射 +
@@ -54,38 +54,11 @@ const BINDING_PAYLOAD = {
   capability_version: 'direct-context-v1'
 }
 
-/** 服务端精算通过预算（snake_case CapacityBudget）。 */
-const PASSED_BUDGET_PAYLOAD = {
-  files: [
-    { file_name: '来源.txt', content_hash: HASH_64, character_count: 40, estimated_tokens: 10 }
-  ],
-  file_count: 1,
-  total_input_tokens: 10,
-  reserved_output_tokens: 4000,
-  safety_margin_tokens: 500,
-  context_limit_tokens: 32000,
-  total_required_tokens: 4510,
-  remaining_tokens: 27490,
-  passed: true
-}
-
-/** 422 超限错误信封 details（与后端 _capacity_exceeded_details 同形）。 */
-const EXCEEDED_DETAILS = {
-  file_count: 1,
-  total_input_tokens: 40000,
-  reserved_output_tokens: 4000,
-  safety_margin_tokens: 500,
-  total_required_tokens: 44500,
-  context_limit_tokens: 32000,
-  remaining_tokens: -12500,
-  exceeded_tokens: 12500
-}
-
 /** 远程任务状态视图（GET /api/tasks/{id}）。 */
 const STATUS_PAYLOAD = {
   task_id: 'remote-task-1',
   client_task_id: 'task-direct-1',
-  status: 'capacity_checked',
+  status: 'files_received',
   task_type: 'generate',
   analysis_version: 1,
   error_code: null,
@@ -110,9 +83,19 @@ interface RecordedCall {
 class StubBackend {
   readonly calls: RecordedCall[] = []
   private readonly seenFingerprints = new Set<string>()
-  capacityMode: 'fits' | 'exceeded' = 'fits'
-  uploadError: { code: string; message: string; status: number } | null = null
-  generateError: { code: string; message: string; status: number; retryable: boolean } | null = null
+  uploadError: {
+    code: string
+    message: string
+    status: number
+    details?: Record<string, string>
+  } | null = null
+  generateError: {
+    code: string
+    message: string
+    status: number
+    retryable: boolean
+    details?: Record<string, string>
+  } | null = null
   generateMarkdown = '# 真实链路生成结果\n\n- 来自后端 Mock Provider'
   /** 非空时生成响应的 artifact_meta.content_hash 用该值（模拟服务端元数据缺陷）。 */
   artifactHashOverride: string | null = null
@@ -156,7 +139,9 @@ class StubBackend {
       })
     }
     if (url.pathname === '/api/tasks/remote-task-1/files' && method === 'POST') {
-      if (this.uploadError) return this.error(this.uploadError, this.uploadError.status)
+      if (this.uploadError) {
+        return this.error(this.uploadError, this.uploadError.status, this.uploadError.details)
+      }
       return this.json({
         task_id: 'remote-task-1',
         status: 'files_received',
@@ -166,17 +151,6 @@ class StubBackend {
         ]
       })
     }
-    if (url.pathname === '/api/tasks/remote-task-1/capacity-check' && method === 'POST') {
-      if (this.capacityMode === 'exceeded') {
-        return this.error(
-          { code: 'CONTEXT_CAPACITY_EXCEEDED', message: '完整文件集合超出模型上下文上限' },
-          422,
-          EXCEEDED_DETAILS,
-          false
-        )
-      }
-      return this.json(PASSED_BUDGET_PAYLOAD)
-    }
     if (url.pathname === '/api/tasks/remote-task-1' && method === 'GET') {
       return this.json(STATUS_PAYLOAD)
     }
@@ -185,7 +159,7 @@ class StubBackend {
         return this.error(
           this.generateError,
           this.generateError.status,
-          undefined,
+          this.generateError.details,
           this.generateError.retryable
         )
       }
@@ -217,7 +191,7 @@ class StubBackend {
   private error(
     error: { code: string; message: string },
     status: number,
-    details?: Record<string, number>,
+    details?: Record<string, number | string>,
     retryable = false
   ): Response {
     return new Response(
@@ -363,18 +337,16 @@ describe('real 模式：注册登录分派', () => {
 })
 
 describe('real 模式：生成任务全链路', () => {
-  it('prepare：createTask 幂等键 + remote_task_id 落库 + multipart 整批上传 + 预算映射', async () => {
+  it('prepare：createTask 幂等键 + remote_task_id 落库 + multipart 整批上传', async () => {
     const { service, backend, dbPath } = await setupReal()
     const taskId = await driveGenerateDraft(service)
     const prepared = await service.prepareTaskFiles(taskId)
 
-    // 远程调用序：createTask → upload → getTaskStatus（取绑定）→ capacity-check
+    // 远程调用序：createTask → upload（容量精算端点已移除，2026-09）
     expect(backend.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
       'POST /api/auth/login',
       'POST /api/tasks',
-      'POST /api/tasks/remote-task-1/files',
-      'GET /api/tasks/remote-task-1',
-      'POST /api/tasks/remote-task-1/capacity-check'
+      'POST /api/tasks/remote-task-1/files'
     ])
     // createTask 请求体：client_task_id=本地任务 ID、task_type、file_set_hash、prompt 原文
     const createBody = JSON.parse(
@@ -393,25 +365,9 @@ describe('real 模式：生成任务全链路', () => {
     expect(uploadBody).toBeInstanceOf(FormData)
     const uploaded = (uploadBody as FormData).getAll('files') as File[]
     expect(uploaded.map((file) => file.name)).toEqual(['来源.txt'])
-    // 服务端精算预算（snake_case）映射为客户端 ContextBudget（camelCase）
-    expect(prepared.status).toBe('checking_context')
-    expect(prepared.contextBudget).toMatchObject({
-      providerId: 'mock',
-      modelId: 'easyfill-direct-mock-v1',
-      capabilityVersion: 'direct-context-v1',
-      providerLimit: 32000,
-      estimatedInput: 10,
-      reservedOutput: 4000,
-      safetyMargin: 500,
-      estimatedTotal: 4510,
-      status: 'fits',
-      blockingReasons: []
-    })
-    // checkCapacity 只读回服务端精算结果（不重算、不用本地粗估）
-    expect(service.checkTaskCapacity(taskId)).toMatchObject({
-      status: 'fits',
-      providerLimit: 32000
-    })
+    // 容量门禁已移除：上传完成回到 draft（文件就绪），无容量中转态与预算字段。
+    expect(prepared.status).toBe('draft')
+    expect(prepared.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
   })
 
   it('confirm：prompt 原文重提交 → 服务端 Markdown 经产物登记路径落盘并 completed', async () => {
@@ -448,8 +404,7 @@ describe('real 模式：生成任务全链路', () => {
     // 模拟"失败/取消后同输入重试"：取消回到可编辑态，再次 prepare（renderer 重试路径）
     service.cancelTask(taskId)
     const reprepared = await service.prepareTaskFiles(taskId)
-    expect(reprepared.status).toBe('checking_context')
-    expect(reprepared.contextBudget).toMatchObject({ status: 'fits' })
+    expect(reprepared.status).toBe('draft')
 
     // 两次 createTask 同指纹（服务端幂等命中不产生新版本），upload 允许重传
     expect(backend.callsWith('POST', '/api/tasks')).toHaveLength(2)
@@ -482,27 +437,6 @@ describe('real 模式：生成任务全链路', () => {
     expect(completed.artifacts?.filter((item) => item.artifactType === 'markdown')).toHaveLength(2)
   })
 
-  it('容量超限（422）：映射为超限预算态而非任务错误，生成被容量门禁拦截', async () => {
-    const { service, backend } = await setupReal()
-    backend.capacityMode = 'exceeded'
-    const taskId = await driveGenerateDraft(service)
-
-    const prepared = await service.prepareTaskFiles(taskId)
-    expect(prepared.status).toBe('checking_context')
-    expect(prepared.contextBudget).toMatchObject({
-      status: 'exceeded',
-      estimatedInput: 40000,
-      estimatedTotal: 44500,
-      providerLimit: 32000
-    })
-    // 阻断原因如实转述服务端固定文案
-    expect(prepared.contextBudget?.blockingReasons).toHaveLength(1)
-    expect(service.checkTaskCapacity(taskId)).toMatchObject({ status: 'exceeded' })
-    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
-      code: 'TASK_CONTEXT_NOT_READY'
-    })
-  })
-
   it('上传失败（FILE_UNSUPPORTED）：映射为 TASK_FILE_READ_FAILED + 文件级失败 + 重试恢复', async () => {
     const { service, backend } = await setupReal()
     backend.uploadError = {
@@ -527,6 +461,48 @@ describe('real 模式：生成任务全链路', () => {
     expect(completed.status).toBe('completed')
   })
 
+  it('适配失败携带 details.file_name 时只标记元凶文件，其余文件不陪绑', async () => {
+    // 两份来源（一份文字、一份"图片"）：复刻"图片类文件 MarkItDown 提不出文本"
+    // 的真实场景，服务端 400 在 details.file_name 里点名元凶。
+    const extraDir = await mkdtemp(join(tmpdir(), 'easyfill-culprit-'))
+    const textPath = join(extraDir, '有文字材料.txt')
+    const imagePath = join(extraDir, '图片材料.jpg')
+    await writeFile(textPath, '可读正文内容', 'utf8')
+    await writeFile(imagePath, 'fake-jpeg-bytes', 'utf8')
+    const { service, backend } = await setupReal({
+      dialogs: {
+        showOpenDialog: async () => ({ canceled: false, filePaths: [textPath, imagePath] }),
+        showSaveDialog: async () => ({ canceled: true, filePath: '' })
+      }
+    })
+    backend.uploadError = {
+      code: 'FILE_UNREADABLE',
+      message: '来源文件无法读取：适配产出为空或不包含可读内容',
+      status: 400,
+      details: { file_name: '图片材料.jpg' }
+    }
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '定位测试',
+      prompt: '汇总'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await expect(service.prepareTaskFiles(draft.taskId)).rejects.toMatchObject({
+      code: 'TASK_FILE_READ_FAILED',
+      retryable: true
+    })
+    const failed = service.getTask(draft.taskId)
+    expect(failed.status).toBe('failed')
+    const byName = new Map((failed.sourceFiles ?? []).map((file) => [file.fileName, file]))
+    // 元凶文件红字点名（消息如实透传服务端文案）；无辜文件保持 pending 等待重试。
+    expect(byName.get('图片材料.jpg')).toMatchObject({
+      status: 'failed',
+      error: { message: '来源文件无法读取：适配产出为空或不包含可读内容' }
+    })
+    expect(byName.get('有文字材料.txt')).toMatchObject({ status: 'pending' })
+    await rm(extraDir, { recursive: true, force: true })
+  })
+
   it('生成失败（PROVIDER_TIMEOUT）：failed 态定位 generate-output 步骤，错误码直传', async () => {
     const { service, backend } = await setupReal()
     backend.generateError = {
@@ -543,6 +519,52 @@ describe('real 模式：生成任务全链路', () => {
     expect(failed.steps.find((step) => step.id === 'generate-output')).toMatchObject({
       status: 'failed'
     })
+  })
+
+  it('生成阶段适配失败携带 file_name：只标记元凶文件，其余文件回 pending', async () => {
+    // 两份来源，生成时服务端报元凶（复刻扫描件适配为空的场景定位链路）。
+    const extraDir = await mkdtemp(join(tmpdir(), 'easyfill-gen-culprit-'))
+    const textPath = join(extraDir, '有文字材料.txt')
+    const imageishPath = join(extraDir, '扫描材料.txt')
+    await writeFile(textPath, '可读正文内容', 'utf8')
+    await writeFile(imageishPath, '另一份正文', 'utf8')
+    const { service, backend } = await setupReal({
+      dialogs: {
+        showOpenDialog: async () => ({
+          canceled: false,
+          filePaths: [textPath, imageishPath]
+        }),
+        showSaveDialog: async () => ({ canceled: true })
+      }
+    })
+    backend.generateError = {
+      code: 'FILE_UNREADABLE',
+      message: '来源文件无法读取：适配产出为空或不包含可读内容',
+      status: 400,
+      retryable: false,
+      details: { file_name: '扫描材料.txt' }
+    }
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '定位任务',
+      prompt: '汇总'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.prepareTaskFiles(draft.taskId)
+
+    await expect(service.confirmTask(draft.taskId)).rejects.toMatchObject({
+      code: 'TASK_FILE_READ_FAILED',
+      retryable: true
+    })
+    const failed = service.getTask(draft.taskId)
+    expect(failed.status).toBe('failed')
+    const byName = new Map((failed.sourceFiles ?? []).map((file) => [file.fileName, file]))
+    expect(byName.get('扫描材料.txt')).toMatchObject({
+      status: 'failed',
+      error: { message: '来源文件无法读取：适配产出为空或不包含可读内容' }
+    })
+    expect(byName.get('有文字材料.txt')).toMatchObject({ status: 'pending' })
+    await rm(extraDir, { recursive: true, force: true })
   })
 
   it('产物指纹与服务端不一致：按生成产物无效失败，不登记半可信产物', async () => {
@@ -584,7 +606,6 @@ describe('real 模式：填表任务保持 Mock', () => {
     await service.setTargetFile(draft.taskId)
     await service.addSourceFiles(draft.taskId)
     await service.prepareTaskFiles(draft.taskId)
-    service.checkTaskCapacity(draft.taskId)
     const analyzed = service.analyzeTask(draft.taskId)
 
     // Mock 决策与 Form Schema（本地引擎），除登录外零任务域后端调用

@@ -25,7 +25,7 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 // - FILE_UNSUPPORTED / FILE_UNREADABLE / CONTEXT_CHECK_FAILED → TASK_FILE_READ_FAILED
 //   （retryable，来源文件读取/适配失败既有码；重试语义=重新准备并整批重传）；
 // - CONTEXT_CAPACITY_EXCEEDED（容量阶段之外意外出现）→ PROVIDER_CONTEXT_REJECTED
-//   （retryable；容量阶段的超限不走错误码，而是映射为超限 ContextBudget 既有展示语义）；
+//   （retryable；容量超限错误码已随容量门禁移除，2026-09）；
 // - TOKEN_EXPIRED → AUTH_TOKEN_EXPIRED（客户端会话过期历史码，retryable=false）；
 // - PROVIDER_TIMEOUT / AUTH_REQUIRED / TASK_INVALID_STATE / TASK_NOT_FOUND / FORBIDDEN /
 //   INVALID_REQUEST / REQUEST_FAILED / INTERNAL_ERROR 与传输层 BACKEND_* 直传不映射。

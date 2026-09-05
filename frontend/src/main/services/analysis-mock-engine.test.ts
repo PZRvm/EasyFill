@@ -33,7 +33,7 @@ import {
 // analysis-mock-engine 纯函数单测【阶段 4 步骤 4】：引擎此前仅由
 // easyfill-service 集成测试间接覆盖，本文件补齐引擎级用例，重点覆盖生成场景：
 // 1. Markdown 产物夹具确定性（同输入必同输出、顺序无关、非空与长度上限）；
-// 2. 生成四步序列与既有填表步骤的结构同构（analysisStepSchema 对齐）；
+// 2. 生成三步序列与既有填表步骤的结构同构（analysisStepSchema 对齐）；
 // 3. 提示词版本化（prompt 指纹参与输入指纹，applyPromptChanged 派生新版本）；
 // 4. 文件名标记触发生成失败（超时 / Provider 拒绝 / 结构化异常三映射）；
 // 5. 负向断言——生成场景不产出 formSchema / decisions 等表单结构。
@@ -135,11 +135,10 @@ describe('buildGenerationMarkdown：确定性 Markdown 产物夹具', () => {
 })
 
 describe('生成步骤序列', () => {
-  it('四步序列（适配 → 容量 → 生成 → 产物登记）对齐 analysisStepSchema', () => {
+  it('三步序列（适配 → 生成 → 产物登记）对齐 analysisStepSchema（容量步骤已移除）', () => {
     const steps = initialGenerationSteps()
     expect(steps.map((step) => step.id)).toEqual([
       'adapt-inputs',
-      'check-capacity',
       'generate-output',
       'register-artifacts'
     ])
@@ -154,14 +153,13 @@ describe('生成步骤序列', () => {
     const steps = generationStepsAt('generate-output', 'failed')
     expect(steps).toEqual([
       { id: 'adapt-inputs', label: '适配来源材料', status: 'completed' },
-      { id: 'check-capacity', label: '复核上下文容量', status: 'completed' },
       { id: 'generate-output', label: '执行内容生成', status: 'failed' },
       { id: 'register-artifacts', label: '登记生成产物', status: 'pending' }
     ])
     expect(completedGenerationSteps().every((step) => step.status === 'completed')).toBe(true)
   })
 
-  it('按任务类型取初始步骤：生成四步 / 填表六步', () => {
+  it('按任务类型取初始步骤：生成三步 / 填表五步', () => {
     expect(initialStepsForTaskType('generate')).toEqual(initialGenerationSteps())
     expect(initialStepsForTaskType('form_fill')).toEqual(initialAnalysisSteps())
   })

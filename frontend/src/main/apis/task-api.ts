@@ -1,15 +1,12 @@
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
-import type { ContextBudget } from '@shared/contracts/task'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
-import { nowCstIso } from '../database'
 import type { BackendClient } from '../services/backend-client/client'
 
 // 任务域客户端封装【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
 // 六个生成链路端点（创建 / 整批上传 / 容量复核 / 生成触发 / 状态查询 / 取消）的
 // 传输封装 + 服务端 snake_case 载荷到客户端 camelCase 契约的映射。
 //
-// 映射层边界（计划步骤 10 冻结）：budget 的 snake_case → ContextBudget 映射与
 // 服务端错误码 → 客户端错误码映射只允许在本文件（main/apis）内做，
 // shared/contracts 保持冻结不动。
 //
@@ -88,13 +85,6 @@ export interface TaskApi {
     status: string
     fileCount: number
   }>
-  /**
-   * POST /api/tasks/{id}/capacity-check：服务端精算并把 snake_case 预算映射为
-   * 客户端 ContextBudget（binding 为预算展示所需的四元组，经 getTaskStatus 取得）。
-   * 容量超限（422 CONTEXT_CAPACITY_EXCEEDED）同样返回映射后的 exceeded 预算
-   * （沿用客户端"超限预算 + 阻断原因"既有语义），不抛错。
-   */
-  checkCapacity(request: { taskId: string; binding: RemoteProviderBinding }): Promise<ContextBudget>
   /** POST /api/tasks/{id}/generate：触发同步生成，Markdown 产物经响应返回。 */
   generate(request: { taskId: string; prompt: string }): Promise<RemoteGenerationResult>
   /** GET /api/tasks/{id}：查询远端任务状态（脱敏视图，绑定四元组随载荷返回）。 */
@@ -155,30 +145,6 @@ const filesUploadedDataSchema = z
   })
   .strict()
 
-/** 服务端 CapacityBudget（步骤 6 冻结，全 snake_case + extra=forbid）。 */
-const capacityBudgetDataSchema = z
-  .object({
-    files: z.array(
-      z
-        .object({
-          file_name: z.string().min(1),
-          content_hash: z.string().min(1),
-          character_count: z.number().int().nonnegative(),
-          estimated_tokens: z.number().int().nonnegative()
-        })
-        .strict()
-    ),
-    file_count: z.number().int().nonnegative(),
-    total_input_tokens: z.number().int().nonnegative(),
-    reserved_output_tokens: z.number().int().nonnegative(),
-    safety_margin_tokens: z.number().int().nonnegative(),
-    context_limit_tokens: z.number().int().positive(),
-    total_required_tokens: z.number().int().nonnegative(),
-    remaining_tokens: z.number().int(),
-    passed: z.boolean()
-  })
-  .strict()
-
 const generationResultDataSchema = z
   .object({
     task_id: z.string().min(1),
@@ -229,8 +195,6 @@ const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: 
   FILE_UNSUPPORTED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   FILE_UNREADABLE: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   CONTEXT_CHECK_FAILED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
-  // 生成阶段的容量拒绝（容量阶段已前置拦截，此处属意外路径）→ 客户端容量拒绝码
-  CONTEXT_CAPACITY_EXCEEDED: { code: 'PROVIDER_CONTEXT_REJECTED', retryable: true },
   // 会话过期：客户端历史码为 AUTH_TOKEN_EXPIRED（与服务端 TOKEN_EXPIRED 同语义）
   TOKEN_EXPIRED: { code: 'AUTH_TOKEN_EXPIRED', retryable: false }
 }
@@ -246,86 +210,6 @@ export function mapRemoteTaskError(error: unknown): EasyFillError {
   const mapping = REMOTE_ERROR_MAPPINGS[normalized.code]
   if (!mapping) return normalized
   return { ...normalized, code: mapping.code, retryable: mapping.retryable }
-}
-
-// ===== 预算映射（snake_case CapacityBudget → 客户端 camelCase ContextBudget） =====
-
-/** 映射所需的非负整数键集合（422 超限 details 与成功载荷同形，见后端 _capacity_exceeded_details）。 */
-interface BudgetNumbers {
-  totalInputTokens: number
-  reservedOutputTokens: number
-  safetyMarginTokens: number
-  totalRequiredTokens: number
-  contextLimitTokens: number
-}
-
-/** 服务端载荷键 → 客户端字段的一一映射（estimatedInput=总输入，providerLimit=上限）。 */
-function toContextBudget(
-  numbers: BudgetNumbers,
-  binding: RemoteProviderBinding,
-  passed: boolean,
-  blockingReasons: string[],
-  checkedAt: string
-): ContextBudget {
-  return {
-    providerId: binding.providerId,
-    modelId: binding.modelId,
-    capabilityVersion: binding.capabilityVersion,
-    providerLimit: numbers.contextLimitTokens,
-    estimatedInput: numbers.totalInputTokens,
-    reservedOutput: numbers.reservedOutputTokens,
-    safetyMargin: numbers.safetyMarginTokens,
-    estimatedTotal: numbers.totalRequiredTokens,
-    status: passed ? 'fits' : 'exceeded',
-    checkedAt,
-    blockingReasons
-  }
-}
-
-/**
- * 容量超限（422）错误 → exceeded ContextBudget：
- * 服务端超限不走成功载荷，预算数字在 error.details（全数字键，与成功载荷同形，
- * 见后端 _capacity_exceeded_details）；缺失必需键视为不可信错误，原样抛回。
- */
-function exceededBudgetFromError(
-  error: EasyFillError,
-  binding: RemoteProviderBinding,
-  checkedAt: string
-): ContextBudget {
-  const details = error.details ?? {}
-  const read = (key: string): number | null => {
-    const value = details[key]
-    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
-  }
-  const totalInputTokens = read('total_input_tokens')
-  const reservedOutputTokens = read('reserved_output_tokens')
-  const safetyMarginTokens = read('safety_margin_tokens')
-  const totalRequiredTokens = read('total_required_tokens')
-  const contextLimitTokens = read('context_limit_tokens')
-  if (
-    totalInputTokens === null ||
-    reservedOutputTokens === null ||
-    safetyMarginTokens === null ||
-    totalRequiredTokens === null ||
-    contextLimitTokens === null
-  ) {
-    // details 形状异常：不能编造预算数字，按原错误上抛（交由上层映射为任务失败态）
-    throw error
-  }
-  return toContextBudget(
-    {
-      totalInputTokens,
-      reservedOutputTokens,
-      safetyMarginTokens,
-      totalRequiredTokens,
-      contextLimitTokens
-    },
-    binding,
-    false,
-    // 阻断原因使用服务端固定文案（如实转述，不额外编造）
-    [error.message],
-    checkedAt
-  )
 }
 
 /** 任务 ID 与路径拼接：仅接受任务域 ID 字符形态，杜绝路径注入。 */
@@ -384,47 +268,6 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
       })
       const parsed = filesUploadedDataSchema.parse(data)
       return { taskId: parsed.task_id, status: parsed.status, fileCount: parsed.file_count }
-    },
-
-    async checkCapacity(request: {
-      taskId: string
-      binding: RemoteProviderBinding
-    }): Promise<ContextBudget> {
-      try {
-        const data = await client.request<unknown>(taskPath(request.taskId, '/capacity-check'), {
-          method: 'POST'
-        })
-        const parsed = capacityBudgetDataSchema.parse(data)
-        // passed=true 的预算恒有 blockingReasons=[]；超限走下方 422 分支
-        return toContextBudget(
-          {
-            totalInputTokens: parsed.total_input_tokens,
-            reservedOutputTokens: parsed.reserved_output_tokens,
-            safetyMarginTokens: parsed.safety_margin_tokens,
-            totalRequiredTokens: parsed.total_required_tokens,
-            contextLimitTokens: parsed.context_limit_tokens
-          },
-          request.binding,
-          parsed.passed,
-          [],
-          nowCstIso()
-        )
-      } catch (error) {
-        // 容量超限不是异常态：服务端 422 携带同形数字预算，映射为客户端
-        // "超限预算 + 阻断原因"（既有 UI 分段展示语义），其余错误按映射表抛回。
-        if (
-          typeof error === 'object' &&
-          error !== null &&
-          (error as { code?: unknown }).code === 'CONTEXT_CAPACITY_EXCEEDED'
-        ) {
-          return exceededBudgetFromError(
-            normalizeEasyFillError(error),
-            request.binding,
-            nowCstIso()
-          )
-        }
-        throw mapRemoteTaskError(error)
-      }
     },
 
     async generate(request: { taskId: string; prompt: string }): Promise<RemoteGenerationResult> {

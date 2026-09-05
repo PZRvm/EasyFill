@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 // generation-flow E2E 的真实 Flask 后端夹具【阶段 5 步骤 10 → 2026-09-04 MySQL 迁移】：
 // 以子进程拉起 backend/ 的真实应用（与开发入口一致：flask --app src.app run），
 // 供 Electron 侧以 EASYFILL_BACKEND_CONNECTION=real + EASYFILL_FLASK_BASE_URL 注入
-// 走完整生成链路（创建 → 上传 → 容量 → 生成）。
+// 走完整生成链路（创建 → 上传 → 生成，容量精算已移除）。
 //
 // 数据库口径（2026-09-04 引擎切换，步骤 8）：
 // - 每轮运行经 backend/.venv python 内联脚本 CREATE SCHEMA easyfill_e2e_<ts>_
@@ -98,7 +98,11 @@ export async function startFlaskBackend(): Promise<FlaskTestBackend> {
     EASYFILL_DATABASE_URL: schemaDsn,
     EASYFILL_SECRET_KEY: E2E_SECRET_KEY,
     EASYFILL_LOG_LEVEL: 'WARNING',
-    PYTHONUNBUFFERED: '1'
+    PYTHONUNBUFFERED: '1',
+    // 百炼为国内端点：强制直连，绕过开发者系统代理（代理 TLS 拦截会导致
+    // 生成链路 ConnectError → 504，2026-09-05 实测）
+    NO_PROXY: 'dashscope.aliyuncs.com',
+    no_proxy: 'dashscope.aliyuncs.com'
   }
   const schemaEnv = {
     ...process.env,

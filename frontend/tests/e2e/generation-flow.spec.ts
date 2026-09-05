@@ -16,7 +16,7 @@ import {
 
 // 阶段 4 E2E【PRD 3.5/3.6/3.8】→ 阶段 5 步骤 10 真实链路改造：
 // 生成闭环与填表带提示词两项用例改为 real 模式——经 Flask 子进程夹具（真实后端
-// + Mock Provider）走创建 → 上传 → 容量精算 → 生成全链路；填表任务分析仍为本地
+// + Mock Provider）走创建 → 上传 → 生成全链路（容量精算已移除）；填表任务分析仍为本地
 // Mock（真实填表分析属阶段 6，进度页有显式提示）。韧性三态不依赖后端，保持 mock
 // 模式回归。全部用例走真实 Electron Preload 入口与真实本地 SQLite（v2 结构）。
 
@@ -95,7 +95,8 @@ async function login(page: Page): Promise<void> {
 }
 
 // 生成链路的隐私确认与主按钮：文案只覆盖来源材料（无目标表口径）；主按钮在
-// 首次生成与重新执行编辑态分别为"开始生成"/"保存并重新执行"。
+// 首次生成与重新执行编辑态分别为"开始生成"/"保存并重新执行"。一键动作内
+// 串行完成 名称/提示词落库 → 文件准备（上传）→ 生成（容量门禁已移除）。
 async function startGeneration(page: Page): Promise<void> {
   const privacyConfirmation = page.getByRole('checkbox', {
     name: /份来源材料完整发送/
@@ -138,8 +139,7 @@ test('生成任务闭环、重新执行新版本与重启持久', async () => {
     })
     expect(connectionMode).toBe('real')
 
-    // 生成任务的草稿门禁要求提示词先行（ensureDraft 拦截空提示词的首个文件动作），
-    // 因此先填提示词再加入来源；必填门禁在容量通过后以"清空再恢复"的方式验证。
+    // 生成任务的开始门禁要求提示词先行（开始按钮与确认框禁用并点名缺口）。
     await page.getByRole('button', { name: '新建填表任务' }).click()
     await page.getByRole('radio', { name: '生成任务' }).check()
     await expect(page.getByRole('button', { name: '选择目标工作簿' })).toHaveCount(0)
@@ -147,12 +147,10 @@ test('生成任务闭环、重新执行新版本与重启持久', async () => {
     await expect(page.getByText('先填写任务提示词，告诉 AI 要生成什么')).toBeVisible()
     await page.getByLabel('任务提示词').fill(firstPrompt)
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    // 真实链路：prepare 一次 IPC 内完成创建 → 整批上传 → 服务端容量精算。
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
 
-    // 必填门禁：清空提示词后"开始生成"不可用（填表任务口径则是选填），恢复后解除。
+    // 必填门禁：清空提示词后确认框与"开始生成"不可用（填表任务口径则是选填）。
     await page.getByLabel('任务提示词').fill('')
+    await expect(page.getByRole('checkbox', { name: /完整发送/ })).toBeDisabled()
     await expect(page.getByRole('button', { name: '开始生成' })).toBeDisabled()
     await page.getByLabel('任务提示词').fill(firstPrompt)
 
@@ -177,8 +175,6 @@ test('生成任务闭环、重新执行新版本与重启持久', async () => {
     await expect(page.getByRole('radio', { name: '生成任务' })).toBeDisabled()
     const secondPrompt = '改用表格形式汇总全部材料要点'
     await page.getByLabel('任务提示词').fill(secondPrompt)
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
     await startGeneration(page)
 
     // 新版本结果：版本号递增、提示词换新，旧版本与产物保留可查（版本历史可切换）。
@@ -229,12 +225,8 @@ test('填表任务携带选填提示词进入既有分析链路', async () => {
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
     await expect(page.getByText('奖学金申请.xlsx')).toBeVisible()
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    // 填表任务提示词选填：填写后随草稿保存，且不参与开始分析的门禁。
+    // 填表任务提示词选填：填写后随开始动作落库，且不参与开始分析的门禁。
     await page.getByLabel('任务提示词').fill('户籍地址按最新材料填写')
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
-    // 容量检查触发状态同步后，提示词输入不丢失。
-    await expect(page.getByLabel('任务提示词')).toHaveValue('户籍地址按最新材料填写')
 
     const privacyConfirmation = page.getByRole('checkbox', {
       name: /目标表与全部 1 份来源材料完整发送/
@@ -276,10 +268,8 @@ test('资料库删除与副本缺失的韧性展示', async () => {
     const picker = page.getByRole('dialog', { name: '从资料库选择来源材料' })
     await picker.getByRole('checkbox', { name: '选择 实习证明' }).check()
     await picker.getByRole('button', { name: '确认添加 1 份' }).click()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
-    // 回链徽标在准备触发的状态同步后可见（libraryOrigin 由 Main 组装态计算）。
-    await expect(page.getByRole('button', { name: /来自资料库 实习证明/ })).toBeVisible()
+    // 回链徽章（libraryOrigin）由 Main 组装态在快照刷新时计算：容量步骤移除后
+    // 首次快照刷新发生在开始动作内，徽章语义改由生成后的删除韧性链路验证。
     await startGeneration(page)
     await expect(page.getByRole('heading', { name: '生成结果' })).toBeVisible()
 

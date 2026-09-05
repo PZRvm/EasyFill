@@ -14,7 +14,6 @@ export const TASK_PROMPT_MAX_LENGTH = 4_000
 export const taskStatusSchema = z.enum([
   'draft',
   'preparing_files',
-  'checking_context',
   'analyzing',
   'awaiting_user_input',
   'awaiting_confirmation',
@@ -32,7 +31,6 @@ export const taskFilterSchema = z.enum(['all', 'active', 'pending', 'completed',
 // 各筛选值允许的任务状态集合（'all' 无约束、'recoverable' 覆盖失败与取消）。
 export const TASK_FILTER_ACTIVE_STATUSES = [
   'preparing_files',
-  'checking_context',
   'analyzing',
   'filling',
   'validating'
@@ -73,7 +71,6 @@ export const taskListQuerySchema = pageQuerySchema
 
 export const taskFileRoleSchema = z.enum(['target_workbook', 'source'])
 export const taskFileStatusSchema = z.enum(['pending', 'reading', 'ready', 'failed'])
-export const contextBudgetStatusSchema = z.enum(['checking', 'fits', 'exceeded', 'unknown'])
 export const contentTransportSchema = z.enum(['native_file', 'full_text', 'full_workbook', 'image'])
 
 export const sourceLocationSchema = z
@@ -146,40 +143,6 @@ export const taskFileSchema = z
     }
     if (file.status === 'failed' && !file.error) {
       context.addIssue({ code: 'custom', message: '读取失败文件必须包含统一错误' })
-    }
-  })
-
-export const contextBudgetSchema = z
-  .object({
-    providerId: z.string().min(1),
-    modelId: z.string().min(1),
-    capabilityVersion: z.string().min(1),
-    providerLimit: z.number().int().positive(),
-    estimatedInput: z.number().int().nonnegative(),
-    reservedOutput: z.number().int().nonnegative(),
-    safetyMargin: z.number().int().nonnegative(),
-    estimatedTotal: z.number().int().nonnegative(),
-    status: contextBudgetStatusSchema,
-    checkedAt: z.string().datetime({ offset: true }),
-    blockingReasons: z.array(z.string().min(1))
-  })
-  .strict()
-  .superRefine((budget, context) => {
-    const expectedTotal = budget.estimatedInput + budget.reservedOutput + budget.safetyMargin
-    if (budget.estimatedTotal !== expectedTotal) {
-      context.addIssue({
-        code: 'custom',
-        message: '上下文总量必须等于输入、输出预留与安全余量之和'
-      })
-    }
-    if (budget.status === 'fits' && budget.estimatedTotal > budget.providerLimit) {
-      context.addIssue({ code: 'custom', message: '容量通过时预计总量不能超过 Provider 上限' })
-    }
-    if (budget.status === 'fits' && budget.blockingReasons.length > 0) {
-      context.addIssue({ code: 'custom', message: '容量通过时不能包含阻断原因' })
-    }
-    if (budget.status === 'exceeded' && budget.blockingReasons.length === 0) {
-      context.addIssue({ code: 'custom', message: '容量超限时必须包含阻断原因' })
     }
   })
 
@@ -288,7 +251,6 @@ export const directAnalysisInputSchema = z
     target: wholeFileInputSchema,
     sources: z.array(wholeFileInputSchema).min(1),
     formSchema: formSchemaSchema,
-    contextBudget: contextBudgetSchema,
     outputSchemaVersion: z.string().min(1)
   })
   .strict()
@@ -298,9 +260,6 @@ export const directAnalysisInputSchema = z
     }
     if (input.sources.some((source) => !source.sourceId)) {
       context.addIssue({ code: 'custom', message: '每个来源文件必须包含 sourceId' })
-    }
-    if (input.contextBudget.status !== 'fits') {
-      context.addIssue({ code: 'custom', message: '只有容量通过的完整任务才能进入直接分析' })
     }
   })
 
@@ -371,7 +330,6 @@ export const fillTaskStateSchema = z
     providerBinding: providerBindingSchema,
     targetFile: taskFileSchema.optional(),
     sourceFiles: z.array(taskFileSchema).optional(),
-    contextBudget: contextBudgetSchema.optional(),
     // 任务提示词【3.6/3.8】：生成任务必填、填表任务选填；随版本进入模型上下文，
     // 修改即产生新 Analysis Version。生成任务在创建与重执行保存时由服务层强制非空。
     prompt: z.string().min(1).max(TASK_PROMPT_MAX_LENGTH).optional(),
@@ -395,7 +353,10 @@ export const fillTaskStateSchema = z
   })
   .strict()
 
-// 创建任务入参：任务类型必选且创建后不可更改；生成任务必须携带提示词（superRefine）。
+// 创建任务入参：任务类型必选且创建后不可更改。提示词完全可选【用户实测反馈】：
+// 文件选择随时可用，名称留空由 Renderer 以「未命名任务」暂存；生成任务的提示词
+// 必填门禁在准备文件/开始生成侧收口（prepareTaskFiles 服务层二次校验），不再
+// 阻塞草稿建立——先选文件后补提示词是合法顺序。
 export const createTaskDraftInputSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
@@ -403,11 +364,15 @@ export const createTaskDraftInputSchema = z
     prompt: z.string().trim().min(1).max(TASK_PROMPT_MAX_LENGTH).optional()
   })
   .strict()
-  .superRefine((input, context) => {
-    if (input.taskType === 'generate' && !input.prompt) {
-      context.addIssue({ code: 'custom', message: '生成任务必须填写任务提示词' })
-    }
+
+// 修改任务名称入参【用户实测反馈】：草稿建立后名称仍可编辑（默认名需要可修正），
+// 仅可编辑状态接受；名称不参与输入指纹，改名不派生新 Analysis Version。
+export const updateTaskNameInputSchema = z
+  .object({
+    taskId: z.string().min(1),
+    name: z.string().trim().min(1).max(80)
   })
+  .strict()
 
 // 修改任务提示词入参【3.6 追加】：仅在任务可编辑状态接受；prompt 缺省表示清空
 // （填表任务允许，生成任务清空由服务层拒绝），长度上限与创建一致。
@@ -473,12 +438,10 @@ export type TaskFilter = z.infer<typeof taskFilterSchema>
 export type TaskListQuery = z.input<typeof taskListQuerySchema>
 export type TaskFileRole = z.infer<typeof taskFileRoleSchema>
 export type TaskFileStatus = z.infer<typeof taskFileStatusSchema>
-export type ContextBudgetStatus = z.infer<typeof contextBudgetStatusSchema>
 export type ContentTransport = z.infer<typeof contentTransportSchema>
 export type SourceLocation = z.infer<typeof sourceLocationSchema>
 export type SourceReference = z.infer<typeof sourceReferenceSchema>
 export type TaskFile = z.infer<typeof taskFileSchema>
-export type ContextBudget = z.infer<typeof contextBudgetSchema>
 export type WholeFileInput = z.infer<typeof wholeFileInputSchema>
 export type DirectAnalysisInput = z.infer<typeof directAnalysisInputSchema>
 export type Candidate = z.infer<typeof candidateSchema>

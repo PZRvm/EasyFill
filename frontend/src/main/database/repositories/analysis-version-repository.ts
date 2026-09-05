@@ -1,5 +1,4 @@
 import type Database from 'better-sqlite3'
-import type { ContextBudgetStatus } from '@shared/contracts/task'
 import { fromStoredTime, nowStoredTime, toStoredTime } from '../index'
 
 // analysis_version 表仓储：分析版本记录的创建与查询。
@@ -35,7 +34,8 @@ export type NewAnalysisVersion = {
   estimatedInput: number
   reservedOutput: number
   safetyMargin: number
-  budgetStatus: ContextBudgetStatus
+  /** 容量事实列已退役（2026-09）：保留列与读取，类型降为字符串。 */
+  budgetStatus: string
   /** 任务提示词（002 起可空列）：生成任务必填、填表任务选填，修改即新版本。 */
   prompt?: string
   outputSchemaVersion: string
@@ -59,7 +59,8 @@ export type AnalysisVersionRecord = {
   estimatedInput: number
   reservedOutput: number
   safetyMargin: number
-  budgetStatus: ContextBudgetStatus
+  /** 容量事实列已退役（2026-09）：保留列与读取，类型降为字符串。 */
+  budgetStatus: string
   /** 任务提示词：未填写时为 null（版本行创建时落库，之后随版本不可变）。 */
   prompt: string | null
   outputSchemaVersion: string
@@ -84,7 +85,7 @@ interface AnalysisVersionRow {
   estimated_input: number
   reserved_output: number
   safety_margin: number
-  budget_status: ContextBudgetStatus
+  budget_status: string
   prompt: string | null
   output_schema_version: string
   request_id: string | null

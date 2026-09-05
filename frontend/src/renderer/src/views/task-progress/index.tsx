@@ -20,16 +20,11 @@ const POLL_INTERVAL_MS = 1500
 
 const pollingStatuses = new Set<TaskStatus>([
   'preparing_files',
-  'checking_context',
   'analyzing',
   'filling',
   'validating'
 ])
-const cancellableStatuses = new Set<TaskStatus>([
-  'preparing_files',
-  'checking_context',
-  'analyzing'
-])
+const cancellableStatuses = new Set<TaskStatus>(['preparing_files', 'analyzing'])
 const forwardStatuses = new Set<TaskStatus>([
   'draft',
   'awaiting_user_input',

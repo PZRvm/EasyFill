@@ -42,7 +42,6 @@ import { TaskListView } from './index'
 const statusLabels: ReadonlyArray<[TaskStatus, string]> = [
   ['draft', '草稿'],
   ['preparing_files', '正在准备文件'],
-  ['checking_context', '正在复核容量'],
   ['analyzing', '正在直接分析'],
   ['awaiting_user_input', '等待处理风险'],
   ['awaiting_confirmation', '等待审核确认'],
@@ -172,7 +171,7 @@ describe('阶段 1 任务队列', () => {
     apiMocks.cancel.mockResolvedValue({ ...activeTask, status: 'cancelled' })
     apiMocks.retry.mockResolvedValue({
       ...failedTask,
-      status: 'checking_context',
+      status: 'preparing_files',
       error: undefined
     })
     renderTaskList()

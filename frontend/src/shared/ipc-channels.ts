@@ -22,7 +22,6 @@ export const IPC_CHANNELS = {
     addSourceFilesFromLibrary: 'tasks:add-source-files-from-library',
     removeTaskFile: 'tasks:remove-task-file',
     prepareFiles: 'tasks:prepare-files',
-    checkCapacity: 'tasks:check-capacity',
     analyze: 'tasks:analyze',
     cancel: 'tasks:cancel',
     retry: 'tasks:retry',
@@ -32,6 +31,8 @@ export const IPC_CHANNELS = {
     export: 'tasks:export',
     // 阶段 4 追加：任务提示词修改、重新执行入口与产物正文读取（Markdown 预览/复制）。
     updatePrompt: 'tasks:update-prompt',
+    // 任务名称修改【用户实测反馈】：默认名「未命名任务」需要可修正，名称可编辑。
+    updateName: 'tasks:update-name',
     startRerun: 'tasks:start-rerun',
     readArtifactContent: 'tasks:read-artifact-content',
     delete: 'tasks:delete'

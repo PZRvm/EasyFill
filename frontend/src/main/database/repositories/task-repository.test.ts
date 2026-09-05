@@ -182,7 +182,6 @@ function filesOf(
 
 const COMPLETED_STEPS: FillTaskState['steps'] = [
   { id: 'prepare-files', label: '准备任务文件', status: 'completed' },
-  { id: 'check-capacity', label: '复核上下文容量', status: 'completed' },
   { id: 'submit-batch', label: '整批提交文件', status: 'completed' },
   { id: 'direct-analysis', label: '执行直接模型分析', status: 'completed' },
   { id: 'validate-output', label: '校验结构化输出', status: 'completed' },
@@ -398,24 +397,6 @@ const FIXTURE_BINDING = {
   capabilityVersion: 'direct-context-v1'
 }
 
-function fitsBudget(estimatedInput: number, checkedAt: string): FillTaskState['contextBudget'] {
-  const reservedOutput = 4000
-  const safetyMargin = 3000
-  return {
-    providerId: 'mock',
-    modelId: 'easyfill-direct-mock-v1',
-    capabilityVersion: 'direct-context-v1',
-    providerLimit: 32000,
-    estimatedInput,
-    reservedOutput,
-    safetyMargin,
-    estimatedTotal: estimatedInput + reservedOutput + safetyMargin,
-    status: 'fits',
-    checkedAt,
-    blockingReasons: []
-  }
-}
-
 interface CompleteFixture {
   state: FillTaskState
   files: Array<{ file: TaskFile; pathRef: string }>
@@ -446,7 +427,6 @@ function buildCompleteState(
     providerBinding: { ...FIXTURE_BINDING },
     targetFile,
     sourceFiles,
-    contextBudget: fitsBudget(11000, NOW),
     originalFileName: deriveOriginalFileName(targetFile),
     progress: 100,
     steps: structuredClone(COMPLETED_STEPS),
@@ -620,7 +600,7 @@ describe('listTasksByOwnerPage 服务端分页（步骤 8）', () => {
 })
 
 describe('saveAggregate / loadAggregate 完整往返', () => {
-  it('完整态 round-trip：文件/版本/容量/表单/决策/校验/产物/活动/报告深度相等', () => {
+  it('完整态 round-trip：文件/版本/表单/决策/校验/产物/活动/报告深度相等', () => {
     const { state, files, facts } = buildCompleteState(TASK_ID)
 
     saveAggregate(db, state, files, { fileSetHash: 'fileset-v3', artifactFacts: facts })
@@ -630,7 +610,7 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
     expect(countRows('task_event')).toBe(1)
   })
 
-  it('失败任务 round-trip：error、unknown 容量上下文与失败步骤完整恢复', () => {
+  it('失败任务 round-trip：error 与失败步骤完整恢复', () => {
     const targetFile = makeTargetFile(TASK_ID)
     const failedSource: TaskFile = {
       ...makeSourceFiles(TASK_ID)[1],
@@ -651,24 +631,10 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
       providerBinding: { ...FIXTURE_BINDING },
       targetFile,
       sourceFiles: [failedSource],
-      contextBudget: {
-        providerId: 'mock',
-        modelId: 'easyfill-direct-mock-v1',
-        capabilityVersion: 'direct-context-v1',
-        providerLimit: 32000,
-        estimatedInput: 0,
-        reservedOutput: 4000,
-        safetyMargin: 3000,
-        estimatedTotal: 7000,
-        status: 'unknown',
-        checkedAt: NOW,
-        blockingReasons: ['尚未取得可确认的完整文件容量']
-      },
       originalFileName: deriveOriginalFileName(targetFile),
       progress: 18,
       steps: [
         { id: 'prepare-files', label: '准备任务文件', status: 'failed' },
-        { id: 'check-capacity', label: '复核上下文容量', status: 'pending' },
         { id: 'submit-batch', label: '整批提交文件', status: 'pending' },
         { id: 'direct-analysis', label: '执行直接模型分析', status: 'pending' },
         { id: 'validate-output', label: '校验结构化输出', status: 'pending' },
@@ -725,7 +691,7 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
     expect(version.prompt).toBe('请依据材料生成一份个人陈述，突出学业表现。')
   })
 
-  it('同一版本重复保存：决策与容量事实按最新状态全量替换，版本行不新增', () => {
+  it('同一版本重复保存：决策按最新状态全量替换，版本行不新增', () => {
     const { state, files, facts } = buildCompleteState(TASK_ID)
     saveAggregate(db, state, files, { fileSetHash: 'fileset-v3', artifactFacts: facts })
 
@@ -734,7 +700,6 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
     updatedDecisions[0].userModified = true
     const state2: FillTaskState = {
       ...state,
-      contextBudget: fitsBudget(12000, NOW),
       decisions: updatedDecisions,
       // 报告是派生域：决策变化后必须用同一派生函数重建。
       report: deriveFillReport(TASK_ID, updatedDecisions, state.validationIssues),
@@ -880,7 +845,7 @@ describe('版本不可变与文件集合变化', () => {
     const v3Decisions = getFieldDecisions(db, v3Row.id)
     const v3Schema = getFormSchema(db, v3Row.id)
 
-    // 版本 +1（对齐 markFileCollectionChanged）：决策/表单/容量/校验/结果域清空，
+    // 版本 +1（对齐 markFileCollectionChanged）：决策/表单/校验/结果域清空，
     // 历史产物保留（所属版本仍是旧版本）。
     const targetFile = makeTargetFile(TASK_ID)
     const keptSource = makeSourceFiles(TASK_ID)[0]
@@ -919,7 +884,6 @@ describe('版本不可变与文件集合变化', () => {
     const recompleted: FillTaskState = {
       ...bumped,
       status: 'completed',
-      contextBudget: fitsBudget(8000, '2026-09-02T14:00:00.000+08:00'),
       progress: 100,
       steps: structuredClone(COMPLETED_STEPS),
       formSchema: v4Schema,

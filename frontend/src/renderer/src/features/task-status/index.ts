@@ -27,7 +27,6 @@ export interface TaskStatusPresentation {
 export const taskStatusMeta: Record<TaskStatus, TaskStatusPresentation> = {
   draft: { label: '草稿', tone: 'neutral', icon: FileSpreadsheet },
   preparing_files: { label: '正在准备文件', tone: 'processing', icon: LoaderCircle },
-  checking_context: { label: '正在复核容量', tone: 'processing', icon: LoaderCircle },
   analyzing: { label: '正在直接分析', tone: 'processing', icon: LoaderCircle },
   awaiting_user_input: { label: '等待处理风险', tone: 'attention', icon: UserRoundCheck },
   awaiting_confirmation: { label: '等待审核确认', tone: 'attention', icon: UserRoundCheck },

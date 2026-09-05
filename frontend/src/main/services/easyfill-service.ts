@@ -10,7 +10,6 @@ import { appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts/startup'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
-  ContextBudget,
   CreateTaskDraftInput,
   FillTaskState,
   ReviewInput,
@@ -24,6 +23,7 @@ import {
   createTaskDraftInputSchema,
   taskListQuerySchema,
   taskStatusesForFilter,
+  updateTaskNameInputSchema,
   updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
@@ -44,6 +44,7 @@ import {
   deleteTaskById,
   deriveFillReport,
   getTaskById,
+  listAllTaskIds,
   listTasksByOwner,
   listTasksByOwnerPage,
   loadAggregate,
@@ -74,7 +75,6 @@ import {
   buildGenerationMarkdown,
   completedAnalysisSteps,
   completedGenerationSteps,
-  computeCapacityOutcome,
   computeFileSetHash,
   computePromptHash,
   defaultProviderBinding,
@@ -87,7 +87,6 @@ import {
   reviewStatusFor,
   stepsAt,
   stepsForReviewPhase,
-  unknownBudget,
   validationIssuesFor
 } from './analysis-mock-engine'
 import type { MockScenario } from './analysis-mock-engine'
@@ -227,6 +226,37 @@ function collectTaskFiles(state: FillTaskState): TaskFile[] {
 }
 
 /**
+ * 按服务端元凶信息标记来源文件【R1 提取，prepare/confirm 远程失败共用】：
+ * 服务端文件级错误（FILE_UNREADABLE 等）在 details.file_name 里点名元凶文件
+ * （如图片类 MarkItDown 提不出文本），此时只把该文件标 failed + 错误、其余文件
+ * 统一回 pending 并清错误（prepare 侧入口文件本就 pending、confirm 侧从 ready
+ * 回 pending，两处口径合一），避免无辜文件陪绑红字。
+ * 无点名信息时的口径两处刻意不同，由 noCulprit 显式声明、不得互相混用：
+ * - 'all-failed'（prepare）：整批标 failed + 错误，对齐 mock 读取失败口径，
+ *   retryTask 会走"文件回 pending、回 draft"分支重新准备；
+ * - 'untouched'（confirm）：文件态不动——generate-output 阶段失败多为超时等
+ *   非文件错误，文件在 prepare 已验证就绪，不制造文件级红字。
+ */
+function markFilesByCulprit(
+  files: readonly TaskFile[],
+  error: EasyFillError,
+  noCulprit: 'all-failed' | 'untouched'
+): TaskFile[] {
+  const details = error.details as { file_name?: unknown } | undefined
+  const culpritName = typeof details?.file_name === 'string' ? details.file_name : undefined
+  if (!culpritName) {
+    return noCulprit === 'all-failed'
+      ? files.map((file) => ({ ...file, status: 'failed' as const, error }))
+      : [...files]
+  }
+  return files.map((file) =>
+    file.fileName === culpritName
+      ? { ...file, status: 'failed' as const, error }
+      : { ...file, status: 'pending' as const, error: undefined }
+  )
+}
+
+/**
  * 未读取文件内容前的确定性容量占位估算（每 8 字节 1 单位，至少 1）。
  * 真实估算依赖阶段 3 的内容读取；此处仅保证 DTO 字段稳定可展示。
  */
@@ -342,7 +372,14 @@ function appendActivity(
   return { ...state, activities }
 }
 
-/** 仓储读回后还原 mock 语义的 error.retryable（任务级与文件级）。 */
+/**
+ * 仓储读回后的状态归一：还原 mock 语义的 error.retryable + 容量退役兼容。
+ *
+ * 容量门禁移除（2026-09）后的历史快照兼容：presentation_json 里可能仍存有
+ * contextBudget 字段与 checking_context 状态（契约已删除，严格 Schema 会拒绝）。
+ * 读回时就地降级——contextBudget 丢弃、checking_context 视为"文件已就绪的
+ * draft"（新流程下用户直接点开始即可，行为无损）。
+ */
 function repairStateFidelity(state: FillTaskState): FillTaskState {
   if (state.error) {
     state.error = { ...state.error, retryable: retryableForErrorCode(state.error.code) }
@@ -350,6 +387,13 @@ function repairStateFidelity(state: FillTaskState): FillTaskState {
   for (const file of collectTaskFiles(state)) {
     if (file.error)
       file.error = { ...file.error, retryable: retryableForErrorCode(file.error.code) }
+  }
+  const legacy = state as unknown as { contextBudget?: unknown; status?: string }
+  if (legacy.contextBudget !== undefined) {
+    delete legacy.contextBudget
+  }
+  if (legacy.status === 'checking_context') {
+    state.status = 'draft'
   }
   return state
 }
@@ -655,14 +699,11 @@ export class EasyFillService {
 
   createTaskDraft(input: CreateTaskDraftInput): FillTaskState {
     const session = this.assertSession()
-    // 纵深防御一（阶段 4）：IPC 入口的契约 superRefine 已挡"generate 缺 prompt"，
-    // 绕过 IPC 直接调用（单测）时这里再以统一错误信封拒绝一次，不依赖 Zod 报错形态。
-    if (input.taskType === 'generate' && !input.prompt?.trim()) {
-      throw taskError('TASK_PROMPT_REQUIRED', '生成任务必须填写任务提示词', false)
-    }
-    // 纵深防御二：其余形态（名称长度、提示词长度上限等）过一遍创建契约。
+    // 纵深防御：名称长度、提示词长度上限等过一遍创建契约【用户实测反馈】：提示词
+    // 建草稿时完全可选（先选文件后补提示词是合法顺序），生成任务的提示词必填
+    // 门禁收口在 prepareTaskFiles（准备文件侧），不再阻塞草稿建立。
     const { name, taskType, prompt } = createTaskDraftInputSchema.parse(input)
-    const taskId = this.nextTaskId(session.user.id)
+    const taskId = this.nextTaskId()
     createTask(this.db, {
       taskId,
       ownerLocalId: session.user.id,
@@ -1007,6 +1048,13 @@ export class EasyFillService {
     // 完整性门槛按任务类型分叉【阶段 4】：填表任务需要目标表 + 来源；生成任务没有
     // 目标表概念（不构建 Form Schema 与字段决策），来源 ≥1 即可。
     if (current.taskType === 'generate') {
+      // 生成任务提示词必填门禁【用户实测反馈】：草稿建立不再要求提示词（先选文件
+      // 后补提示词合法），但准备/容量检查前必须补齐——real 模式远程登记会把当前
+      // prompt 原文提交后端（后端按 generate 必带 prompt 拒绝空值），在此前置拦截
+      // 避免注定失败的远程调用；mock 模式同口径，引擎生成也需要提示词。
+      if (!current.prompt?.trim()) {
+        throw taskError('TASK_PROMPT_REQUIRED', '生成任务必须填写任务提示词后才能准备文件', false)
+      }
       if ((current.sourceFiles?.length ?? 0) === 0) {
         throw taskError('TASK_FILES_INCOMPLETE', '请至少选择一个来源文件', false)
       }
@@ -1069,7 +1117,6 @@ export class EasyFillService {
           current.taskType === 'generate'
             ? generationStepsAt('adapt-inputs', 'failed')
             : stepsAt('prepare-files', 'failed'),
-        contextBudget: unknownBudget(now),
         error: taskError('TASK_FILE_READ_FAILED', '至少一个来源文件读取失败', true),
         updatedAt: now
       }
@@ -1085,17 +1132,18 @@ export class EasyFillService {
 
     const prepared: FillTaskState = {
       ...base,
-      status: 'checking_context',
-      progress: 28,
-      // 容量复核是填表六步与生成四步共用的当前步骤：步骤表按任务类型切换。
+      // 容量复核已移除【2026-09】：准备完成即回到 draft（文件全部就绪），
+      // "开始分析/开始生成"动作直接从 draft 推进，不再有 checking_context 中转态。
+      status: 'draft',
+      progress: 24,
       steps:
         current.taskType === 'generate'
-          ? generationStepsAt('check-capacity', 'running')
-          : stepsAt('check-capacity', 'running'),
+          ? generationStepsAt('adapt-inputs', 'completed')
+          : stepsAt('prepare-files', 'completed'),
       updatedAt: now
     }
-    // real 模式生成任务：创建/幂等同步远程任务 → 整批上传 → 服务端容量精算，
-    // 三步远程编排与失败落库见 prepareRemoteGenerationTask（映射层在 main/apis）。
+    // real 模式生成任务：创建/幂等同步远程任务 → 整批上传（容量精算已随
+    // capacity-check 端点退役移除），远程编排与失败落库见 prepareRemoteGenerationTask。
     if (remoteGenerate) {
       return this.prepareRemoteGenerationTask(current, prepared, now)
     }
@@ -1107,20 +1155,16 @@ export class EasyFillService {
   }
 
   /**
-   * real 模式生成任务的准备编排【阶段 5 步骤 10】：一次 IPC 内完成远程三步——
+   * real 模式生成任务的准备编排【容量复核已移除，2026-09】：一次 IPC 内完成远程两步——
    * 1. createTask：client_task_id=本地任务 ID、task_type、file_set_hash=当前文件集
    *    指纹、prompt 原文；相同指纹幂等命中，指纹变化（重新执行改提示词/文件集）
    *    由服务端 restart_version 派生新 Analysis Version——与客户端"新版本完整重跑、
    *    旧版本保留"的聚合语义一一对应。返回 task_id 写入 fill_task.remote_task_id
    *    （该列由 updateTaskCore 维护，聚合更新路径不触碰）。
    * 2. uploadTaskFiles：从 task_file 的 path_ref 解析受控副本绝对路径（只在 Main 内）
-   *    读取字节整批上传；服务端允许 created/files_received/capacity_checked 重传，
-   *    同输入重试天然幂等。
-   * 3. checkCapacity：服务端基于适配后内容精算，snake_case 预算在 main/apis 映射为
-   *    客户端 ContextBudget（fits/exceeded 均为既有展示语义）；绑定四元组经
-   *    getTaskStatus 取得（预算展示需要 providerId/modelId/capabilityVersion）。
-   * 产出状态与 mock 口径对齐：fits → progress 42、check-capacity completed；
-   * exceeded → progress 32、超限预算 + 阻断原因（不视为任务错误，沿用容量失败态）。
+   *    读取字节整批上传；服务端允许 created/files_received 重传，同输入重试天然幂等。
+   *    服务端容量精算端点（capacity-check）已按产品决策删除，上传完成即可 generate。
+   * 产出状态与 mock 口径对齐：progress 24、adapt-inputs completed。
    * 任一远程步骤失败：任务落 failed（错误码经 mapRemoteTaskError 归一、按阶段定位
    * 步骤条），错误原样抛给调用方。
    */
@@ -1132,8 +1176,8 @@ export class EasyFillService {
     const taskId = current.taskId
     const sourceFiles = current.sourceFiles ?? []
     const api = createTaskApi({ client: this.backendClient() })
-    // 远程阶段标记：失败时据此定位步骤条（适配上传=首步，容量精算=第二步）
-    let phase: 'adapt-inputs' | 'check-capacity' = 'adapt-inputs'
+    // 远程阶段标记：失败时据此定位步骤条（容量精算阶段已移除，仅剩上传首步）
+    const phase = 'adapt-inputs'
     try {
       const created = await api.createTask({
         clientTaskId: taskId,
@@ -1154,17 +1198,10 @@ export class EasyFillService {
         }
       })
       await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
-      phase = 'check-capacity'
-      const remoteStatus = await api.getTaskStatus(created.taskId)
-      const budget = await api.checkCapacity({
-        taskId: created.taskId,
-        binding: remoteStatus.providerBinding
-      })
       const prepared: FillTaskState = {
         ...checking,
-        contextBudget: budget,
-        progress: budget.status === 'fits' ? 42 : 32,
-        steps: generationStepsAt('check-capacity', 'completed'),
+        progress: 24,
+        steps: generationStepsAt('adapt-inputs', 'completed'),
         updatedAt: now
       }
       this.saveTaskState(prepared)
@@ -1172,14 +1209,19 @@ export class EasyFillService {
     } catch (error) {
       // 失败先落库（failed 可重试：重试会重新走 prepare → 幂等 createTask → 整批重传）。
       // 文件级错误同步标记（对齐 mock 读取失败口径）：retryTask 走"文件回 pending、
-      // 回 draft"分支重新准备，避免落入"checking_context 无预算"的不可推进态。
+      // 回 draft"分支重新准备，避免落入不可推进态。
       const mapped = mapRemoteTaskError(error)
+      // 文件级定位【用户实测反馈】：服务端适配/读取失败在 details.file_name 里点名
+      // 元凶文件（如图片类 MarkItDown 提不出文本 → FILE_UNREADABLE），只标记该文件
+      // 失败、其余保持 pending 等待重试，避免无辜文件陪绑红字；无定位信息（网络、
+      // 容量等非文件错误）时保持整批标记的原口径（共用辅助见 markFilesByCulprit）。
+      const markedFiles = markFilesByCulprit(sourceFiles, mapped, 'all-failed')
       this.saveTaskState({
         ...checking,
         status: 'failed',
         progress: 18,
         decisions: [],
-        sourceFiles: sourceFiles.map((file) => ({ ...file, status: 'failed', error: mapped })),
+        sourceFiles: markedFiles,
         steps: generationStepsAt(phase, 'failed'),
         error: mapped,
         updatedAt: nowIso()
@@ -1188,63 +1230,18 @@ export class EasyFillService {
     }
   }
 
-  checkTaskCapacity(taskId: string): ContextBudget {
-    this.assertSession()
-    const current = this.loadTaskState(taskId)
-    if (current.status !== 'checking_context') {
-      throw taskError('TASK_STATE_MISMATCH', '只有等待容量复核的任务可以检查容量', false)
-    }
-    this.assertFilesReady(current)
-    // real 模式生成任务：预算由 prepare 阶段的服务端精算结果随聚合落库（含版本行
-    // 容量事实列，重启后可恢复），此处只读回——不得用本地 estimatedInputUnits 粗估
-    // 重算（那只是上传前的展示口径），也不得编造预算数字。
-    if (this.isRealBackend && current.taskType === 'generate') {
-      if (!current.contextBudget) {
-        throw taskError(
-          'TASK_CONTEXT_NOT_READY',
-          '尚未取得服务端容量精算结果，请重新准备文件并检查容量',
-          false
-        )
-      }
-      return clone(current.contextBudget)
-    }
-    const now = nowIso()
-    const outcome = computeCapacityOutcome(this.scenario, current.sourceFiles?.length ?? 0, now)
-    const next: FillTaskState = {
-      ...current,
-      contextBudget: outcome.budget,
-      progress: outcome.progress,
-      // 容量完成的步骤定位两序列同构（check-capacity completed），生成任务切换到四步表。
-      steps:
-        current.taskType === 'generate'
-          ? generationStepsAt('check-capacity', 'completed')
-          : outcome.steps,
-      updatedAt: now
-    }
-    // 聚合保存会刷新活动版本行的容量事实列（容量检查不产生新版本号）。
-    this.saveTaskState(next)
-    return clone(outcome.budget)
-  }
-
   analyzeTask(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
     // 类型分叉防御【阶段 4】：生成任务不进入填表分析（不构建 Form Schema 与字段
     // 决策，不触碰五表），生成执行入口是 confirmTask 的生成分支。
     if (current.taskType === 'generate') {
-      throw taskError(
-        'TASK_TYPE_MISMATCH',
-        '生成任务不执行填表分析，请完成容量检查后直接生成',
-        false
-      )
+      throw taskError('TASK_TYPE_MISMATCH', '生成任务不执行填表分析，请直接开始生成', false)
     }
-    if (current.status !== 'checking_context') {
-      throw taskError('TASK_STATE_MISMATCH', '只有完成容量检查的任务可以开始分析', false)
+    if (current.status !== 'draft') {
+      throw taskError('TASK_STATE_MISMATCH', '只有完成文件准备的任务可以开始分析', false)
     }
     this.assertFilesReady(current)
-    if (current.contextBudget?.status !== 'fits') {
-      throw taskError('TASK_CONTEXT_NOT_READY', '上下文容量未通过，不能开始分析', false)
-    }
     const now = nowIso()
     const started: FillTaskState = {
       ...current,
@@ -1289,7 +1286,9 @@ export class EasyFillService {
   cancelTask(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
-    if (!['preparing_files', 'checking_context', 'analyzing'].includes(current.status)) {
+    // draft 可取消【容量复核移除后】：准备完成态回到 draft（文件就绪），用户
+    // 从"已就绪待开始"的任务上撤回仍走取消→重试恢复路径。
+    if (!['draft', 'preparing_files', 'analyzing'].includes(current.status)) {
       throw taskError('TASK_NOT_CANCELLABLE', '当前任务状态不能取消', false)
     }
     const next: FillTaskState = {
@@ -1336,15 +1335,14 @@ export class EasyFillService {
         progress: 0,
         steps: initialStepsForTaskType(current.taskType),
         decisions: [],
-        contextBudget: undefined,
         error: undefined,
         updatedAt: now
       }
     } else {
       next = {
         ...current,
-        status: 'checking_context',
-        progress: 42,
+        status: 'draft',
+        progress: 24,
         steps: initialStepsForTaskType(current.taskType),
         decisions: [],
         error: undefined,
@@ -1579,7 +1577,6 @@ export class EasyFillService {
       validationIssues: [],
       updatedAt: now
     }
-    delete next.contextBudget
     delete next.formSchema
     delete next.report
     delete next.outputFileRef
@@ -1628,22 +1625,41 @@ export class EasyFillService {
   }
 
   /**
-   * 生成任务执行路径【阶段 4】：容量通过后的"开始生成"（confirmTask 按 taskType
-   * 分叉进入）。链路 = 生成（引擎确定性 Markdown 夹具，如实标注 Mock）→ 写入任务
-   * 存储 → 登记 artifact_type='markdown' 产物（含 content_hash）→ completed。
-   * 不构建 Form Schema、不产出字段决策（生成任务不触碰五表，负向约束）；失败注入
-   * 沿用既有机制（全局场景或来源文件名标记，经 generationFailureForScenario 映射，
-   * 三类失败均定位 generate-output 步骤、retryable=true 允许同输入集重试）。
+   * 修改任务名称【用户实测反馈】：草稿建立后名称仍可编辑（先选文件、后补名称是
+   * 合法顺序，建草稿时的默认名「未命名任务」需要可修正）。仅可编辑状态接受
+   * （与文件集合/提示词编辑同一门槛）；名称不参与输入指纹——改名不派生新
+   * Analysis Version、不回退状态、不使容量结论失效。名称相同（未变化）时直接
+   * 返回当前快照，不产生任何写库行为（对齐提示词未变化不推进版本）。
+   */
+  updateTaskName(taskId: string, name: string): FillTaskState {
+    this.assertSession()
+    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过更新契约（trim 与长度上限）。
+    const { taskId: id, name: normalized } = updateTaskNameInputSchema.parse({ taskId, name })
+    const record = getTaskById(this.db, id)
+    this.assertFileCollectionEditable(record.status)
+    if (record.name === normalized) {
+      return clone(this.loadTaskState(id))
+    }
+    // 只更新名称列（updated_at 由 updateTaskCore 统一打点），聚合域零触碰。
+    updateTaskCore(this.db, id, { name: normalized })
+    return this.loadTaskState(id)
+  }
+
+  /**
+   * 生成任务执行路径【阶段 4】：文件就绪后的"开始生成"（confirmTask 按 taskType
+   * 分叉进入；容量门禁已移除，2026-09）。链路 = 生成（引擎确定性 Markdown 夹具，
+   * 如实标注 Mock）→ 写入任务存储 → 登记 artifact_type='markdown' 产物（含
+   * content_hash）→ completed。不构建 Form Schema、不产出字段决策（生成任务不触碰
+   * 五表，负向约束）；失败注入沿用既有机制（全局场景或来源文件名标记，经
+   * generationFailureForScenario 映射，三类失败均定位 generate-output 步骤、
+   * retryable=true 允许同输入集重试）。
    */
   private async confirmGenerationTask(current: FillTaskState): Promise<FillTaskState> {
     const taskId = current.taskId
-    if (current.status !== 'checking_context') {
-      throw taskError('TASK_STATE_MISMATCH', '生成任务需先完成文件准备与容量检查', false)
+    if (current.status !== 'draft') {
+      throw taskError('TASK_STATE_MISMATCH', '生成任务需先完成文件准备', false)
     }
     this.assertFilesReady(current)
-    if (current.contextBudget?.status !== 'fits') {
-      throw taskError('TASK_CONTEXT_NOT_READY', '上下文容量未通过，不能开始生成', false)
-    }
     const now = nowIso()
     // real 模式分派【阶段 5 步骤 10】：生成经后端 POST /generate（prompt 原文重提交，
     // 服务端按创建时指纹比对一致性），同步取回 Markdown 后复用既有产物登记路径；
@@ -1844,11 +1860,17 @@ export class EasyFillService {
       return this.loadTaskState(taskId)
     } catch (error) {
       const mapped = mapRemoteTaskError(error)
+      // 文件级定位【与 prepare 同口径】：元凶标记走共用辅助 markFilesByCulprit——
+      // 服务端适配失败 details.file_name 点名元凶文件时只标记该文件失败，其余文件
+      // 回 pending 等待重试；无定位信息（超时等非文件错误）保持任务级失败、
+      // 文件态不动（prepare 侧无定位时为整批标记，差异原因见辅助注释）。
+      const sourceFiles = markFilesByCulprit(current.sourceFiles ?? [], mapped, 'untouched')
       this.saveTaskState({
         ...started,
         status: 'failed',
         error: mapped,
         decisions: [],
+        sourceFiles,
         steps: generationStepsAt('generate-output', 'failed'),
         updatedAt: nowIso()
       })
@@ -2176,11 +2198,14 @@ export class EasyFillService {
 
   // ===== 内部：任务 ID / 文件序号（从已有行推导，重启安全）=====
 
-  private nextTaskId(ownerLocalId: string): string {
-    // 任务 ID 沿用 task-direct-N 形态；序号取归属下最大已用值 + 1，避免重启后主键冲突。
+  private nextTaskId(): string {
+    // 任务 ID 沿用 task-direct-N 形态；序号取【全表】最大已用值 + 1。
+    // 修复【用户实测反馈 UNIQUE constraint failed: fill_task.id】：主键是表级唯一，
+    // 此前按归属扫描——切换账号（演示用户 ↔ 真实后端账号）后新归属下序号从 1 重新
+    // 计数，撞上其他账号已占用的 ID，建草稿直接以主键冲突崩溃（INTERNAL_ERROR）。
     let max = 0
-    for (const record of listTasksByOwner(this.db, ownerLocalId)) {
-      const match = /^task-direct-(\d+)$/.exec(record.id)
+    for (const id of listAllTaskIds(this.db)) {
+      const match = /^task-direct-(\d+)$/.exec(id)
       if (match) max = Math.max(max, Number(match[1]))
     }
     return `task-direct-${max + 1}`
@@ -2207,7 +2232,7 @@ export class EasyFillService {
   // ===== 内部：断言辅助 =====
 
   private assertFileCollectionEditable(status: TaskStatus): void {
-    if (!['draft', 'failed', 'cancelled', 'checking_context'].includes(status)) {
+    if (!['draft', 'failed', 'cancelled'].includes(status)) {
       throw taskError('TASK_FILES_LOCKED', '分析期间不能修改任务文件集合', false)
     }
   }

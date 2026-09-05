@@ -71,7 +71,8 @@ async function loginWithKeyboard(page: Page): Promise<void> {
   await expect(page.getByRole('button', { name: '新建填表任务' })).toBeVisible()
 }
 
-// 直接上下文闭环的公共前置：真实对话框返回夹具文件，建立目标表 + 两份来源材料。
+// 直接上下文闭环的公共前置：真实对话框返回夹具文件，建立目标表 + 两份来源材料
+//（容量门禁已移除，2026-09：就绪与推进由"开始分析"一键完成）。
 async function prepareTaskFiles(page: Page, taskName: string): Promise<void> {
   await page.getByRole('button', { name: '新建填表任务' }).click()
   await page.getByRole('textbox', { name: '任务名称' }).fill(taskName)
@@ -79,12 +80,10 @@ async function prepareTaskFiles(page: Page, taskName: string): Promise<void> {
   await expect(page.getByText('奖学金申请.xlsx')).toBeVisible()
   await page.getByRole('button', { name: '添加来源材料' }).click()
   await expect(page.getByText('个人简历.docx')).toBeVisible()
-  await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-  await expect(page.getByText('容量可用')).toBeVisible()
 }
 
-// 该用例从真实 Electron Preload 入口验证登录、真实文件选择与副本、容量门禁、
-// 直接分析、风险处理、审核、产物版本和真实导出写盘的完整链路。
+// 该用例从真实 Electron Preload 入口验证登录、真实文件选择与副本、直接分析、
+// 风险处理、审核、产物版本和真实导出写盘的完整链路。
 test('用户可完成直接上下文填表闭环并生成第二版结果', async () => {
   const { app, page, dataDir } = await launchApp()
   const runtimeErrors: string[] = []
@@ -169,42 +168,47 @@ test('AI 服务离线时禁止创建任务', async () => {
   }
 })
 
-// 容量超限必须整批阻断：不提供继续、摘要或部分提交入口；
-// 移除一份来源后重新检查，可确定性恢复到容量可用。
-test('容量超限时阻断完整分析并可在移除材料后恢复', async () => {
-  const { app, page } = await launchApp({ scenario: 'context_exceeded' })
+// 容量门禁已按产品决策移除（2026-09）：任务创建页不再有容量面板与阻断态；
+// 改为验证"移除材料后确认范围与开始门禁随之更新"的新语义。
+test('移除来源材料后确认范围重置并可继续开始分析', async () => {
+  const { app, page } = await launchApp()
   try {
     await stubDialogs(
       app,
       [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx'), fixture('成绩单.pdf')]],
-      join(tmpdir(), 'e2e-capacity-export.xlsx')
+      join(tmpdir(), 'e2e-remove-source-export.xlsx')
     )
     await loginWithKeyboard(page)
     await page.getByRole('button', { name: '新建填表任务' }).click()
-    await page.getByRole('textbox', { name: '任务名称' }).fill('容量超限场景')
+    await page.getByRole('textbox', { name: '任务名称' }).fill('移除材料场景')
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
 
-    await expect(page.getByText('容量已超限')).toBeVisible()
-    await expect(page.getByText(/完整文件集合预计超过/)).toBeVisible()
-    await expect(page.getByRole('checkbox', { name: /完整发送/ })).toBeDisabled()
-    await expect(page.getByRole('button', { name: '开始分析' })).toBeDisabled()
+    // 容量面板已退役：页面只剩 Provider 信息与启动门禁。
+    await expect(page.getByRole('heading', { name: 'Provider' })).toBeVisible()
+    await expect(page.getByText('容量可用')).toHaveCount(0)
 
+    const privacyConfirmation = page.getByRole('checkbox', { name: /完整发送/ })
+    await privacyConfirmation.click()
+    // 移除一份来源：确认范围重置（不可带着旧确认直接开始）。
     await page
       .getByRole('button', { name: /移除来源材料/ })
       .last()
       .click()
-    await expect(page.getByText(/容量结果已失效/)).toBeVisible()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
+    await expect(privacyConfirmation).not.toBeChecked()
+    await expect(page.getByRole('button', { name: '开始分析' })).toBeDisabled()
+
+    // 重新确认后即可一键开始（准备在动作内完成）。
+    await privacyConfirmation.click()
+    await page.getByRole('button', { name: '开始分析' }).click()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
   } finally {
     await app.close()
   }
 })
 
-// 单个来源读取失败时整批准备失败且不进入容量检查；
-// 失败是一次性的，就地重试可恢复。
+// 单个来源读取失败：准备在"开始分析"动作内失败并就地呈现；
+// 失败是一次性的，重试同一动作可恢复。
 test('来源文件读取失败时可就地恢复', async () => {
   const { app, page } = await launchApp({ scenario: 'file_read_failed' })
   try {
@@ -218,14 +222,16 @@ test('来源文件读取失败时可就地恢复', async () => {
     await page.getByRole('textbox', { name: '任务名称' }).fill('文件读取失败场景')
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
+    await page.getByRole('checkbox', { name: /完整发送/ }).click()
+    await page.getByRole('button', { name: '开始分析' }).click()
 
-    await expect(page.getByText('无法读取来源文件')).toBeVisible()
-    await expect(page.getByRole('checkbox', { name: /完整发送/ })).toBeDisabled()
+    // 文件行错误与点名 notice 都会出现；notice 明确列出元凶文件与原因。
+    await expect(page.getByText('无法读取来源文件，请移除后重试', { exact: true })).toBeVisible()
+    await expect(page.getByText(/以下文件未通过检查：「成绩单.pdf」/)).toBeVisible()
 
-    // 失败是一次性的：按钮切换为“重新准备并检查容量”，就地重试可恢复。
-    await page.getByRole('button', { name: /准备.*检查容量/ }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
+    // 失败是一次性的：错误面板重试走同一开始动作，恢复后进入风险处理。
+    await page.getByRole('button', { name: '重试' }).click()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
   } finally {
     await app.close()
   }
@@ -246,8 +252,6 @@ test('AI 超时失败展示可重试错误且不产生部分结果', async () =>
     await page.getByRole('textbox', { name: '任务名称' }).fill('AI 超时场景')
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
 
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
@@ -273,7 +277,7 @@ test('Token 过期返回登录页并保留本地任务', async () => {
   }
 })
 
-// Provider 实际容量拒绝：同样遵守“完整或不提交”，回到可调整状态。
+// Provider 实际拒绝：同样遵守“完整或不提交”，回到可调整状态。
 test('Provider 实际拒绝完整文件集合', async () => {
   const { app, page } = await launchApp()
   try {
@@ -287,8 +291,6 @@ test('Provider 实际拒绝完整文件集合', async () => {
     await page.getByRole('textbox', { name: '任务名称' }).fill('Provider 拒绝场景')
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
     await page.getByRole('button', { name: '添加来源材料' }).click()
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
 
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
@@ -480,7 +482,7 @@ test('任务与资料库数据跨应用重启持久保留', async () => {
 })
 
 // 资料库来源材料闭环【3.2 追加】：上传 → 从资料库多选复制为来源 → 重复加入提示 →
-// 删除资料条目不影响已加入材料 → 容量检查与完整分析正常推进（复制语义端到端证明）。
+// 删除资料条目不影响已加入材料 → 完整分析正常推进（复制语义端到端证明）。
 test('从资料库选择来源材料完成完整分析', async () => {
   const { app, page } = await launchApp()
   const runtimeErrors: string[] = []
@@ -519,7 +521,7 @@ test('从资料库选择来源材料完成完整分析', async () => {
     await expect(sourceList.getByText('本科成绩单.pdf')).toBeVisible()
     await expect(sourceList.getByText('个人简历.docx')).toBeVisible()
 
-    // 同一条目二次加入：按内容 Hash 复用提示，不重复累计容量。
+    // 同一条目二次加入：按内容 Hash 复用提示，不重复加入材料。
     await page.getByRole('button', { name: '从资料库选择' }).click()
     const duplicatePicker = page.getByRole('dialog', { name: '从资料库选择来源材料' })
     await duplicatePicker.getByRole('checkbox', { name: '选择 本科成绩单' }).check()
@@ -548,9 +550,7 @@ test('从资料库选择来源材料完成完整分析', async () => {
     await expect(restoredList.getByText('本科成绩单.pdf')).toBeVisible()
     await expect(restoredList.getByText('个人简历.docx')).toBeVisible()
 
-    // 材料真实进入分析流：容量检查 → 隐私确认 → 完整分析 → 风险处理。
-    await page.getByRole('button', { name: '准备文件并检查容量' }).click()
-    await expect(page.getByText('容量可用')).toBeVisible()
+    // 材料真实进入分析流：隐私确认 → 一键开始（准备在动作内）→ 风险处理。
     await page.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()

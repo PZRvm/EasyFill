@@ -39,11 +39,7 @@ const filterOptions: ReadonlyArray<{ value: TaskFilter; label: string }> = [
 
 // 仅可取消状态仍由卡片动作分流使用（与 Main 状态机一致）；筛选语义的状态集合
 // （进行中/待处理等）自步骤 8 起由 Main 按 taskStatusesForFilter 在服务端解释。
-const cancellableStatuses = new Set<TaskStatus>([
-  'preparing_files',
-  'checking_context',
-  'analyzing'
-])
+const cancellableStatuses = new Set<TaskStatus>(['preparing_files', 'analyzing'])
 
 const Wrapper = styled.div`
   display: grid;

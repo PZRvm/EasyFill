@@ -23,7 +23,6 @@ import { startupCheckResultSchema } from './startup'
 import { systemDiagnosticsSchema } from './system'
 import type { ReviewDecisionInput } from './task'
 import {
-  contextBudgetSchema,
   createTaskDraftInputSchema,
   directAnalysisInputSchema,
   fieldDecisionSchema,
@@ -35,6 +34,7 @@ import {
   fillTaskStateSchema,
   libraryOriginSchema,
   taskArtifactContentSchema,
+  updateTaskNameInputSchema,
   taskArtifactSchema,
   taskFileSchema,
   taskFilterSchema,
@@ -184,28 +184,7 @@ describe('Shared 运行时契约', () => {
     ).toBe(false)
   })
 
-  it('Context Budget 拒绝总量错误和带阻断原因的 fits 状态', () => {
-    const budget = {
-      providerId: 'mock',
-      modelId: 'mock-v2',
-      capabilityVersion: '2026-09-01',
-      providerLimit: 128_000,
-      estimatedInput: 80_000,
-      reservedOutput: 8_000,
-      safetyMargin: 4_000,
-      estimatedTotal: 92_000,
-      status: 'fits',
-      checkedAt: '2026-09-01T00:00:00.000Z',
-      blockingReasons: []
-    }
-    expect(contextBudgetSchema.safeParse(budget).success).toBe(true)
-    expect(contextBudgetSchema.safeParse({ ...budget, estimatedTotal: 91_999 }).success).toBe(false)
-    expect(
-      contextBudgetSchema.safeParse({ ...budget, blockingReasons: ['仍有文件读取失败'] }).success
-    ).toBe(false)
-  })
-
-  it('Confirmed 字段必须包含来源，直接分析必须使用 fits 容量', () => {
+  it('Confirmed 字段必须包含来源（容量门禁已移除，直接分析无容量前置）', () => {
     const decision = {
       fieldId: 'field-name',
       label: '姓名',
@@ -245,22 +224,16 @@ describe('Shared 运行时契约', () => {
         fields: [],
         unrecognizedRegions: []
       },
-      contextBudget: {
-        providerId: 'mock',
-        modelId: 'mock-v2',
-        capabilityVersion: '2026-09-01',
-        providerLimit: 128_000,
-        estimatedInput: 80_000,
-        reservedOutput: 8_000,
-        safetyMargin: 4_000,
-        estimatedTotal: 92_000,
-        status: 'exceeded',
-        checkedAt: '2026-09-01T00:00:00.000Z',
-        blockingReasons: ['容量超限']
-      },
       outputSchemaVersion: '1.0.0'
     }
-    expect(directAnalysisInputSchema.safeParse(input).success).toBe(false)
+    // 合法形态直接通过（容量前置已移除）；目标表携带 sourceId 仍被拒绝。
+    expect(directAnalysisInputSchema.safeParse(input).success).toBe(true)
+    expect(
+      directAnalysisInputSchema.safeParse({
+        ...input,
+        target: { ...input.target, sourceId: 'source-1' }
+      }).success
+    ).toBe(false)
   })
 })
 
@@ -374,7 +347,6 @@ describe('列表分页契约', () => {
     expect(taskStatusesForFilter('all')).toBeNull()
     expect(taskStatusesForFilter('active')).toEqual([
       'preparing_files',
-      'checking_context',
       'analyzing',
       'filling',
       'validating'
@@ -570,10 +542,13 @@ describe('阶段 4 任务类型与提示词契约', () => {
     expect(taskTypeSchema.safeParse('unknown').success).toBe(false)
   })
 
-  it('生成任务创建必须携带非空提示词，填表任务提示词可选', () => {
+  it('创建时提示词完全可选（两种任务一致），空白提示词仍被拒绝【用户实测反馈】', () => {
+    // 先选文件、后补提示词是合法顺序：生成任务建草稿不再强制携带提示词，
+    // 必填门禁收口在准备文件/开始生成侧（prepareTaskFiles 服务层校验）。
     expect(
       createTaskDraftInputSchema.safeParse({ name: '生成任务', taskType: 'generate' }).success
-    ).toBe(false)
+    ).toBe(true)
+    // 空白字符串（trim 后为空）依旧非法：要携带就必须是非空文本。
     expect(
       createTaskDraftInputSchema.safeParse({
         name: '生成任务',
@@ -591,6 +566,21 @@ describe('阶段 4 任务类型与提示词契约', () => {
     expect(
       createTaskDraftInputSchema.safeParse({ name: '填表任务', taskType: 'form_fill' }).success
     ).toBe(true)
+  })
+
+  it('改名入参：trim 后 1-80 位才接受，多余键拒绝', () => {
+    expect(updateTaskNameInputSchema.safeParse({ taskId: 'task-1', name: '新名称' }).success).toBe(
+      true
+    )
+    expect(updateTaskNameInputSchema.safeParse({ taskId: 'task-1', name: '  ' }).success).toBe(
+      false
+    )
+    expect(
+      updateTaskNameInputSchema.safeParse({ taskId: 'task-1', name: 'x'.repeat(81) }).success
+    ).toBe(false)
+    expect(
+      updateTaskNameInputSchema.safeParse({ taskId: 'task-1', name: '新名称', extra: 1 }).success
+    ).toBe(false)
   })
 
   it('提示词超长在创建与修改两个入口都被拒绝', () => {

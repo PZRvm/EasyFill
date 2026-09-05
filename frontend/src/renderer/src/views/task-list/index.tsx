@@ -17,11 +17,7 @@ import { TaskList } from './components/TaskList'
 
 // 仅可取消状态集合留在页面：这是卡片动作门禁（与 Main 状态机一致），不是筛选语义。
 // 筛选语义（进行中/待处理等）自步骤 8 起完全由 Main 按 taskStatusesForFilter 执行。
-const cancellableStatuses = new Set<TaskStatus>([
-  'preparing_files',
-  'checking_context',
-  'analyzing'
-])
+const cancellableStatuses = new Set<TaskStatus>(['preparing_files', 'analyzing'])
 
 type TaskActionKind = 'cancel' | 'retry'
 

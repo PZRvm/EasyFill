@@ -9,6 +9,7 @@ import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/con
 import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
 import { isEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
+import { createTask } from '../database/repositories/task-repository'
 import { mockProvider } from '../mocks/mock-fixtures'
 import {
   deleteLibraryEntry,
@@ -25,7 +26,7 @@ import type { MockScenario } from './analysis-mock-engine'
 // 重点覆盖（计划步骤 6 要求）：
 // 1. 同一路径先后构造两次服务的重启持久化（任务/文件/版本/决策/活动完整存在）；
 // 2. FILE_SELECTION_CANCELLED（取消后无任何文件行残留）；
-// 3. 场景注入失败路径（ai_timeout / context_exceeded / file_read_failed）与
+// 3. 场景注入失败路径（ai_timeout / file_read_failed）与
 //    mock 时代行为等价；
 // 4. prepare → check → analyze → review → confirm 全链路落库后 load 断言；
 // 5. 未登录统一 AUTH_REQUIRED。
@@ -186,11 +187,10 @@ async function driveFiles(service: EasyFillService): Promise<string> {
   return draft.taskId
 }
 
-/** 完整链路推进到 awaiting_user_input。 */
+/** 完整链路推进到 awaiting_user_input（容量复核已移除，准备后直接分析）。 */
 async function driveToReview(service: EasyFillService): Promise<string> {
   const taskId = await driveFiles(service)
   await service.prepareTaskFiles(taskId)
-  service.checkTaskCapacity(taskId)
   service.analyzeTask(taskId)
   return taskId
 }
@@ -295,9 +295,6 @@ describe('EasyFillService 重启持久化', () => {
       'result_generated',
       'exported'
     ])
-    // 容量事实随版本行持久。
-    expect(restored.contextBudget).toMatchObject({ status: 'fits', estimatedInput: 11_000 })
-
     // 物理文件：目标/来源/原件/输出共 5 份副本 + 1 份报告 JSON + 1 份导出文件。
     const copies = await readdir(join(ws.rootDir, 'tasks', taskId, 'files'))
     expect(copies).toHaveLength(5)
@@ -347,11 +344,10 @@ describe('EasyFillService 文件选择取消', () => {
 })
 
 describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
-  it('ai_timeout：analyze 抛 PROVIDER_TIMEOUT，失败态持久且可重试回 checking_context', async () => {
+  it('ai_timeout：analyze 抛 PROVIDER_TIMEOUT，失败态持久且可重试回 draft', async () => {
     const ws = await setup({ scenario: 'ai_timeout' })
     const taskId = await driveFiles(ws.service)
     await ws.service.prepareTaskFiles(taskId)
-    ws.service.checkTaskCapacity(taskId)
 
     let analyzeError: unknown
     try {
@@ -367,44 +363,10 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
       error: { code: 'PROVIDER_TIMEOUT', retryable: true }
     })
 
-    // 失败可重试：不改变输入版本与集合，回到容量已通过状态。
+    // 失败可重试：不改变输入版本与集合，回到文件就绪的 draft 状态。
     const retried = ws.service.retryTask(taskId)
-    expect(retried).toMatchObject({ status: 'checking_context', analysisVersion: 3 })
+    expect(retried).toMatchObject({ status: 'draft', analysisVersion: 3 })
     expect(retried.sourceFiles?.map((file) => file.status)).toEqual(['ready', 'ready'])
-  })
-
-  it('context_exceeded：容量超限阻断分析，移除一份来源后确定性恢复 fits', async () => {
-    const ws = await setup({ scenario: 'context_exceeded' })
-    const taskId = await driveFiles(ws.service)
-    await ws.service.prepareTaskFiles(taskId)
-
-    const budget = ws.service.checkTaskCapacity(taskId)
-    expect(budget).toMatchObject({ status: 'exceeded', estimatedInput: 36_000 })
-    expect(budget.blockingReasons.length).toBeGreaterThan(0)
-
-    let analyzeError: unknown
-    try {
-      ws.service.analyzeTask(taskId)
-    } catch (error) {
-      analyzeError = error
-    }
-    expectError(analyzeError)
-    expect(analyzeError).toMatchObject({ code: 'TASK_CONTEXT_NOT_READY' })
-    expect(ws.service.getTask(taskId).decisions).toEqual([])
-
-    // 移除一份来源：版本 +1、回 draft、容量结果失效（对齐 mock 语义）。
-    const before = ws.service.getTask(taskId)
-    await ws.service.removeTaskFile(taskId, before.sourceFiles?.at(-1)?.id ?? '')
-    const changed = ws.service.getTask(taskId)
-    expect(changed).toMatchObject({
-      status: 'draft',
-      analysisVersion: (before.analysisVersion ?? 0) + 1,
-      decisions: []
-    })
-    expect(changed.contextBudget).toBeUndefined()
-
-    await ws.service.prepareTaskFiles(taskId)
-    expect(ws.service.checkTaskCapacity(taskId)).toMatchObject({ status: 'fits' })
   })
 
   it('file_read_failed：首次 prepare 注入读取失败，重试后同版本确定性恢复', async () => {
@@ -426,7 +388,7 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
 
     // 第二次 prepare 不再注入（task_event 持久标记），同版本确定性恢复。
     const recovered = await ws.service.prepareTaskFiles(taskId)
-    expect(recovered).toMatchObject({ status: 'checking_context', analysisVersion: version })
+    expect(recovered).toMatchObject({ status: 'draft', analysisVersion: version })
     expect(recovered.sourceFiles?.map((file) => file.id)).toEqual(fileIds)
     expect(recovered.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
   })
@@ -441,13 +403,13 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
     const retried = restarted.retryTask(taskId)
     expect(retried.status).toBe('draft')
     const recovered = await restarted.prepareTaskFiles(taskId)
-    expect(recovered).toMatchObject({ status: 'checking_context' })
+    expect(recovered).toMatchObject({ status: 'draft' })
     expect(recovered.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
   })
 })
 
 describe('EasyFillService 全链路与状态机', () => {
-  it('prepare → check → analyze → review → confirm 逐步落库且状态通过公开 Schema', async () => {
+  it('prepare → analyze → review → confirm 逐步落库且状态通过公开 Schema', async () => {
     const ws = await setup()
     const draft = ws.service.createTaskDraft({ taskType: 'form_fill', name: '全链路任务' })
     expect(draft).toMatchObject({ status: 'draft', analysisVersion: 1 })
@@ -462,12 +424,10 @@ describe('EasyFillService 全链路与状态机', () => {
     expect(ws.service.getTask(draft.taskId).analysisVersion).toBe(3)
 
     const prepared = await ws.service.prepareTaskFiles(draft.taskId)
-    expect(prepared).toMatchObject({ status: 'checking_context', progress: 28 })
+    // 容量复核已移除：准备完成回到 draft（文件全部就绪），随后直接分析。
+    expect(prepared).toMatchObject({ status: 'draft', progress: 24 })
     expect(prepared.targetFile?.status).toBe('ready')
     expect(() => fillTaskStateSchema.parse(prepared)).not.toThrow()
-
-    const budget = ws.service.checkTaskCapacity(draft.taskId)
-    expect(budget).toMatchObject({ status: 'fits', estimatedInput: 11_000, providerLimit: 32_000 })
 
     const analyzed = ws.service.analyzeTask(draft.taskId)
     expect(analyzed).toMatchObject({ status: 'awaiting_user_input', progress: 82 })
@@ -548,7 +508,6 @@ describe('EasyFillService 全链路与状态机', () => {
 
     const taskId = await driveFiles(service)
     await service.prepareTaskFiles(taskId)
-    service.checkTaskCapacity(taskId)
     expectError(tryCall(() => service.analyzeTask(taskId)))
     expect(service.getTask(taskId)).toMatchObject({ status: 'failed' })
 
@@ -560,7 +519,6 @@ describe('EasyFillService 全链路与状态机', () => {
     service = ws.reopen(dialogs, 'success')
 
     await service.prepareTaskFiles(taskId)
-    service.checkTaskCapacity(taskId)
     const reanalyzed = service.analyzeTask(taskId)
     expect(reanalyzed.decisions.map((decision) => decision.fieldId)).toEqual([
       'field-v5-name',
@@ -606,7 +564,7 @@ describe('EasyFillService 全链路与状态机', () => {
     // 读回（DB 往返）后 retryable 仍按错误码还原，重试门禁不被破坏。
     expect(service.getTask(taskId).error).toMatchObject({ retryable: true })
     const retried = service.retryTask(taskId)
-    expect(retried).toMatchObject({ status: 'checking_context', analysisVersion: 3 })
+    expect(retried).toMatchObject({ status: 'draft', analysisVersion: 3 })
   })
 
   it('删除任务清理行与任务目录，删除后读取报 TASK_NOT_FOUND', async () => {
@@ -658,7 +616,7 @@ describe('EasyFillService 鉴权边界', () => {
       () => ws.service.listTasks(),
       () => ws.service.getTask('task-direct-1'),
       () => ws.service.createTaskDraft({ taskType: 'form_fill', name: '未登录' }),
-      () => ws.service.checkTaskCapacity('task-direct-1')
+      () => ws.service.updateTaskName('task-direct-1', '未登录改名')
     ]
     for (const invoke of invocations) {
       let captured: unknown
@@ -946,7 +904,6 @@ describe('EasyFillService 文件名标记注入（Provider 启动健康时的中
     ws.service.login(validLogin)
     const taskId = await driveFiles(ws.service)
     await ws.service.prepareTaskFiles(taskId)
-    ws.service.checkTaskCapacity(taskId)
 
     let analyzeError: unknown
     try {
@@ -1089,12 +1046,9 @@ describe('EasyFillService 从资料库加入来源材料', () => {
     const afterCopies = await readdir(join(ws.rootDir, 'tasks', taskId, 'files'))
     expect(afterCopies).toHaveLength(beforeCopies.length)
 
-    // 容量不重复累计：同一内容只计一次，2 来源口径仍为 11_000。
-    await ws.service.prepareTaskFiles(taskId)
-    expect(ws.service.checkTaskCapacity(taskId)).toMatchObject({
-      status: 'fits',
-      estimatedInput: 11_000
-    })
+    // 就绪口径：全部文件可正常进入就绪（重复内容不产生任何额外障碍）。
+    const prepared = await ws.service.prepareTaskFiles(taskId)
+    expect(prepared.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
   })
 
   it('加入后删除资料库条目不影响任务材料（负向联动证明）', async () => {
@@ -1283,23 +1237,73 @@ describe('EasyFillService 资料库来源审查修复', () => {
 
 // ===== 阶段 4 步骤 5：生成任务（taskType=generate）=====
 describe('EasyFillService 生成任务闭环', () => {
-  it('generate 缺 prompt 服务层再防御一次；generate 任务 setTargetFile 拒绝', async () => {
+  it('generate 允许无提示词建草稿（门禁在准备侧）；prepare 缺提示词拒绝；generate 任务 setTargetFile 拒绝', async () => {
     const ws = await setup()
-    // 契约 superRefine 已挡 IPC 入口；绕过契约类型直接调用时服务层以统一信封拒绝。
-    const missingPrompt = tryCall(() =>
-      ws.service.createTaskDraft({ taskType: 'generate', name: '缺提示词任务' })
-    )
-    expectError(missingPrompt)
-    expect(missingPrompt).toMatchObject({ code: 'TASK_PROMPT_REQUIRED', retryable: false })
+    // 【用户实测反馈】先选文件后补提示词是合法顺序：建草稿不再要求提示词，
+    // 完整性门禁收口在 prepareTaskFiles（准备文件侧的服务层第二道防线）。
+    const draft = ws.service.createTaskDraft({ taskType: 'generate', name: '生成任务' })
+    expect(draft.prompt).toBeUndefined()
+    expect(draft.status).toBe('draft')
 
-    const draft = ws.service.createTaskDraft({
-      taskType: 'generate',
-      name: '生成任务',
-      prompt: '请汇总两份材料生成个人小结'
-    })
+    // 准备侧拦截：远程登记会把 prompt 原文提交后端（generate 必带），空提示词
+    // 在此前置拒绝，避免注定失败的远程调用；mock 模式同口径。
+    const prepared = await tryCallAsync(() => ws.service.prepareTaskFiles(draft.taskId))
+    expectError(prepared)
+    expect(prepared).toMatchObject({ code: 'TASK_PROMPT_REQUIRED', retryable: false })
+
     const targetRejected = await tryCallAsync(() => ws.service.setTargetFile(draft.taskId))
     expectError(targetRejected)
     expect(targetRejected).toMatchObject({ code: 'TASK_TYPE_MISMATCH', retryable: false })
+  })
+
+  it('任务 ID 序号全表唯一：其他归属占用的编号不再被复用（修复 UNIQUE 主键冲突）', async () => {
+    const ws = await setup()
+    const first = ws.service.createTaskDraft({ taskType: 'form_fill', name: '任务一' })
+    expect(first.taskId).toBe('task-direct-1')
+
+    // 模拟账号切换前的残留：另一归属占用 task-direct-2（fill_task.id 是表级主键）。
+    // 用独立连接直接插库，对齐"本地库跨账号共享同一批任务行"的生产形态。
+    const db = openDatabase(join(ws.rootDir, 'easyfill.db'))
+    try {
+      createTask(db, { taskId: 'task-direct-2', ownerLocalId: 'owner-other', name: '他号任务' })
+    } finally {
+      closeDatabase(db)
+    }
+
+    // 旧实现按归属扫描（当前归属 max=1）会再次生成 task-direct-2 并以
+    // UNIQUE constraint failed 崩溃；修复后全表扫描 → task-direct-3。
+    const second = ws.service.createTaskDraft({
+      taskType: 'generate',
+      name: '任务二',
+      prompt: '请汇总'
+    })
+    expect(second.taskId).toBe('task-direct-3')
+  })
+
+  it('修改任务名称：可编辑状态接受且不派生新版本；未变化不写库；非可编辑状态拒绝', async () => {
+    const ws = await setup()
+    const draft = ws.service.createTaskDraft({
+      taskType: 'generate',
+      name: '旧名称',
+      prompt: '请汇总两份材料生成个人小结'
+    })
+    const beforeVersion = draft.analysisVersion
+
+    // 未变化：直接返回当前快照，analysisVersion 与 updatedAt 保持不动。
+    const unchanged = ws.service.updateTaskName(draft.taskId, '旧名称')
+    expect(unchanged.name).toBe('旧名称')
+    expect(unchanged.updatedAt).toBe(draft.updatedAt)
+
+    // 实际改名：名称生效，但不派生新 Analysis Version（名称不参与输入指纹）。
+    const renamed = ws.service.updateTaskName(draft.taskId, '新名称')
+    expect(renamed.name).toBe('新名称')
+    expect(renamed.analysisVersion).toBe(beforeVersion)
+    expect(ws.service.getTask(draft.taskId).name).toBe('新名称')
+
+    // 边界契约：空名称 / 超长名称在服务层即被 updateTaskNameInputSchema 拒绝
+    // （直接调用抛 ZodError，IPC 边界会归一为统一错误信封；这里断言抛错即可）。
+    expect(() => ws.service.updateTaskName(draft.taskId, '   ')).toThrow()
+    expect(() => ws.service.updateTaskName(draft.taskId, 'x'.repeat(81))).toThrow()
   })
 
   it('生成任务创建→准备→容量→生成完成：markdown 产物登记、四步序列、正文可读', async () => {
@@ -1316,7 +1320,6 @@ describe('EasyFillService 生成任务闭环', () => {
     expect(draft.prompt).toBe('请汇总两份材料生成个人小结')
     expect(draft.steps.map((step) => step.id)).toEqual([
       'adapt-inputs',
-      'check-capacity',
       'generate-output',
       'register-artifacts'
     ])
@@ -1326,13 +1329,12 @@ describe('EasyFillService 生成任务闭环', () => {
     expect(sources).toHaveLength(2)
     expect(service.getTask(draft.taskId).analysisVersion).toBe(2)
 
-    // 准备：无目标表门槛（来源 ≥1 即可），不登记 original_excel 原件产物。
+    // 准备：无目标表门槛（来源 ≥1 即可），不登记 original_excel 原件产物；
+    // 容量复核已移除，准备完成回到 draft（文件就绪）。
     const prepared = await service.prepareTaskFiles(draft.taskId)
-    expect(prepared).toMatchObject({ status: 'checking_context', progress: 28 })
+    expect(prepared).toMatchObject({ status: 'draft', progress: 24 })
     expect(prepared.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
     expect(prepared.artifacts ?? []).toEqual([])
-
-    expect(service.checkTaskCapacity(draft.taskId)).toMatchObject({ status: 'fits' })
 
     // 生成完成：completed + markdown 产物 + 全步骤完成；不产出 Form Schema 与决策。
     const completed = await service.confirmTask(draft.taskId)
@@ -1369,7 +1371,6 @@ describe('EasyFillService 生成任务闭环', () => {
     })
     await service.addSourceFiles(draft.taskId)
     await service.prepareTaskFiles(draft.taskId)
-    service.checkTaskCapacity(draft.taskId)
 
     const thrown = await tryCallAsync(() => service.confirmTask(draft.taskId))
     expectError(thrown)
@@ -1386,7 +1387,6 @@ describe('EasyFillService 生成任务闭环', () => {
     // 换回 success 场景后完整重跑（同输入集，版本不变）。
     const recovered = ws.reopen(scriptedDialogs({ open: [] }), 'success')
     await recovered.prepareTaskFiles(draft.taskId)
-    recovered.checkTaskCapacity(draft.taskId)
     const completed = await recovered.confirmTask(draft.taskId)
     expect(completed).toMatchObject({ status: 'completed' })
     expect(completed.artifacts?.map((artifact) => artifact.fileName)).toEqual(['生成结果-v1.md'])
@@ -1475,7 +1475,6 @@ describe('EasyFillService 重新执行（startRerun）', () => {
     }).taskId
     await service.addSourceFiles(taskId)
     await service.prepareTaskFiles(taskId)
-    service.checkTaskCapacity(taskId)
     await service.confirmTask(taskId)
     expect(service.getTask(taskId).status).toBe('completed')
 
@@ -1491,7 +1490,6 @@ describe('EasyFillService 重新执行（startRerun）', () => {
     const edited = service.updateTaskPrompt(taskId, 'v2 提示词')
     expect(edited.analysisVersion).toBe(3)
     await service.prepareTaskFiles(taskId)
-    service.checkTaskCapacity(taskId)
     const recompleted = await service.confirmTask(taskId)
     expect(recompleted).toMatchObject({ status: 'completed', analysisVersion: 3 })
     // 跨版本产物列表：新旧 markdown 并存。

@@ -18,7 +18,6 @@ describe('任务状态路由映射', () => {
 
   it('将处理中和失败状态映射到可恢复的进度页', () => {
     expect(getTaskRoute('task-1', 'preparing_files')).toBe('/tasks/task-1/progress')
-    expect(getTaskRoute('task-1', 'checking_context')).toBe('/tasks/task-1/progress')
     expect(getTaskRoute('task-1', 'analyzing')).toBe('/tasks/task-1/progress')
     expect(getTaskRoute('task-1', 'failed')).toBe('/tasks/task-1/progress')
     expect(getTaskRoute('task-1', 'cancelled')).toBe('/tasks/task-1/progress')
