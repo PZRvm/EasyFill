@@ -1,4 +1,8 @@
+import type { ReactNode } from 'react'
 import { FileText, TriangleAlert } from 'lucide-react'
+import ReactMarkdown from 'react-markdown'
+import type { Components } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import styled from 'styled-components'
 import type { TaskArtifact, TaskArtifactContent } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
@@ -12,6 +16,9 @@ interface MarkdownPreviewProps {
   loading: boolean
   error: EasyFillError | null
   onRetry?: () => void
+  /** 板块内部下方的动作区（复制正文/导出等按钮，用户实测反馈 2026-09-06
+   * 从页面底部移入本板块）；缺省不渲染动作区。 */
+  actions?: ReactNode
 }
 
 const Wrapper = styled.div`
@@ -66,22 +73,156 @@ const Wrapper = styled.div`
     padding: ${({ theme }) => theme.spacing.lg};
   }
 
-  // 等宽原文预览：刻意不做 Markdown 渲染（无渲染引擎依赖），保留换行并长行折行。
-  .markdown-preview__pre {
-    max-height: 460px;
+  // 渲染视口：与主题排版对齐的 Markdown 排版（react-markdown 输出语义标签，
+  // 样式经 .markdown-render 作用域收敛，不污染页面其他区块）。
+  .markdown-render {
+    max-height: 720px;
     overflow: auto;
-    margin: 0;
     padding: ${({ theme }) => theme.spacing.md};
-    color: ${({ theme }) => theme.colors.text.primary};
     border: 1px solid ${({ theme }) => theme.colors.border.subtle};
     border-radius: ${({ theme }) => theme.radii.md};
     background: ${({ theme }) => theme.colors.surface.default};
-    font-family:
-      ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    line-height: 1.7;
-    white-space: pre-wrap;
+    color: ${({ theme }) => theme.colors.text.primary};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    line-height: 1.75;
     overflow-wrap: break-word;
+
+    > :first-child {
+      margin-top: 0;
+    }
+
+    > :last-child {
+      margin-bottom: 0;
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+      margin: ${({ theme }) => theme.spacing.lg} 0 ${({ theme }) => theme.spacing.sm};
+      color: ${({ theme }) => theme.colors.text.primary};
+      font-weight: ${({ theme }) => theme.typography.weightBold};
+      line-height: 1.4;
+    }
+
+    h1 {
+      font-size: ${({ theme }) => theme.typography.sizeXl};
+    }
+
+    h2 {
+      font-size: ${({ theme }) => theme.typography.sizeLg};
+    }
+
+    h3 {
+      font-size: ${({ theme }) => theme.typography.sizeMd};
+    }
+
+    h4,
+    h5,
+    h6 {
+      font-size: ${({ theme }) => theme.typography.sizeSm};
+    }
+
+    p {
+      margin: ${({ theme }) => theme.spacing.sm} 0;
+    }
+
+    ul,
+    ol {
+      margin: ${({ theme }) => theme.spacing.sm} 0;
+      padding-left: ${({ theme }) => theme.spacing.xl};
+    }
+
+    li {
+      margin: ${({ theme }) => theme.spacing.xs} 0;
+
+      > ul,
+      > ol {
+        margin: ${({ theme }) => theme.spacing.xs} 0;
+      }
+    }
+
+    // 链接降级样式：白名单为空期间正文不渲染 <a>（原因见组件注释），
+    // span 默认无下划线，仅保留链接色区分正文，cursor 回落为默认非交互。
+    .markdown-render__link-plain {
+      color: ${({ theme }) => theme.colors.text.link};
+      cursor: default;
+    }
+
+    blockquote {
+      margin: ${({ theme }) => theme.spacing.sm} 0;
+      padding: ${({ theme }) => theme.spacing.sm} ${({ theme }) => theme.spacing.md};
+      border-left: 3px solid ${({ theme }) => theme.colors.border.default};
+      color: ${({ theme }) => theme.colors.text.secondary};
+
+      p {
+        margin: ${({ theme }) => theme.spacing.xs} 0;
+      }
+    }
+
+    code {
+      padding: 1px 5px;
+      border-radius: ${({ theme }) => theme.radii.sm};
+      background: ${({ theme }) => theme.colors.surface.default};
+      font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+      font-size: ${({ theme }) => theme.typography.sizeXs};
+    }
+
+    pre {
+      margin: ${({ theme }) => theme.spacing.sm} 0;
+      padding: ${({ theme }) => theme.spacing.md};
+      overflow: auto;
+      border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+      border-radius: ${({ theme }) => theme.radii.md};
+      background: ${({ theme }) => theme.colors.surface.default};
+
+      code {
+        padding: 0;
+        background: none;
+      }
+    }
+
+    table {
+      margin: ${({ theme }) => theme.spacing.sm} 0;
+      border-collapse: collapse;
+      width: 100%;
+
+      th,
+      td {
+        padding: ${({ theme }) => theme.spacing.xs} ${({ theme }) => theme.spacing.sm};
+        border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+        text-align: left;
+      }
+
+      th {
+        background: ${({ theme }) => theme.colors.surface.raised};
+        font-weight: ${({ theme }) => theme.typography.weightMedium};
+      }
+    }
+
+    hr {
+      margin: ${({ theme }) => theme.spacing.md} 0;
+      border: none;
+      border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    }
+
+    strong {
+      font-weight: ${({ theme }) => theme.typography.weightBold};
+    }
+  }
+
+  // 动作区插槽样式：反馈文案的 margin 归零由页面级 .task-result__copy-feedback
+  // 规则统一承担（styled-components 后代选择器跨组件生效），此处不再重复覆写。
+  .markdown-preview__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: ${({ theme }) => theme.spacing.md};
+    padding: ${({ theme }) => theme.spacing.md} ${({ theme }) => theme.spacing.lg};
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
   }
 
   .markdown-preview__state {
@@ -96,18 +237,36 @@ const Wrapper = styled.div`
   }
 `
 
-// Markdown 预览是 task-result 的私有展示组件：只渲染 readArtifactContent 的正文原文
-// （等宽 <pre> 块），明确不做 Markdown 渲染引擎；数据拉取与版本切换由页面负责。
+// 链接降级为非交互文本：外链白名单（window-security.ts EXTERNAL_LINK_HOST_ALLOWLIST）
+// 当前为空，且主窗口 will-navigate 守卫会拦截一切外域跳转，正文里渲染 <a> 点击后
+// 既不导航也不转交系统浏览器，用户只会感知"链接坏了"。这里把链接降级为 span 纯
+// 文本，保留链接色并经 title 悬浮提示完整 href，避免死链接误导；待产品定义外链
+// 白名单后，可恢复渲染 <a> 并经 shell.openExternal 白名单通道交给系统浏览器。
+const markdownComponents: Components = {
+  a({ href, children }) {
+    return (
+      <span className="markdown-render__link-plain" title={href}>
+        {children}
+      </span>
+    )
+  }
+}
+
+// Markdown 预览是 task-result 的私有展示组件：把 readArtifactContent 的正文经
+// react-markdown 渲染为排版内容（remark-gfm 支持表格/删除线等 GitHub 方言）。
+// react-markdown 默认不渲染原始 HTML（无 rehype-raw），模型输出不会被当作 HTML
+// 执行；数据拉取与版本切换由页面负责。
 export function MarkdownPreview({
   artifact,
   content,
   loading,
   error,
-  onRetry
+  onRetry,
+  actions
 }: MarkdownPreviewProps): React.JSX.Element {
   const note = artifact
-    ? `${artifact.fileName} · 等宽原文预览，不做 Markdown 渲染。`
-    : '等宽原文预览，不做 Markdown 渲染。'
+    ? `${artifact.fileName} · 按 Markdown 语法渲染预览。`
+    : '按 Markdown 语法渲染预览。'
 
   return (
     <Wrapper>
@@ -140,11 +299,17 @@ export function MarkdownPreview({
               正在读取 Markdown 正文…
             </p>
           ) : content ? (
-            <pre className="markdown-preview__pre">{content.text}</pre>
+            <div className="markdown-render">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                {content.text}
+              </ReactMarkdown>
+            </div>
           ) : (
             <p className="markdown-preview__state">暂无生成结果正文。</p>
           )}
         </div>
+
+        {actions ? <div className="markdown-preview__actions">{actions}</div> : null}
       </section>
     </Wrapper>
   )

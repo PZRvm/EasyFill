@@ -7,6 +7,7 @@ import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
 import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
+import type { GenerationStreamEvent } from '@shared/contracts/generation-stream'
 import { isEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
 import { createTask } from '../database/repositories/task-repository'
@@ -18,7 +19,7 @@ import {
 } from '../database/repositories/library-repository'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
-import type { MockScenario } from './analysis-mock-engine'
+import { buildGenerationMarkdown, type MockScenario } from './analysis-mock-engine'
 
 // EasyFillService 集成测试：真实 SQLite + 真实文件副本（全部落在临时目录，
 // 绝不触碰真实 userData），对话框注入桩以覆盖取消与选中两条路径。
@@ -99,6 +100,8 @@ async function setup(
     omitLibraryRootDir?: boolean
     /** real 模式 HTTP 传输桩【阶段 5 步骤 9】：验证 mock|real 连接模式分派。 */
     fetch?: typeof globalThis.fetch
+    /** mock 生成流事件间隔（默认 0 消除等待；离场中止用例注入小值观察泵停）。 */
+    mockStreamIntervalMs?: number
   } = {}
 ): Promise<Workspace> {
   const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-service-'))
@@ -121,7 +124,9 @@ async function setup(
       libraryRootDir: options.omitLibraryRootDir ? undefined : libraryDir,
       scenario: scenario ?? options.scenario,
       dialogs: dialogs ?? options.dialogs ?? defaultDialogs,
-      fetch: options.fetch
+      fetch: options.fetch,
+      // SSE 流式改造批次：mock 生成走后台流泵，默认间隔 0 消除测试等待（生产 30ms）。
+      mockStreamIntervalMs: options.mockStreamIntervalMs ?? 0
     })
 
   const service = construct()
@@ -177,6 +182,28 @@ async function tryCallAsync(action: () => Promise<unknown>): Promise<unknown> {
   } catch (error) {
     return error
   }
+}
+
+/**
+ * 等待任务到达指定状态【SSE 流式改造批次】：mock/real 生成都在后台流泵推进，
+ * confirmTask 受理即返回 analyzing 快照，终态落库需轮询等待（间隔 0 的泵在毫秒级完成）。
+ */
+async function waitForTaskStatus(
+  service: EasyFillService,
+  taskId: string,
+  status: string,
+  timeoutMs = 2_000
+): Promise<void> {
+  await vi.waitFor(
+    () => {
+      if (service.getTask(taskId).status !== status) {
+        throw new Error(
+          `任务 ${taskId} 尚未到达 ${status}（当前 ${service.getTask(taskId).status}）`
+        )
+      }
+    },
+    { timeout: timeoutMs, interval: 10 }
+  )
 }
 
 /** 建草稿并完成目标表与来源选择（默认版本推进到 3）。 */
@@ -1336,8 +1363,17 @@ describe('EasyFillService 生成任务闭环', () => {
     expect(prepared.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
     expect(prepared.artifacts ?? []).toEqual([])
 
+    // 生成触发【SSE 流式改造批次】：confirmTask 受理即返回 analyzing 快照
+    // （Renderer 马上可导航进度页），产物在后台流泵走完后落库。
+    const triggered = await service.confirmTask(draft.taskId)
+    expect(triggered).toMatchObject({ status: 'analyzing', progress: 70 })
+    expect(triggered.steps.find((step) => step.id === 'generate-output')).toMatchObject({
+      status: 'running'
+    })
+    await waitForTaskStatus(service, draft.taskId, 'completed')
+
     // 生成完成：completed + markdown 产物 + 全步骤完成；不产出 Form Schema 与决策。
-    const completed = await service.confirmTask(draft.taskId)
+    const completed = service.getTask(draft.taskId)
     expect(completed).toMatchObject({ status: 'completed', progress: 100 })
     expect(
       completed.artifacts?.map((artifact) => [
@@ -1361,7 +1397,7 @@ describe('EasyFillService 生成任务闭环', () => {
     expect(reports.some((name) => name.endsWith('.md'))).toBe(true)
   })
 
-  it('生成失败注入（ai_timeout）：confirm 抛 PROVIDER_TIMEOUT 失败态持久；失败态可进入重执行并恢复', async () => {
+  it('生成失败注入（ai_timeout）：流内以 error 事件呈现 → failed 态持久；失败态可进入重执行并恢复', async () => {
     const ws = await setup({ scenario: 'ai_timeout' })
     const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath]] }))
     const draft = service.createTaskDraft({
@@ -1372,11 +1408,19 @@ describe('EasyFillService 生成任务闭环', () => {
     await service.addSourceFiles(draft.taskId)
     await service.prepareTaskFiles(draft.taskId)
 
-    const thrown = await tryCallAsync(() => service.confirmTask(draft.taskId))
-    expectError(thrown)
-    expect(thrown).toMatchObject({ code: 'PROVIDER_TIMEOUT', retryable: true })
+    // 失败不再从 confirmTask 同步抛出（受理即返回），由后台流泵的 error 事件落库。
+    const events: string[] = []
+    const unsubscribe = service.onGenerationStreamEvent((_taskId, event) => {
+      events.push(event.event)
+    })
+    const triggered = await service.confirmTask(draft.taskId)
+    expect(triggered.status).toBe('analyzing')
+    await waitForTaskStatus(service, draft.taskId, 'failed')
+    unsubscribe()
+    // 失败事件序：meta → status×3（终止于 generate_output，不谎报 validate）→ error。
+    expect(events).toEqual(['meta', 'status', 'status', 'status', 'error'])
     const failed = service.getTask(draft.taskId)
-    expect(failed).toMatchObject({ status: 'failed' })
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'PROVIDER_TIMEOUT' } })
     expect(failed.steps.find((step) => step.id === 'generate-output')).toMatchObject({
       status: 'failed'
     })
@@ -1387,7 +1431,9 @@ describe('EasyFillService 生成任务闭环', () => {
     // 换回 success 场景后完整重跑（同输入集，版本不变）。
     const recovered = ws.reopen(scriptedDialogs({ open: [] }), 'success')
     await recovered.prepareTaskFiles(draft.taskId)
-    const completed = await recovered.confirmTask(draft.taskId)
+    await recovered.confirmTask(draft.taskId)
+    await waitForTaskStatus(recovered, draft.taskId, 'completed')
+    const completed = recovered.getTask(draft.taskId)
     expect(completed).toMatchObject({ status: 'completed' })
     expect(completed.artifacts?.map((artifact) => artifact.fileName)).toEqual(['生成结果-v1.md'])
   })
@@ -1405,6 +1451,101 @@ describe('EasyFillService 生成任务闭环', () => {
     const thrown = tryCall(() => service.analyzeTask(draft.taskId))
     expectError(thrown)
     expect(thrown).toMatchObject({ code: 'TASK_TYPE_MISMATCH' })
+  })
+})
+
+// ===== SSE 流式改造批次·步骤 8：mock 生成流对等推送（StreamSession + 事件出口） =====
+describe('EasyFillService 生成流（mock 对等推送与 StreamSession）', () => {
+  it('mock 生成走同一 StreamSession 与推送出口：meta→status×4→delta×N→done，快照累积全文，终态落库 completed', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath, ws.resumePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '流式任务',
+      prompt: '请汇总两份材料'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.prepareTaskFiles(draft.taskId)
+
+    // 进程内订阅出口：主会话桥接 webContents.send 的等价消费方。
+    const events: Array<{ taskId: string; event: GenerationStreamEvent }> = []
+    const unsubscribe = service.onGenerationStreamEvent((taskId, event) => {
+      events.push({ taskId, event })
+    })
+    const triggered = await service.confirmTask(draft.taskId)
+    expect(triggered.status).toBe('analyzing')
+    await waitForTaskStatus(service, draft.taskId, 'completed')
+    unsubscribe()
+
+    // 事件序与真实后端一致（进度不撒谎）：meta → status×3（verify/adapt/generate）
+    // → delta×N → status(validate) → done；validate 位于模型调用之后，不得先于
+    // delta 发布（backend test_generation_stream 契约同口径锁定）。
+    const kinds = events.map((item) => item.event.event)
+    expect(kinds[0]).toBe('meta')
+    expect(kinds.slice(1, 4)).toEqual(['status', 'status', 'status'])
+    expect(kinds.at(-2)).toBe('status')
+    expect(kinds.at(-1)).toBe('done')
+    expect(kinds.slice(4, -2).every((kind) => kind === 'delta')).toBe(true)
+    const statuses = events
+      .map((item) => item.event)
+      .filter(
+        (event): event is Extract<GenerationStreamEvent, { event: 'status' }> =>
+          event.event === 'status'
+      )
+    expect(statuses.map((event) => event.data.phase)).toEqual([
+      'verify_files',
+      'adapt_inputs',
+      'generate_output',
+      'validate'
+    ])
+    // 事件全部归属本任务（多任务并发时不串流）。
+    expect(events.every((item) => item.taskId === draft.taskId)).toBe(true)
+    const deltaCount = events.filter((item) => item.event.event === 'delta').length
+    expect(deltaCount).toBeGreaterThan(0)
+
+    // done 载荷与旧同步响应同构：全文 + 指纹（本地 sha256 与写盘路径同源）。
+    const state = service.getTask(draft.taskId)
+    const markdown = buildGenerationMarkdown(state.sourceFiles ?? [], state.prompt ?? '', 1)
+    const done = events.at(-1)?.event
+    expect(done).toMatchObject({ event: 'done' })
+    if (done?.event === 'done') {
+      expect(done.data.result.markdown).toBe(markdown)
+      expect(done.data.result.artifact_meta.character_count).toBe(markdown.length)
+    }
+
+    // 终态后快照保留可读（页面 reload 恢复显示依赖），累积文本 == 产物全文。
+    expect(service.watchGeneration(draft.taskId)).toMatchObject({
+      task_id: draft.taskId,
+      phase: 'validate',
+      text: markdown,
+      started_at: triggered.updatedAt
+    })
+    // 清理入口（页面离场）：会话移除，watch 快照此后为 null。
+    service.disposeGenerationStream(draft.taskId)
+    expect(service.watchGeneration(draft.taskId)).toBeNull()
+  })
+
+  it('生成中离场清理（disposeGenerationStream）：中止后台泵，任务停留 analyzing 不落终态', async () => {
+    // 间隔 5ms：完整事件序约 200ms，为"清理后泵不再推进"的断言留出确定观察窗口。
+    const ws = await setup({ mockStreamIntervalMs: 5 })
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.profilePath]] }))
+    const draft = service.createTaskDraft({
+      taskType: 'generate',
+      name: '离场任务',
+      prompt: '生成说明'
+    })
+    await service.addSourceFiles(draft.taskId)
+    await service.prepareTaskFiles(draft.taskId)
+
+    const triggered = await service.confirmTask(draft.taskId)
+    expect(triggered.status).toBe('analyzing')
+    // 终态前清理：会话移除 + 后台泵中止（真实场景对应页面离场时主会话调用）。
+    service.disposeGenerationStream(draft.taskId)
+    expect(service.watchGeneration(draft.taskId)).toBeNull()
+
+    // 观察窗口远超未中止情况下的完成时间：泵被中止 → 任务停留 analyzing。
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(service.getTask(draft.taskId).status).toBe('analyzing')
   })
 })
 
@@ -1476,7 +1617,7 @@ describe('EasyFillService 重新执行（startRerun）', () => {
     await service.addSourceFiles(taskId)
     await service.prepareTaskFiles(taskId)
     await service.confirmTask(taskId)
-    expect(service.getTask(taskId).status).toBe('completed')
+    await waitForTaskStatus(service, taskId, 'completed')
 
     // 进入编辑态：draft、文件回 pending、版本不变、旧版本产物仍在 artifacts 列表。
     const rerun = service.startRerun(taskId)
@@ -1490,7 +1631,9 @@ describe('EasyFillService 重新执行（startRerun）', () => {
     const edited = service.updateTaskPrompt(taskId, 'v2 提示词')
     expect(edited.analysisVersion).toBe(3)
     await service.prepareTaskFiles(taskId)
-    const recompleted = await service.confirmTask(taskId)
+    await service.confirmTask(taskId)
+    await waitForTaskStatus(service, taskId, 'completed')
+    const recompleted = service.getTask(taskId)
     expect(recompleted).toMatchObject({ status: 'completed', analysisVersion: 3 })
     // 跨版本产物列表：新旧 markdown 并存。
     expect(recompleted.artifacts?.map((artifact) => artifact.fileName)).toEqual([

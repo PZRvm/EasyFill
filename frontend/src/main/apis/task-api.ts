@@ -1,11 +1,16 @@
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
+import { generationAcceptedDataSchema } from '@shared/contracts/generation-stream'
 import type { BackendClient } from '../services/backend-client/client'
 
 // 任务域客户端封装【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
-// 六个生成链路端点（创建 / 整批上传 / 容量复核 / 生成触发 / 状态查询 / 取消）的
-// 传输封装 + 服务端 snake_case 载荷到客户端 camelCase 契约的映射。
+// 五个生成链路端点（创建 / 整批上传 / 生成触发 / 状态查询 / 取消）的传输封装 +
+// 服务端 snake_case 载荷到客户端 camelCase 契约的映射。
+// SSE 流式改造批次（2026-09-05）：generate 端点改 202 受理（triggerGeneration），
+// 产物正文经 SSE 事件流推送（消费编排在 easyfill-service，订阅经
+// BackendClient.openEventStream）；旧同步 generate 方法与 RemoteGenerationResult
+// 已随步骤 8 的编排接管删除。
 //
 // 服务端错误码 → 客户端错误码映射只允许在本文件（main/apis）内做，
 // shared/contracts 保持冻结不动。
@@ -65,14 +70,18 @@ export interface RemoteTaskStatus {
   providerBinding: RemoteProviderBinding
 }
 
-/** POST /api/tasks/{id}/generate 成功载荷（映射后）。 */
-export interface RemoteGenerationResult {
+/**
+ * POST /api/tasks/{id}/generate 202 受理载荷（映射后；SSE 流式改造批次）。
+ * 触发请求秒回即返回，产物正文改由 streamPath 指向的 SSE 事件流推送——
+ * 15s 默认超时不再作用于生成本体（改造前的核心隐患）。
+ */
+export interface RemoteGenerationAccepted {
   taskId: string
-  status: string
+  /** 服务端冻结字面量 'generating'（受理即进入生成中）。 */
+  status: 'generating'
+  /** SSE 事件流路径（如 /api/tasks/{id}/events），直接交给 openEventStream 订阅。 */
+  streamPath: string
   analysisVersion: number
-  /** 产物 Markdown 正文（仅经响应返回，服务端不留档）。 */
-  markdown: string
-  artifactMeta: { artifactType: 'markdown'; contentHash: string; characterCount: number }
 }
 
 /** 任务域 API 对外形状。 */
@@ -85,8 +94,11 @@ export interface TaskApi {
     status: string
     fileCount: number
   }>
-  /** POST /api/tasks/{id}/generate：触发同步生成，Markdown 产物经响应返回。 */
-  generate(request: { taskId: string; prompt: string }): Promise<RemoteGenerationResult>
+  /**
+   * POST /api/tasks/{id}/generate（SSE 流式改造批次）：触发异步生成，202 受理即返回。
+   * 正文经 streamPath 指向的 SSE 事件流推送（done 事件携带与旧同步响应同构的载荷）。
+   */
+  triggerGeneration(request: { taskId: string; prompt: string }): Promise<RemoteGenerationAccepted>
   /** GET /api/tasks/{id}：查询远端任务状态（脱敏视图，绑定四元组随载荷返回）。 */
   getTaskStatus(taskId: string): Promise<RemoteTaskStatus>
   /** POST /api/tasks/{id}/cancel：取消远端调用并触发临时文件清理。 */
@@ -142,22 +154,6 @@ const filesUploadedDataSchema = z
           .strict()
       )
       .min(1)
-  })
-  .strict()
-
-const generationResultDataSchema = z
-  .object({
-    task_id: z.string().min(1),
-    status: z.string().min(1),
-    analysis_version: z.number().int().positive(),
-    markdown: z.string().min(1),
-    artifact_meta: z
-      .object({
-        artifact_type: z.literal('markdown'),
-        content_hash: z.string().length(64),
-        character_count: z.number().int().positive()
-      })
-      .strict()
   })
   .strict()
 
@@ -270,23 +266,23 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
       return { taskId: parsed.task_id, status: parsed.status, fileCount: parsed.file_count }
     },
 
-    async generate(request: { taskId: string; prompt: string }): Promise<RemoteGenerationResult> {
-      // 服务端不保存提示词原文：生成必须重新提交原文（按创建时指纹比对一致性）
+    async triggerGeneration(request: {
+      taskId: string
+      prompt: string
+    }): Promise<RemoteGenerationAccepted> {
+      // 服务端不保存提示词原文：触发必须重新提交原文（按创建时指纹比对一致性）；
+      // 响应语义为 202 受理载荷（generation-stream 契约冻结 schema），产物正文
+      // 改由 streamPath 指向的 SSE 事件流推送（done 事件携带）。
       const data = await client.request<unknown>(taskPath(request.taskId, '/generate'), {
         method: 'POST',
         body: JSON.stringify({ prompt: request.prompt })
       })
-      const parsed = generationResultDataSchema.parse(data)
+      const parsed = generationAcceptedDataSchema.parse(data)
       return {
         taskId: parsed.task_id,
         status: parsed.status,
-        analysisVersion: parsed.analysis_version,
-        markdown: parsed.markdown,
-        artifactMeta: {
-          artifactType: parsed.artifact_meta.artifact_type,
-          contentHash: parsed.artifact_meta.content_hash,
-          characterCount: parsed.artifact_meta.character_count
-        }
+        streamPath: parsed.stream_path,
+        analysisVersion: parsed.analysis_version
       }
     },
 

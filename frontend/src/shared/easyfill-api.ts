@@ -1,4 +1,5 @@
 import type { Session, LoginInput, RegisterInput } from './contracts/auth'
+import type { GenerationStreamEvent, GenerationWatchSnapshot } from './contracts/generation-stream'
 import type {
   LibraryConflict,
   LibraryEntry,
@@ -64,6 +65,15 @@ export interface EasyFillAPI {
     readArtifactContent(taskId: string, artifactId: string): Promise<TaskArtifactContent>
     export(taskId: string, artifactId: string): Promise<string>
     delete(taskId: string): Promise<void>
+    // SSE 流式改造批次（2026-09-05）：订阅生成流。watchGeneration 返回运行中任务
+    // 的流式快照 {task_id, phase, text, started_at}（snake_case 原样），未运行为
+    // null——页面 reload 后凭快照恢复显示；onGenerationStream 为 Main→Renderer
+    // 单向推送（首个推送模式通道），负载 {taskId, event} 已在 Preload 边界过
+    // generationStreamEventSchema 校验，返回解绑函数，页面 unmount 必须调用防泄漏。
+    watchGeneration(taskId: string): Promise<GenerationWatchSnapshot | null>
+    onGenerationStream(
+      listener: (payload: { taskId: string; event: GenerationStreamEvent }) => void
+    ): () => void
   }
   library: {
     // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。

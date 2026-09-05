@@ -1,3 +1,4 @@
+import { ipcRenderer } from 'electron'
 import type {
   CreateTaskDraftInput,
   FillTaskState,
@@ -7,8 +8,52 @@ import type {
   TaskListQuery
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
+import type {
+  GenerationStreamEvent,
+  GenerationWatchSnapshot
+} from '@shared/contracts/generation-stream'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { invokeEasyFill } from './invoke'
+
+/**
+ * tasks:generation-stream 推送负载（SSE 流式改造批次）：taskId 为本地任务 ID，
+ * event 为 SSE 事件 DTO 的契约校验产物（snake_case 原样，Renderer 消费方按此取值）。
+ */
+export interface GenerationStreamPayload {
+  taskId: string
+  event: GenerationStreamEvent
+}
+
+// 推送不走 {ok,data} IPC 信封（单向 webContents.send），Preload 必须在边界做
+// 最后一道结构守卫：跨进程序据不可信，形状不符的推送记日志丢弃，绝不回调页面。
+// 校验分两层：完整 Zod 契约校验在 Main 侧（事件进入 StreamSession 前统一过
+// generationStreamEventSchema）；此处是 sandbox Preload 的轻量手写守卫——
+// sandbox 环境禁止第三方依赖（见 scripts/verify-preload-bundle.mjs），与
+// invokeEasyFill 的 isIpcResult 同一模式，只校验结构不展开字段级规则。
+const GENERATION_STREAM_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'meta',
+  'status',
+  'delta',
+  'done',
+  'error',
+  'cancelled'
+])
+
+function isGenerationStreamPayload(value: unknown): value is GenerationStreamPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const payload = value as { taskId?: unknown; event?: unknown }
+  if (typeof payload.taskId !== 'string' || payload.taskId.length === 0) return false
+  const event = payload.event
+  if (typeof event !== 'object' || event === null) return false
+  const record = event as { event?: unknown; id?: unknown; data?: unknown }
+  return (
+    typeof record.event === 'string' &&
+    GENERATION_STREAM_EVENT_TYPES.has(record.event) &&
+    typeof record.id === 'number' &&
+    typeof record.data === 'object' &&
+    record.data !== null
+  )
+}
 
 // 任务 API 只把结构化 ID 转发到固定 Channel；文件选择器及路径始终由 Main 掌控。
 export const tasksApi = Object.freeze({
@@ -61,5 +106,27 @@ export const tasksApi = Object.freeze({
   // 阶段 4：读取 markdown/report 产物正文（超 1MB 截断并标记 truncated）。
   readArtifactContent: (taskId: string, artifactId: string): Promise<TaskArtifactContent> =>
     invokeEasyFill(IPC_CHANNELS.tasks.readArtifactContent, { taskId, artifactId }),
-  delete: (taskId: string): Promise<void> => invokeEasyFill(IPC_CHANNELS.tasks.delete, { taskId })
+  delete: (taskId: string): Promise<void> => invokeEasyFill(IPC_CHANNELS.tasks.delete, { taskId }),
+  // SSE 流式改造批次：订阅生成流快照（Renderer invoke）。Main 返回运行中任务的
+  // 已累积文本（未运行为 null），页面 reload 后凭快照恢复显示；快照出参已在
+  // Main 过 generationWatchSnapshotSchema 校验，此处沿用 invoke 信封即可。
+  watchGeneration: (taskId: string): Promise<GenerationWatchSnapshot | null> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.watchGeneration, { taskId }),
+  // SSE 流式改造批次：Main→Renderer 单向推送订阅（本仓库首个推送模式通道）。
+  // 返回解绑函数，页面 unmount 必须调用防止监听泄漏；同一 handler 引用经
+  // removeListener 移除，不暴露 ipcRenderer 或 Channel 字符串给 Renderer。
+  onGenerationStream: (listener: (payload: GenerationStreamPayload) => void): (() => void) => {
+    const handlePush = (_event: unknown, payload: unknown): void => {
+      if (!isGenerationStreamPayload(payload)) {
+        // 坏推送不崩页面：只记日志丢弃，回调仅在结构守卫通过时发生。
+        console.warn('[EasyFill Preload] 收到未通过结构校验的生成流推送，已丢弃')
+        return
+      }
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.tasks.generationStream, handlePush)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.tasks.generationStream, handlePush)
+    }
+  }
 })

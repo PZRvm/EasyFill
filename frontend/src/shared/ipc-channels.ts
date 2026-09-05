@@ -35,7 +35,12 @@ export const IPC_CHANNELS = {
     updateName: 'tasks:update-name',
     startRerun: 'tasks:start-rerun',
     readArtifactContent: 'tasks:read-artifact-content',
-    delete: 'tasks:delete'
+    delete: 'tasks:delete',
+    // SSE 流式改造批次（2026-09-05）：生成流订阅。watchGeneration 为 Renderer
+    // invoke（返回运行中任务快照并注册监听）；generationStream 为 Main→Renderer
+    // 单向推送通道（Renderer 不可 invoke，负载过 generationStreamEventSchema 校验）。
+    watchGeneration: 'tasks:watch-generation',
+    generationStream: 'tasks:generation-stream'
   },
   settings: {
     get: 'settings:get',

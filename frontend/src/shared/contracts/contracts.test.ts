@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerInputSchema } from './auth'
 import {
+  generationAcceptedDataSchema,
+  generationStreamEventSchema,
+  generationWatchSnapshotSchema
+} from './generation-stream'
+import {
   LIBRARY_DESCRIPTION_MAX_LENGTH,
   LIBRARY_KEYWORD_MAX_LENGTH,
   LIBRARY_NAME_MAX_LENGTH,
@@ -694,5 +699,122 @@ describe('阶段 4 产物与回链契约', () => {
         libraryOrigin: { entryId: 'e1', entryName: '奖学金证明', deleted: true }
       }).success
     ).toBe(true)
+  })
+})
+
+describe('生成任务 SSE 流式契约', () => {
+  const sampleResult = {
+    task_id: 'task-1',
+    status: 'completed',
+    analysis_version: 2,
+    markdown: '# 生成结果',
+    artifact_meta: {
+      artifact_type: 'markdown',
+      content_hash: 'a'.repeat(64),
+      character_count: 7
+    }
+  }
+
+  it('六种事件按 event 判别字段解析，字段名沿用服务端 snake_case', () => {
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'meta',
+        id: 0,
+        data: {
+          request_id: 'req-1',
+          task_id: 'task-1',
+          analysis_version: 2,
+          provider: { provider_id: 'mock', model_id: 'mock-easy' },
+          replayed: false
+        }
+      }).success
+    ).toBe(true)
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'status',
+        id: 1,
+        data: { phase: 'generate_output', started_at: '2026-09-05T20:00:00+08:00' }
+      }).success
+    ).toBe(true)
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'delta',
+        id: 5,
+        data: { seq: 5, text: '## ' }
+      }).success
+    ).toBe(true)
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'done',
+        id: 40,
+        data: { result: sampleResult }
+      }).success
+    ).toBe(true)
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'error',
+        id: 41,
+        data: {
+          error: { code: 'GENERATION_INTERRUPTED', message: '生成中断', retryable: true },
+          last_seq: 40
+        }
+      }).success
+    ).toBe(true)
+    expect(
+      generationStreamEventSchema.safeParse({ event: 'cancelled', id: 12, data: { last_seq: 11 } })
+        .success
+    ).toBe(true)
+  })
+
+  it('未知事件类型与多余字段被拒绝（心跳注释行不进入本契约）', () => {
+    expect(generationStreamEventSchema.safeParse({ event: 'ping', id: 1, data: {} }).success).toBe(
+      false
+    )
+    expect(
+      generationStreamEventSchema.safeParse({
+        event: 'delta',
+        id: 2,
+        data: { seq: 2, text: 'x', extra: true }
+      }).success
+    ).toBe(false)
+    expect(
+      generationStreamEventSchema.safeParse({ event: 'delta', id: 0, data: { seq: 0, text: 'x' } })
+        .success
+    ).toBe(false)
+  })
+
+  it('202 受理载荷与 watch 快照按冻结形状校验', () => {
+    expect(
+      generationAcceptedDataSchema.safeParse({
+        task_id: 'task-1',
+        status: 'generating',
+        stream_path: '/api/tasks/task-1/events',
+        analysis_version: 2
+      }).success
+    ).toBe(true)
+    expect(
+      generationAcceptedDataSchema.safeParse({
+        task_id: 'task-1',
+        status: 'completed',
+        stream_path: '/api/tasks/task-1/events',
+        analysis_version: 2
+      }).success
+    ).toBe(false)
+    expect(
+      generationWatchSnapshotSchema.safeParse({
+        task_id: 'task-1',
+        phase: 'generate_output',
+        text: '# 生成结果',
+        started_at: '2026-09-05T20:00:00+08:00'
+      }).success
+    ).toBe(true)
+    expect(
+      generationWatchSnapshotSchema.safeParse({
+        task_id: 'task-1',
+        phase: 'capacity_check',
+        text: '',
+        started_at: '2026-09-05T20:00:00+08:00'
+      }).success
+    ).toBe(false)
   })
 })

@@ -2,12 +2,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 
 const electronMocks = vi.hoisted(() => ({
-  invoke: vi.fn()
+  invoke: vi.fn(),
+  // SSE 流式改造批次：推送模式通道需要 on/removeListener 桩（订阅 + 解绑）。
+  on: vi.fn(),
+  removeListener: vi.fn()
 }))
 
 // 测试环境替换 Electron 模块，只观察 Preload 是否调用固定 Channel 和正确参数。
 vi.mock('electron', () => ({
-  ipcRenderer: { invoke: electronMocks.invoke }
+  ipcRenderer: {
+    invoke: electronMocks.invoke,
+    on: electronMocks.on,
+    removeListener: electronMocks.removeListener
+  }
 }))
 
 import { authApi } from './auth'
@@ -22,9 +29,11 @@ describe('类型化 Preload API', () => {
   beforeEach(() => {
     electronMocks.invoke.mockReset()
     electronMocks.invoke.mockResolvedValue({ ok: true, data: undefined })
+    electronMocks.on.mockReset()
+    electronMocks.removeListener.mockReset()
   })
 
-  it('37 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('39 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -73,6 +82,11 @@ describe('类型化 Preload API', () => {
     await tasksApi.startRerun('task-1')
     await tasksApi.readArtifactContent('task-1', 'artifact-1')
     await tasksApi.delete('task-1')
+    // SSE 流式改造批次新增两方法：watchGeneration 走既有 invoke 信封；
+    // onGenerationStream 只注册推送监听（不产生 invoke 调用）并立即解绑。
+    await tasksApi.watchGeneration('task-1')
+    const unsubscribeGenerationStream = tasksApi.onGenerationStream(() => undefined)
+    unsubscribeGenerationStream()
     await libraryApi.addFiles()
     await libraryApi.list()
     await libraryApi.get('library-entry-1')
@@ -83,9 +97,22 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 21→20 方法（容量检查移除、名称修改并入）：唯一 Channel，无重复。
-    expect(taskChannels).toHaveLength(20)
+    // tasks 域 channel 表 20→22、公开方法 37→39（SSE 流式改造批次·步骤 9）：
+    // watchGeneration（invoke）+ onGenerationStream（推送订阅）落地，channel 唯一无重复。
+    expect(taskChannels).toHaveLength(22)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
+    // 推送订阅绑定固定 Channel；解绑必须复用同一 handler 引用（removeListener 语义）。
+    expect(electronMocks.on).toHaveBeenCalledTimes(1)
+    expect(electronMocks.on).toHaveBeenCalledWith(
+      IPC_CHANNELS.tasks.generationStream,
+      expect.any(Function)
+    )
+    const pushHandler = electronMocks.on.mock.calls[0][1]
+    expect(electronMocks.removeListener).toHaveBeenCalledTimes(1)
+    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+      IPC_CHANNELS.tasks.generationStream,
+      pushHandler
+    )
     expect(electronMocks.invoke.mock.calls).toEqual([
       [IPC_CHANNELS.system.checkStartup, undefined],
       [IPC_CHANNELS.system.getDiagnostics, undefined],
@@ -120,6 +147,7 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.startRerun, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.readArtifactContent, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.delete, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.watchGeneration, { taskId: 'task-1' }],
       [IPC_CHANNELS.library.addFiles, undefined],
       [IPC_CHANNELS.library.list, undefined],
       [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],
@@ -167,6 +195,59 @@ describe('类型化 Preload API', () => {
       // 筛选与分页参数不经 Preload 改写，全部交由 Main 按分页契约校验执行。
       [IPC_CHANNELS.tasks.list, { filter: 'active', page: 2, pageSize: 5 }]
     ])
+  })
+
+  it('生成流推送仅在契约校验通过时回调，坏负载丢弃不崩桥', () => {
+    const onPush = vi.fn()
+    const unsubscribe = tasksApi.onGenerationStream(onPush)
+
+    expect(electronMocks.on).toHaveBeenCalledWith(
+      IPC_CHANNELS.tasks.generationStream,
+      expect.any(Function)
+    )
+    // 手动取出 Preload 注册的推送 handler，模拟 Main 的 webContents.send 回调。
+    const handlePush = electronMocks.on.mock.calls[0][1] as (
+      event: unknown,
+      payload: unknown
+    ) => void
+
+    // 合法推送：delta 事件通过校验，回调收到 snake_case 原样的契约产物。
+    handlePush(undefined, {
+      taskId: 'task-1',
+      event: { event: 'delta', id: 3, data: { seq: 3, text: '生成增量' } }
+    })
+    expect(onPush).toHaveBeenCalledTimes(1)
+    expect(onPush).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      event: { event: 'delta', id: 3, data: { seq: 3, text: '生成增量' } }
+    })
+
+    // 坏负载逐类丢弃（sandbox Preload 是结构守卫：外层形状——taskId/event 类型/
+    // 事件类型名/id/data 形状；字段级契约校验在 Main 侧 StreamSession 统一执行，
+    // 深字段异常的负载到不了 Renderer，不在此重复拦截）：
+    // taskId 缺失、未知事件类型、id 非数值、data 非对象、负载非对象。
+    handlePush(undefined, { event: { event: 'delta', id: 4, data: { seq: 4, text: 'x' } } })
+    handlePush(undefined, {
+      taskId: 'task-1',
+      event: { event: 'unknown', id: 5, data: {} }
+    })
+    handlePush(undefined, {
+      taskId: 'task-1',
+      event: { event: 'delta', id: '五', data: { seq: 5, text: 'x' } }
+    })
+    handlePush(undefined, {
+      taskId: 'task-1',
+      event: { event: 'delta', id: 5, data: null }
+    })
+    handlePush(undefined, '负载不是对象')
+    expect(onPush).toHaveBeenCalledTimes(1)
+
+    // 解绑移除的是同一 handler 引用，Renderer 无法借机移除其他监听。
+    unsubscribe()
+    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+      IPC_CHANNELS.tasks.generationStream,
+      handlePush
+    )
   })
 
   it('将 Main 返回的统一错误恢复为纯 DTO 错误，code 在跨桥后仍完整', async () => {

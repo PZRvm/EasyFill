@@ -16,7 +16,15 @@ const apiMocks = vi.hoisted(() => ({
     readArtifactContent: vi.fn(),
     startRerun: vi.fn()
   },
-  system: { copyText: vi.fn() }
+  system: { copyText: vi.fn() },
+  settings: {
+    get: vi.fn().mockResolvedValue({
+      backendConnection: 'mock',
+      localDataPath: '/mock/EasyFill',
+      flaskBaseUrl: '',
+      autoCheckUpdates: false
+    })
+  }
 }))
 
 // 页面测试只替换类型化 Renderer Service，不接触文件系统或任意 IPC Channel。
@@ -392,7 +400,7 @@ describe('生成任务结果页（Markdown 形态）', () => {
 
   afterEach(() => cleanup())
 
-  it('渲染 MarkdownPreview 与版本历史，不出现任何填表专属区块', async () => {
+  it('渲染 MarkdownPreview，不出现版本历史与任何填表专属区块', async () => {
     await renderGenerationResultView()
 
     // 生成形态主文案与 Markdown 预览。
@@ -402,10 +410,16 @@ describe('生成任务结果页（Markdown 形态）', () => {
     expect(screen.getByText(/2 份来源材料/)).toBeInTheDocument()
     expect(screen.getByText(/当前结果版本 v2/)).toBeInTheDocument()
 
-    // 版本历史含全部版本产物（旧版本保留可查）。
-    expect(screen.getByText('版本历史')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '查看版本 v2 生成结果-v2.md' })).toBeInTheDocument()
+    // 版本历史/操作记录板块已按用户反馈移除（2026-09-06）：版本切换由导出面板
+    // 单选承接，旧版本按钮不得出现。
+    expect(screen.queryByText('版本历史')).not.toBeInTheDocument()
+    expect(screen.queryByText('操作记录')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: '查看版本 v1 生成结果-v1.md' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: '查看版本 v2 生成结果-v2.md' })
+    ).not.toBeInTheDocument()
 
     // 负向断言：填表专属区块（字段决策/结果指标/校验问题/Excel 导出语义）不得出现。
     expect(screen.queryByText('结果预览')).not.toBeInTheDocument()
@@ -460,20 +474,18 @@ describe('生成任务结果页（Markdown 形态）', () => {
     expect(screen.getByRole('button', { name: '复制失败，请重试' })).toBeInTheDocument()
   })
 
-  it('点击旧版本条目切换预览：按其 artifactId 重新读取正文', async () => {
+  it('在导出面板选择旧版本切换预览：按其 artifactId 重新读取正文', async () => {
     await renderGenerationResultView()
     expect(await screen.findByText(/v2 生成正文/)).toBeInTheDocument()
 
-    await userEvent
-      .setup()
-      .click(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' }))
+    // 版本历史面板已移除：版本切换统一走导出面板单选。
+    await userEvent.setup().click(screen.getByLabelText('导出版本 v1 生成结果-v1.md'))
 
     expect(await screen.findByText(/v1 生成正文：第一版提示词产物/)).toBeInTheDocument()
     expect(apiMocks.tasks.readArtifactContent).toHaveBeenLastCalledWith(
       'task-generate',
       'task-generate-markdown-1'
     )
-    // 导出面板选中随版本历史联动（同一选中 ID）。
     expect(screen.getByLabelText('导出版本 v1 生成结果-v1.md')).toBeChecked()
   })
 
@@ -604,21 +616,18 @@ describe('重新执行入口与终态视图', () => {
 
   afterEach(() => cleanup())
 
-  it('已完成任务提供重新执行入口：点击调用 startRerun 并进入创建页编辑态', async () => {
+  it('已完成任务不再提供重新执行入口（用户反馈 2026-09-06 移除）', async () => {
     apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'completed' }))
-    apiMocks.tasks.startRerun.mockResolvedValue(
-      // startRerun 语义：completed/failed → draft（编辑态），旧产物保留在快照中。
-      createGenerationSnapshot({ status: 'draft', progress: 0 })
-    )
     await renderRerunResultView()
 
-    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
-    expect(apiMocks.tasks.startRerun).toHaveBeenCalledWith('task-rerun')
-    // 导航目标为创建页 resume 形态（getTaskRoute 对 draft 的固定映射）。
-    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+    // 重新执行按钮已从结果页移除：入口不存在，startRerun 不被触发
+    //（能力保留在 service/IPC 层，后续恢复入口即可）。
+    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
+    expect(await screen.findByText('旧版本正文')).toBeInTheDocument()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
   })
 
-  it('已失败任务同样提供入口，并如实展示失败原因与旧版本产物', async () => {
+  it('已失败任务如实展示失败原因与旧版本产物，不再提供重新执行入口', async () => {
     apiMocks.tasks.get.mockResolvedValue(
       createGenerationSnapshot({
         status: 'failed',
@@ -632,17 +641,17 @@ describe('重新执行入口与终态视图', () => {
     )
     await renderRerunResultView()
 
-    expect(await screen.findByRole('button', { name: '重新执行' })).toBeInTheDocument()
     // 失败终态如实展示任务级失败原因（§13：说明原因与下一步）。
     expect(screen.getByText('Mock 分析超时，请重试')).toBeInTheDocument()
-    // 旧产物仍只读可查：版本历史含 v1/v2，正文可读（旧版本原样保留）。
-    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '查看版本 v2 生成结果-v2.md' })).toBeInTheDocument()
-    expect(await screen.findByText('# 旧版本正文')).toBeInTheDocument()
+    // 重新执行入口已移除。
+    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
+    // 旧产物仍只读可查：正文经 Markdown 渲染（'# ' 标记消费为标题）。
+    expect(await screen.findByText('旧版本正文')).toBeInTheDocument()
     expect(apiMocks.tasks.readArtifactContent).toHaveBeenCalledWith(
       'task-rerun',
       'task-rerun-markdown-2'
     )
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
   })
 
   it('执行中任务不出现重新执行入口：维持恢复引导分支', async () => {
@@ -657,38 +666,14 @@ describe('重新执行入口与终态视图', () => {
     expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
   })
 
-  it('startRerun 失败时错误面板重试分发回重新执行本身，成功后进入编辑态', async () => {
-    apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'failed' }))
-    apiMocks.tasks.startRerun
-      .mockRejectedValueOnce({
-        code: 'TASK_NOT_RERUNNABLE',
-        message: '只有已完成或失败的任务可以重新执行',
-        retryable: true
-      })
-      .mockResolvedValueOnce(createGenerationSnapshot({ status: 'draft', progress: 0 }))
-    await renderRerunResultView()
-
-    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
-    const alert = await screen.findByRole('alert')
-    expect(within(alert).getByText('只有已完成或失败的任务可以重新执行')).toBeInTheDocument()
-
-    // 重试必须回到 startRerun 操作本身，不得误触导出或返回审核。
-    await userEvent.setup().click(within(alert).getByRole('button', { name: '重试' }))
-    expect(apiMocks.tasks.startRerun).toHaveBeenCalledTimes(2)
-    expect(apiMocks.tasks.export).not.toHaveBeenCalled()
-    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
-    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
-  })
-
   it('放弃编辑回到结果页（draft + 历史产物）：旧版本仍可查，可继续编辑', async () => {
     // startRerun 后任务处于 draft 编辑态且产物保留：创建页"放弃编辑"导航回本页。
     apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'draft', progress: 0 }))
     await renderRerunResultView()
 
     expect(await screen.findByText('重新执行编辑中')).toBeInTheDocument()
-    // 旧版本产物只读可查：版本历史与正文均来自保留的历史产物。
-    expect(screen.getByRole('button', { name: '查看版本 v1 生成结果-v1.md' })).toBeInTheDocument()
-    expect(await screen.findByText('# 旧版本正文')).toBeInTheDocument()
+    // 旧版本产物只读可查：正文来自保留的历史产物（Markdown 渲染语义）。
+    expect(await screen.findByText('旧版本正文')).toBeInTheDocument()
 
     // "继续编辑"按共享状态路由回到创建页编辑态，不触发任何状态变更请求。
     await userEvent.setup().click(screen.getByRole('button', { name: '继续编辑' }))

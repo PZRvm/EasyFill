@@ -12,6 +12,7 @@ import { LoadingState } from '../../components/LoadingState/LoadingState'
 import { taskStatusMeta, type TaskStatusPresentation } from '../../features/task-status'
 import { easyfillApi } from '../../services/easyfill-api'
 import { AnalysisProgressPanel } from './components/AnalysisProgressPanel'
+import { GenerationStreamPanel } from './components/GenerationStreamPanel'
 
 type TaskAction = 'cancel' | 'retry' | null
 
@@ -415,6 +416,10 @@ export function TaskProgressView(): React.JSX.Element {
         backendConnection={backendConnection}
         onContinue={() => navigate(getTaskRoute(task.taskId, task.status))}
       />
+
+      {/* 生成形态优先消费推送流【SSE 批次·步骤 9】：面板只做实时预览与终态冻结，
+          导航与错误展示仍由上方轮询/终态转发兜底（面板不负责跳转）。 */}
+      {task.taskType === 'generate' && taskId ? <GenerationStreamPanel taskId={taskId} /> : null}
 
       <div className="task-progress__actions">
         {!pollingPaused ? (

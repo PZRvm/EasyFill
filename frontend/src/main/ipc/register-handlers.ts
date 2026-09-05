@@ -1,4 +1,4 @@
-import { clipboard, ipcMain } from 'electron'
+import { BrowserWindow, clipboard, ipcMain } from 'electron'
 import { z, type ZodType } from 'zod'
 import { loginInputSchema, registerInputSchema, sessionSchema } from '@shared/contracts/auth'
 import {
@@ -13,6 +13,7 @@ import { pagedResultSchema } from '@shared/contracts/pagination'
 import { appSettingsSchema, appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema } from '@shared/contracts/startup'
 import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/system'
+import { generationWatchSnapshotSchema } from '@shared/contracts/generation-stream'
 import {
   addSourceFilesFromLibraryInputSchema,
   createTaskDraftInputSchema,
@@ -242,6 +243,24 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   registerValidatedHandler(IPC_CHANNELS.tasks.delete, taskIdInputSchema, voidSchema, ({ taskId }) =>
     service.deleteTask(taskId)
   )
+  // SSE 流式改造批次：生成流订阅（Renderer invoke）——返回运行中任务的流式
+  // 快照（未运行为 null），快照已在 service 侧过 generationWatchSnapshotSchema
+  // 校验（snake_case 原样，计划 §3.7 冻结口径）。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.watchGeneration,
+    taskIdInputSchema,
+    generationWatchSnapshotSchema.nullable(),
+    ({ taskId }) => service.watchGeneration(taskId)
+  )
+  // 生成流推送桥（Main→Renderer 单向）：service 的进程内事件出口 → 所有窗口。
+  // 负载 { taskId, event }，event 为 SSE 事件 DTO 的契约校验产物；该 Channel
+  // 不注册 invoke handler，Renderer 只能经 preload 的 onGenerationStream 消费
+  // （多窗口各自由 preload 过滤，无订阅的窗口忽略即可）。
+  const unsubscribeGenerationStream = service.onGenerationStreamEvent((taskId, event) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send(IPC_CHANNELS.tasks.generationStream, { taskId, event })
+    }
+  })
 
   registerValidatedHandler(IPC_CHANNELS.settings.get, voidSchema, appSettingsSchema, () =>
     service.getSettings()
@@ -294,6 +313,8 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   )
 
   return () => {
+    // 推送桥与 invoke handler 同生命周期：热重载/退出时一并解绑。
+    unsubscribeGenerationStream()
     for (const domain of Object.values(IPC_CHANNELS)) {
       for (const channel of Object.values(domain)) ipcMain.removeHandler(channel)
     }

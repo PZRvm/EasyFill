@@ -10,6 +10,10 @@ interface ExportPanelProps {
   onSelect: (artifactId: string) => void
   // 导出形态【阶段 4】：excel 沿用既有文案与图标；markdown 为生成任务的 .md 产物形态。
   kind?: 'excel' | 'markdown'
+  /** 本任务是否由 Mock Provider 生成【用户实测反馈 2026-09-06】：非 Mock 生成时
+   * markdown 形态不显示 Mock 演示说明（正文来自真实模型输出）；缺省按 mock
+   * 保持既有文案。 */
+  mockProvider?: boolean
 }
 
 const Wrapper = styled.div`
@@ -153,9 +157,13 @@ export function ExportPanel({
   originalFileName,
   selectedArtifactId,
   onSelect,
-  kind = 'excel'
+  kind = 'excel',
+  mockProvider = true
 }: ExportPanelProps): React.JSX.Element {
   const isMarkdown = kind === 'markdown'
+  // 说明条显示口径：markdown 形态仅在 Mock Provider 生成时展示演示说明；
+  // excel 形态恒展示导出机制说明（与 Provider 无关，描述登记式导出）。
+  const showMockNote = !isMarkdown || mockProvider
   const VersionIcon = isMarkdown ? FileText : FileSpreadsheet
 
   return (
@@ -212,16 +220,18 @@ export function ExportPanel({
             })
           )}
         </div>
-        <div className="export-panel__footer">
-          <p className="export-panel__mock-note">
-            <FileDown size={14} strokeWidth={2} aria-hidden="true" />
-            <span>
-              {isMarkdown
-                ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
-                : 'Mock 说明：导出只在任务历史中登记一条导出记录，不会在本地写入真实 Excel 文件；真实文件导出将在后续阶段接入。'}
-            </span>
-          </p>
-        </div>
+        {showMockNote ? (
+          <div className="export-panel__footer">
+            <p className="export-panel__mock-note">
+              <FileDown size={14} strokeWidth={2} aria-hidden="true" />
+              <span>
+                {isMarkdown
+                  ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
+                  : 'Mock 说明：导出只在任务历史中登记一条导出记录，不会在本地写入真实 Excel 文件；真实文件导出将在后续阶段接入。'}
+              </span>
+            </p>
+          </div>
+        ) : null}
       </section>
     </Wrapper>
   )

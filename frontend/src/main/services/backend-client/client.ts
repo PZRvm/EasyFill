@@ -1,4 +1,5 @@
-import { createEasyFillError, type EasyFillError } from '@shared/errors'
+import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
+import { createSseParser, type SseEvent } from './sse-parser'
 
 // 后端 HTTP 传输核心【阶段 5 步骤 9，骨架 §5.1 既有职责落地】：
 // Main 进程唯一的 Flask HTTP 出口——统一信封解析、鉴权头注入、X-Request-ID 透传日志、
@@ -38,6 +39,27 @@ export interface BackendRequestInit {
   maxRetries?: number
 }
 
+/**
+ * SSE 事件流订阅选项（openEventStream 专用，独立于 request() 的超时/重试体系——
+ * 流式连接没有"总时长上限"，只有"两次字节之间的空闲上限"）。
+ */
+export interface EventStreamOptions {
+  /** 每个完整 SSE 事件的回调（data 已尽力 JSON.parse，形状见 sse-parser 模块注释）。 */
+  onEvent: (event: SseEvent) => void
+  /** 初始 Last-Event-ID（断线续传起点）；连接期间随收到的最新事件 id 自动更新。 */
+  lastEventId?: string | null
+  /**
+   * 调用方取消信号：abort 后 openEventStream 以正常返回收束（不视为错误）。
+   * 终态事件（done/error/cancelled）的识别归调用方——onEvent 里看到终态后应立即
+   * abort，否则连接关闭后仍会按"断线"进入重连（详见 openEventStream 注释）。
+   */
+  signal?: AbortSignal
+  /** 两次收到任意字节（含心跳注释行）之间的空闲上限，默认 30s；超时判死并重连。 */
+  idleTimeoutMs?: number
+  /** 连接断开后的重连次数上限（不含首次连接），默认 3。 */
+  maxReconnects?: number
+}
+
 export interface BackendClientOptions {
   /** Flask 服务基地址（settings.flaskBaseUrl，如 http://127.0.0.1:5000）。 */
   baseUrl: string
@@ -63,6 +85,15 @@ const DEFAULT_MAX_RETRIES = 2
 
 /** 重试间隔基数（毫秒）：按尝试次数线性放大，避免对刚崩溃的服务密集打点。 */
 const DEFAULT_RETRY_DELAY_MS = 200
+
+/**
+ * 事件流默认空闲超时：30s——服务端心跳周期 15s（计划 §3.1），两倍余量判死连接。
+ * 含连接建立阶段：连不上与读不到同样按"无字节"计。
+ */
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 30_000
+
+/** 事件流默认重连上限：3 次（不含首次连接）；耗尽后以最后一次连接错误收束。 */
+const DEFAULT_STREAM_MAX_RECONNECTS = 3
 
 // 客户端侧错误码（信封外兜底；服务端错误码原样透传，不做翻译）：
 // - BACKEND_TIMEOUT：请求超时（AbortController 触发），retryable；
@@ -128,6 +159,16 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
 
+/**
+ * 事件流传输层错误归一：与 request() 同码不同文案——流式连接被中止视为可重连的
+ * 中断（防御分支，正常中止路径不会走到这里），其余一律 BACKEND_UNREACHABLE。
+ */
+function transportStreamError(error: unknown): EasyFillError {
+  return isAbortError(error)
+    ? createEasyFillError(CODE_TIMEOUT, '事件流连接被中止', true)
+    : createEasyFillError(CODE_UNREACHABLE, '无法连接到后端服务，请确认服务已启动', true)
+}
+
 export class BackendClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof globalThis.fetch
@@ -188,6 +229,257 @@ export class BackendClient {
   /** 重试退避等待（毫秒数 0 时立即返回，供单测消除真实延时）。 */
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  /**
+   * 可被调用方取消的退避等待：到点或 abort 任一先发生即返回。
+   * 返回后由 openEventStream 主循环统一判定收束（abort 不是错误）。
+   */
+  private cancellableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      signal?.addEventListener('abort', finish)
+    })
+  }
+
+  /**
+   * 订阅后端 SSE 事件流（GET text/event-stream）【SSE 流式改造批次·步骤 7】。
+   *
+   * 与 request() 的边界：完全不共用其超时（15s 总时长会误杀长生成）与重试体系，
+   * 改用"空闲超时 + 断线重连"的流式守护；鉴权头仍复用同一 getToken 注入机制
+   * （原生 EventSource 不支持自定义头，故以 fetch + ReadableStream 手写消费）。
+   *
+   * 收束语义（设计决策，消费方步骤 8 依赖以下口径）：
+   * - resolve：仅两种情况——调用方 signal abort（正常取消，含收到终态事件后主动
+   *   收束），或退避等待期间 abort；
+   * - reject：重连预算耗尽（以最后一次连接错误抛出，code 为 BACKEND_TIMEOUT /
+   *   BACKEND_UNREACHABLE / 服务端 5xx 信封码，retryable=true）、非 2xx 的不可重试
+   *   失败信封（如 401/404，原样透传服务端错误码）、以及 onEvent 回调自身抛错
+   *   （调用方缺陷，不重连、不吞错）。
+   *
+   * 终态事件感知边界：openEventStream 不理解 done/error/cancelled——服务端发送终态
+   * 后会关流，此处只能看到"连接结束"。调用方必须在 onEvent 中识别终态并 abort；
+   * 若未 abort，连接关闭会按断线进入重连（服务端缓冲的终态事件会被重放，调用方
+   * 仍有第二次机会收到，但正确用法仍是收到即 abort）。
+   *
+   * 重连行为：断开/空闲超时/传输错误后按 retryDelayMs × 已用重连次数线性退避，
+   * 并携带最新的 Last-Event-ID 请求头（服务端按其重放缺失事件，不丢不重）。
+   */
+  async openEventStream(path: string, options: EventStreamOptions): Promise<void> {
+    const url = joinUrl(this.baseUrl, path)
+    const signal = options.signal
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    const maxReconnects = options.maxReconnects ?? DEFAULT_STREAM_MAX_RECONNECTS
+    let lastEventId = options.lastEventId ?? null
+    let reconnectsUsed = 0
+    let lastError: EasyFillError = createEasyFillError(CODE_UNREACHABLE, '事件流连接中断', true)
+
+    for (;;) {
+      // 每轮开始先看调用方是否已取消：正常收束，不再发起新连接。
+      if (signal?.aborted) return
+      const attempt = reconnectsUsed + 1
+      const result = await this.attemptEventStream(url, path, {
+        attempt,
+        idleTimeoutMs,
+        lastEventId,
+        signal,
+        onEvent: (event) => {
+          // 最新非空 id 即续传游标：重连请求头与消费方的对账都以此为准。
+          if (event.id !== null) lastEventId = event.id
+          options.onEvent(event)
+        }
+      })
+      if (result.kind === 'aborted') return
+      if (result.kind === 'fatal') throw result.error
+      // 可重连失败：预算内退避重连，预算外以最后一次错误收束。
+      lastError = result.error
+      if (reconnectsUsed >= maxReconnects) throw lastError
+      reconnectsUsed += 1
+      await this.cancellableSleep(this.retryDelayMs * reconnectsUsed, signal)
+    }
+  }
+
+  /**
+   * 单次事件流连接：建连 → 空闲守护读取 → 解析派发。
+   * 以结果联合返回而非抛错——重连/致命/收束的决策统一收敛在 openEventStream 主循环。
+   */
+  private async attemptEventStream(
+    url: string,
+    path: string,
+    ctx: {
+      attempt: number
+      idleTimeoutMs: number
+      lastEventId: string | null
+      signal?: AbortSignal
+      onEvent: (event: SseEvent) => void
+    }
+  ): Promise<
+    | { kind: 'aborted' }
+    | { kind: 'fatal'; error: EasyFillError }
+    | { kind: 'reconnectable'; error: EasyFillError }
+  > {
+    const headers: Record<string, string> = { accept: 'text/event-stream' }
+    if (ctx.lastEventId !== null) headers['last-event-id'] = ctx.lastEventId
+    // 鉴权头与 request() 同源：每次（重）连接都重新取 Token，容忍会话刷新。
+    if (this.getToken) {
+      const token = await this.getToken()
+      if (token) headers['authorization'] = `Bearer ${token}`
+    }
+
+    // 连接级中止控制器：调用方 signal 与空闲超时都会触发 abort；
+    // idleTimedOut 标记区分"我们主动判死"与"调用方取消"两种来源。
+    const controller = new AbortController()
+    let idleTimedOut = false
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const armIdleTimer = (): void => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true
+        controller.abort()
+      }, ctx.idleTimeoutMs)
+    }
+    const onCallerAbort = (): void => controller.abort()
+    ctx.signal?.addEventListener('abort', onCallerAbort)
+
+    const startedAt = Date.now()
+    try {
+      // 空闲计时从建连开始：连接悬挂（响应头迟迟不到）同样按死连接处理。
+      armIdleTimer()
+      const response = await this.fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal
+      })
+      const durationMs = Date.now() - startedAt
+
+      if (!response.ok) {
+        // 非 2xx：事件流端点以失败信封作答（401/404 等归属与鉴权错误）。
+        // retryable 信封（5xx）交主循环按重连预算处理，其余直接致命收束——
+        // 对 404/401 重连只会原地循环。
+        const text = await response.text()
+        const envelope = parseEnvelope(text)
+        const requestId = response.headers.get('x-request-id') ?? envelope?.requestId ?? null
+        const error =
+          envelope?.ok === false
+            ? withRequestId(
+                createEasyFillError(
+                  envelope.error.code,
+                  envelope.error.message,
+                  envelope.error.retryable,
+                  serializableDetails(envelope.error.details)
+                ),
+                requestId
+              )
+            : withRequestId(
+                createEasyFillError(
+                  CODE_UNEXPECTED_RESPONSE,
+                  `事件流端点返回了无法解析的响应（HTTP ${response.status}）`,
+                  false
+                ),
+                requestId
+              )
+        this.log({
+          method: 'GET',
+          path,
+          status: response.status,
+          requestId,
+          attempt: ctx.attempt,
+          durationMs,
+          outcome: envelope !== null ? 'error-enveloped' : 'invalid-response'
+        })
+        return envelope?.ok === false && envelope.error.retryable
+          ? { kind: 'reconnectable', error }
+          : { kind: 'fatal', error }
+      }
+
+      if (!response.body) {
+        // 2xx 却没有可读流：按不可解析响应致命收束（不给上层一个永远不吐字节的假流）。
+        this.log({
+          method: 'GET',
+          path,
+          status: response.status,
+          requestId: response.headers.get('x-request-id'),
+          attempt: ctx.attempt,
+          durationMs,
+          outcome: 'invalid-response'
+        })
+        return {
+          kind: 'fatal',
+          error: createEasyFillError(
+            CODE_UNEXPECTED_RESPONSE,
+            '事件流响应缺少可读取的流主体',
+            false
+          )
+        }
+      }
+
+      this.log({
+        method: 'GET',
+        path,
+        status: response.status,
+        requestId: response.headers.get('x-request-id'),
+        attempt: ctx.attempt,
+        durationMs,
+        outcome: 'success'
+      })
+
+      // 每连接一个解析器：断线重连后缓冲不跨连接复用（服务端按 id 重放缺失事件）。
+      const parser = createSseParser()
+      const reader = response.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        // 任意字节（含心跳注释行）都证明连接存活：读到即重置空闲计时。
+        armIdleTimer()
+        for (const event of parser.push(value)) {
+          try {
+            ctx.onEvent(event)
+          } catch (error) {
+            // 消费回调异常属调用方缺陷：致命收束（不重连、不吞错、不伪装成网络问题）。
+            return { kind: 'fatal', error: normalizeEasyFillError(error) }
+          }
+        }
+      }
+      // 流自然结束。终态感知边界见 openEventStream 注释：调用方收到终态应已 abort；
+      // 未 abort 时这里按"断开未收束"进入重连（服务端会重放缓冲事件，含终态）。
+      if (ctx.signal?.aborted) return { kind: 'aborted' }
+      return {
+        kind: 'reconnectable',
+        error: createEasyFillError(CODE_UNREACHABLE, '事件流连接被服务端关闭', true)
+      }
+    } catch (error) {
+      // 读流/建连途中异常：先分辨调用方取消（正常收束），再分辨空闲判死，其余按传输错误。
+      if (ctx.signal?.aborted) return { kind: 'aborted' }
+      if (idleTimedOut) {
+        return {
+          kind: 'reconnectable',
+          error: createEasyFillError(
+            CODE_TIMEOUT,
+            '事件流空闲超时（长时间未收到数据或心跳），已判定为死连接',
+            true
+          )
+        }
+      }
+      this.log({
+        method: 'GET',
+        path,
+        status: null,
+        requestId: null,
+        attempt: ctx.attempt,
+        durationMs: Date.now() - startedAt,
+        outcome: 'transport-error'
+      })
+      return { kind: 'reconnectable', error: transportStreamError(error) }
+    } finally {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      ctx.signal?.removeEventListener('abort', onCallerAbort)
+    }
   }
 
   /**

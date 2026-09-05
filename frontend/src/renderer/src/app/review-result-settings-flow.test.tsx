@@ -31,7 +31,17 @@ const apiMocks = vi.hoisted(() => ({
     exportDiagnostics: vi.fn(),
     copyText: vi.fn()
   },
-  settings: { get: vi.fn(), update: vi.fn() },
+  // settings.get 默认返回 mock 连接：结果页挂载即读取连接模式（real 口径下
+  // 不渲染 Mock 说明文案），设置页用例经 mockResolvedValueOnce 覆写。
+  settings: {
+    get: vi.fn().mockResolvedValue({
+      backendConnection: 'mock',
+      localDataPath: '/mock/EasyFill',
+      flaskBaseUrl: '',
+      autoCheckUpdates: false
+    }),
+    update: vi.fn()
+  },
   provider: { getStatus: vi.fn() }
 }))
 

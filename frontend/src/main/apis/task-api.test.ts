@@ -7,10 +7,11 @@ import { createTaskApi, mapRemoteTaskError } from './task-api'
 import type { BackendClient } from '../services/backend-client/client'
 
 // task-api 单元测试【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
-// 六个生成链路端点的方法/路径映射、创建/生成请求体的冻结键形（snake_case 幂等键、
+// 五个生成链路端点的方法/路径映射、创建/触发请求体的冻结键形（snake_case 幂等键、
 // prompt 原文重提交）、multipart 上传的 FormData 组装、任务 ID 注入防御，
-// 以及映射层两组核心断言：CapacityBudget snake_case → ContextBudget camelCase
-// （含 422 超限预算映射）与服务端错误码 → 客户端错误码。BackendClient 用桩替换。
+// 以及映射层核心断言：服务端错误码 → 客户端错误码。BackendClient 用桩替换。
+// SSE 流式改造批次（步骤 8）：旧同步 generate 已删除——202 受理断言统一收敛在
+// triggerGeneration（载荷不含 markdown，产物正文经 SSE 事件流推送）。
 
 /** 64 位 hex 指纹样本（长度必须通过 strict Schema 校验）。 */
 const HASH_64 = 'a'.repeat(64)
@@ -103,38 +104,6 @@ describe('task-api 端点映射', () => {
     })
   })
 
-  it('generate：POST /api/tasks/{id}/generate，请求体重新提交 prompt 原文，产物载荷映射保留指纹', async () => {
-    const { client, request } = stubClient([
-      {
-        task_id: 'remote-uuid-1',
-        status: 'completed',
-        analysis_version: 1,
-        markdown: '# 生成结果',
-        artifact_meta: {
-          artifact_type: 'markdown',
-          content_hash: HASH_64,
-          character_count: 6
-        }
-      }
-    ])
-    const api = createTaskApi({ client })
-
-    const result = await api.generate({ taskId: 'task-1', prompt: '汇总要点' })
-    const [path, init] = request.mock.calls[0] as unknown as [
-      string,
-      { method?: string; body?: string }
-    ]
-    expect(path).toBe('/api/tasks/task-1/generate')
-    expect(init.method).toBe('POST')
-    expect(JSON.parse(init.body as string)).toEqual({ prompt: '汇总要点' })
-    expect(result.markdown).toBe('# 生成结果')
-    expect(result.artifactMeta).toEqual({
-      artifactType: 'markdown',
-      contentHash: HASH_64,
-      characterCount: 6
-    })
-  })
-
   it('status / cancel：路径与方法一一对应，状态载荷映射为脱敏视图', async () => {
     const { client, request } = stubClient([
       {
@@ -172,6 +141,61 @@ describe('task-api 端点映射', () => {
       code: 'INVALID_INPUT',
       retryable: false
     })
+    expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('task-api triggerGeneration（SSE 流式改造批次 202 受理）', () => {
+  it('POST /api/tasks/{id}/generate，202 载荷经冻结 schema 校验并映射为 camelCase（不含 markdown 正文）', async () => {
+    const { client, request } = stubClient([
+      {
+        task_id: 'remote-uuid-1',
+        status: 'generating',
+        stream_path: '/api/tasks/remote-uuid-1/events',
+        analysis_version: 3
+      }
+    ])
+    const api = createTaskApi({ client })
+
+    const accepted = await api.triggerGeneration({ taskId: 'task-1', prompt: '生成项目周报' })
+
+    const [path, init] = request.mock.calls[0] as unknown as [
+      string,
+      { method?: string; body?: string }
+    ]
+    expect(path).toBe('/api/tasks/task-1/generate')
+    expect(init.method).toBe('POST')
+    // 与既有 generate 同形：服务端不存 prompt 原文，触发必须重新提交。
+    expect(JSON.parse(init.body as string)).toEqual({ prompt: '生成项目周报' })
+    expect(accepted).toEqual({
+      taskId: 'remote-uuid-1',
+      status: 'generating',
+      streamPath: '/api/tasks/remote-uuid-1/events',
+      analysisVersion: 3
+    })
+  })
+
+  it('202 载荷违背冻结契约（缺 stream_path / status 非 generating）：Zod 校验拒绝，不产出半映射结果', async () => {
+    const missingPath = { task_id: 'remote-uuid-1', status: 'generating', analysis_version: 1 }
+    const wrongStatus = {
+      task_id: 'remote-uuid-1',
+      status: 'completed',
+      stream_path: '/api/tasks/remote-uuid-1/events',
+      analysis_version: 1
+    }
+    for (const payload of [missingPath, wrongStatus]) {
+      const { client } = stubClient([payload])
+      await expect(
+        createTaskApi({ client }).triggerGeneration({ taskId: 'task-1', prompt: 'p' })
+      ).rejects.toBeInstanceOf(Error)
+    }
+  })
+
+  it('任务 ID 含路径注入字符：在发起请求前即被拒绝（与既有方法同一守卫）', async () => {
+    const { client, request } = stubClient()
+    await expect(
+      createTaskApi({ client }).triggerGeneration({ taskId: '../events', prompt: 'p' })
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT', retryable: false })
     expect(request).not.toHaveBeenCalled()
   })
 })

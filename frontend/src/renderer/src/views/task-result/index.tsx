@@ -1,13 +1,5 @@
 import { useEffect, useState } from 'react'
-import {
-  ArrowLeft,
-  CheckCircle2,
-  CircleX,
-  Copy,
-  Download,
-  PencilLine,
-  RefreshCw
-} from 'lucide-react'
+import { ArrowLeft, CheckCircle2, CircleX, Copy, Download, PencilLine } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
 import type { FillTaskState, TaskArtifactContent } from '@shared/contracts/task'
@@ -29,10 +21,10 @@ import { ValidationIssues } from './components/ValidationIssues'
 // components/，公共性提升待主会话裁决），与创建页/编辑态同一份三态韧性实现。
 import { SourceFileRow } from '../../components/SourceFileRow/SourceFileRow'
 
-// 结果页错误按来源隔离：任务读取、产物导出、返回审核、生成形态的正文读取与
-// 重新执行入口互不覆盖，重试动作依据 scope 分发回失败的操作本身，
-// 避免"返回审核失败"误触"重试导出"或"重试重新执行"。
-type ResultErrorScope = 'load' | 'export' | 'reopen' | 'content' | 'rerun'
+// 结果页错误按来源隔离：任务读取、产物导出、返回审核与生成形态的正文读取
+// 互不覆盖，重试动作依据 scope 分发回失败的操作本身，
+// 避免"返回审核失败"误触"重试导出"。
+type ResultErrorScope = 'load' | 'export' | 'reopen' | 'content'
 
 interface ScopedError {
   error: EasyFillError
@@ -197,12 +189,26 @@ const Wrapper = styled.div`
     display: grid;
     grid-template-columns: minmax(0, 1.55fr) minmax(270px, 0.7fr);
     gap: ${({ theme }) => theme.spacing.lg};
+    // 填表形态（默认）顶对齐：侧栏双板块按内容自适应高度，不被相邻预览区拉伸留白。
     align-items: start;
+  }
+
+  // 等高仅限生成形态【用户实测反馈 2026-09-06】：其侧栏只有导出面板单板块，
+  // 拉伸后可与 Markdown 预览严格等高；填表形态侧栏含校验问题 + 导出双板块，
+  // 等高会把内容较少的校验问题板块拉伸留白，故不挂此修饰类、维持内容自适应。
+  .task-result__content--generation {
+    align-items: stretch;
   }
 
   .task-result__side {
     display: grid;
     gap: ${({ theme }) => theme.spacing.lg};
+  }
+
+  // 侧栏板块撑满侧栏高度同样收窄到生成形态：单板块（导出面板）与预览严格等高；
+  // 填表形态双板块不套用 100% 高度，保持按内容自适应。
+  .task-result__content--generation .task-result__side > * {
+    height: 100%;
   }
 
   .task-result__export-message {
@@ -285,10 +291,11 @@ const Wrapper = styled.div`
   }
 `
 
-// 结果页只编排任务读取、产物正文拉取、导出、复制、重新执行和页面级导航；填表报告
-// 区块与生成 Markdown 预览由私有组件负责展示，按 taskType 条件渲染互不混入对方形态。
-// 重新执行编辑态【阶段 4 步骤 9】不在本页内嵌：入口把任务交给 startRerun 回 draft，
-// 再复用创建页既有编辑能力（来源增删 + PromptField + 重新推进流程）。
+// 结果页只编排任务读取、产物正文拉取、导出、复制和页面级导航；填表报告区块与生成
+// Markdown 预览由私有组件负责展示，按 taskType 条件渲染互不混入对方形态。
+// 重新执行编辑态【阶段 4 步骤 9】不在本页内嵌：产生该状态的 startRerun 入口已移除
+//（2026-09-06），仅历史数据可命中本视图；"继续编辑"回创建页复用既有编辑能力
+//（来源增删 + PromptField + 重新推进流程）。
 export function TaskResultView(): React.JSX.Element {
   const { taskId } = useParams()
   const navigate = useNavigate()
@@ -301,8 +308,6 @@ export function TaskResultView(): React.JSX.Element {
   const [exportMessage, setExportMessage] = useState('')
   const [scopedError, setScopedError] = useState<ScopedError | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
-  // 重新执行入口【阶段 4 步骤 9】：startRerun 请求进行中的按钮加载态。
-  const [rerunning, setRerunning] = useState(false)
   // 生成形态【阶段 4】：选中 markdown 产物的正文（readArtifactContent）与复制反馈。
   const [artifactContent, setArtifactContent] = useState<TaskArtifactContent | null>(null)
   const [contentLoading, setContentLoading] = useState(false)
@@ -374,7 +379,7 @@ export function TaskResultView(): React.JSX.Element {
     setContentReloadKey((current) => current + 1)
   }
 
-  // 版本切换统一入口：导出面板单选与版本历史条目共用，换版本后旧复制反馈不再适用。
+  // 版本切换统一入口：由导出面板单选触发，换版本后旧复制反馈不再适用。
   function handleSelectArtifact(artifactId: string): void {
     setSelectedArtifactId(artifactId)
     setCopyStatus('idle')
@@ -435,25 +440,6 @@ export function TaskResultView(): React.JSX.Element {
     }
   }
 
-  // 重新执行入口【阶段 4 步骤 9，PRD §5.15】：仅 completed/failed 任务可进入（按钮
-  // 只在这两种终态渲染，状态门槛由服务层 startRerun 二次把守）。成功后任务回到
-  // draft 编辑态，按共享状态路由进入创建页 resume 形态——来源文件增删、提示词
-  // 修改与重新推进全部复用创建页既有能力；旧版本与产物由服务层原样保留。
-  async function handleStartRerun(): Promise<void> {
-    if (!taskId) return
-    setRerunning(true)
-    setScopedError(null)
-    try {
-      const rerunTask = await easyfillApi.tasks.startRerun(taskId)
-      navigate(getTaskRoute(rerunTask.taskId, rerunTask.status))
-    } catch (caughtError) {
-      // 失败单独记录来源，重试面板重发 startRerun 而不是误触导出或返回审核。
-      setScopedError({ scope: 'rerun', error: handleApiError(caughtError) })
-    } finally {
-      setRerunning(false)
-    }
-  }
-
   function reloadTask(): void {
     setLoading(true)
     setScopedError(null)
@@ -472,9 +458,10 @@ export function TaskResultView(): React.JSX.Element {
 
   if (loading) return <LoadingState label="正在读取任务结果" />
 
-  // 结果视图守卫【步骤 9，PRD §5.15】：completed 完整形态；failed 失败终态（与
-  // completed 同为"重新执行"入口状态）；draft 且有历史结果类产物 = startRerun 编辑态
-  //（放弃编辑后回来查看旧结果；谓词与 use-task-draft 共用同一实现）。其余状态
+  // 结果视图守卫【步骤 9，PRD §5.15】：completed 完整形态；failed 失败终态（文件与
+  // 草稿已保留，旧版本产物只读可查）；draft 且有历史结果类产物 = startRerun 编辑态
+  //（放弃编辑后回来查看旧结果；产生该状态的 startRerun 入口已移除，仅历史数据可
+  // 命中本视图；谓词与 use-task-draft 共用同一实现）。其余状态
   //（执行中/纯草稿/审核中等）维持恢复引导。
   // 生成任务不产出填表报告（report 仅填表形态存在）：completed 且有产物即视为可展示，
   // report 条件只约束填表形态的 completed（失败/编辑态的 report 已随 startRerun 清空）。
@@ -519,6 +506,14 @@ export function TaskResultView(): React.JSX.Element {
   const report = task.report
   const latestVersion = artifacts.at(-1)?.version
   const sourceCount = task.sourceFiles?.length ?? 0
+  // Mock 说明文案的判据是任务自身的 Provider（正文是否由 Mock Provider 生成），
+  // 而非全局连接模式——real 后端同样可能装配 Mock Provider（如测试后端）。
+  const isMockProvider = (task.providerBinding?.providerId ?? 'mock') === 'mock'
+  // 内容区修饰类：仅生成形态挂 --generation，开启 Wrapper 内的等高规则
+  //（导出面板与 Markdown 预览等高）；填表形态双板块保持内容自适应。
+  const contentClassName = isGenerationTask
+    ? 'task-result__content task-result__content--generation'
+    : 'task-result__content'
 
   return (
     <Wrapper>
@@ -544,7 +539,7 @@ export function TaskResultView(): React.JSX.Element {
               : viewMode === 'rerun-draft'
                 ? `${task.name} · 正在编辑新的执行输入${latestVersion ? ` · 历史版本至 v${latestVersion}` : ''}；旧版本与产物不受影响。`
                 : isGenerationTask
-                  ? `${task.name} · ${sourceCount} 份来源材料${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}；正文由 Mock Provider 确定性生成。`
+                  ? `${task.name} · ${sourceCount} 份来源材料${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}${isMockProvider ? '；正文由 Mock Provider 确定性生成' : ''}。`
                   : `${task.name} · 原始模板 ${task.originalFileName}${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}；报告保留最终值、状态和来源摘要。`}
           </p>
         </div>
@@ -580,9 +575,7 @@ export function TaskResultView(): React.JSX.Element {
                 {viewMode === 'failed' ? '分析未完成' : '编辑中'}
               </p>
               <p className="task-result__state-copy">
-                {viewMode === 'failed'
-                  ? '文件与任务草稿已保留，可重新执行'
-                  : '保存并重新执行后生成新版本'}
+                {viewMode === 'failed' ? '文件与任务草稿已保留' : '保存并重新执行后生成新版本'}
               </p>
             </div>
           </div>
@@ -592,16 +585,13 @@ export function TaskResultView(): React.JSX.Element {
       {scopedError && scopedError.scope !== 'load' && scopedError.scope !== 'content' ? (
         <ErrorPanel
           error={scopedError.error}
-          // 重试按错误来源分发：导出失败重试导出、返回审核失败重试返回审核、
-          // 重新执行失败重发 startRerun，互不误触。
+          // 重试按错误来源分发：导出失败重试导出、返回审核失败重试返回审核，互不误触。
           onRetry={
             scopedError.scope === 'export'
               ? () => void handleExport(selectedArtifact?.artifactId ?? '')
               : scopedError.scope === 'reopen'
                 ? () => void handleReopenReview()
-                : scopedError.scope === 'rerun'
-                  ? () => void handleStartRerun()
-                  : undefined
+                : undefined
           }
         />
       ) : null}
@@ -612,7 +602,7 @@ export function TaskResultView(): React.JSX.Element {
           <ErrorPanel error={task.error} />
         ) : (
           <p className="task-result__notice" role="status">
-            分析未完成，你的文件和任务草稿已保留。请重新执行或调整材料。
+            分析未完成，你的文件和任务草稿已保留，可回到任务列表查看任务进度。
           </p>
         )
       ) : null}
@@ -626,34 +616,70 @@ export function TaskResultView(): React.JSX.Element {
         <ResultMetrics report={report} />
       ) : null}
 
-      {/* 来源材料文件区【步骤 10，PRD §5.15】：只读消费统一来源行，承接资料库
-          回链徽标、已删条目提示条与副本缺失错误态；无来源文件（历史快照缺失）时
-          整块不渲染，不阻塞结果查看。 */}
-      {sourceCount > 0 && task.sourceFiles ? (
-        <section className="task-result__sources" aria-labelledby="task-result-sources-title">
-          <h2 id="task-result-sources-title" className="task-result__sources-title">
-            来源材料
-          </h2>
-          <div className="task-result__source-list">
-            {task.sourceFiles.map((file) => (
-              <SourceFileRow key={file.id} file={file} />
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      <div className="task-result__content">
+      <div className={contentClassName}>
         {viewMode === 'completed' && !isGenerationTask ? (
           <ResultPreview task={task} />
         ) : isGenerationTask ? (
           // 生成形态在失败/编辑态仍渲染 MarkdownPreview：readArtifactContent 无任务
           // 状态门槛，旧版本正文只读可查（PRD：旧版本与产物原样保留）。
+          // 复制/导出动作区置于板块内部下方（用户实测反馈 2026-09-06）。
           <MarkdownPreview
             artifact={selectedArtifact}
             content={artifactContent}
             loading={contentLoading}
             error={scopedError?.scope === 'content' ? scopedError.error : null}
             onRetry={reloadArtifactContent}
+            actions={
+              <>
+                {copyStatus === 'copied' ? (
+                  <p
+                    className="task-result__copy-feedback task-result__copy-feedback--ok"
+                    role="status"
+                  >
+                    正文已复制到剪贴板。
+                  </p>
+                ) : null}
+                {copyStatus === 'failed' ? (
+                  <p
+                    className="task-result__copy-feedback task-result__copy-feedback--error"
+                    role="alert"
+                  >
+                    复制失败：剪贴板不可用或被拒绝，请重试。
+                  </p>
+                ) : null}
+                {viewMode === 'completed' ? (
+                  <Button
+                    variant="outlined"
+                    disabled={!artifactContent || contentLoading}
+                    isLoading={copyStatus === 'copying'}
+                    loadingLabel="正在复制"
+                    leadingIcon={<Copy size={16} strokeWidth={2} aria-hidden="true" />}
+                    onClick={() => void handleCopyContent()}
+                  >
+                    {copyStatus === 'copied'
+                      ? '已复制'
+                      : copyStatus === 'failed'
+                        ? '复制失败，请重试'
+                        : '复制正文'}
+                  </Button>
+                ) : null}
+                {exportMessage ? (
+                  <p className="task-result__export-message" role="status">
+                    {exportMessage}
+                  </p>
+                ) : null}
+                <Button
+                  variant="primary"
+                  disabled={!selectedArtifact}
+                  isLoading={exporting}
+                  loadingLabel="正在导出"
+                  leadingIcon={<Download size={16} strokeWidth={2} aria-hidden="true" />}
+                  onClick={() => void handleExport(selectedArtifact?.artifactId ?? '')}
+                >
+                  导出 Markdown{selectedArtifact ? ` v${selectedArtifact.version}` : ''}
+                </Button>
+              </>
+            }
           />
         ) : (
           // 填表形态的失败/编辑态：report 已随 startRerun 清空，主区以只读说明承接，
@@ -681,59 +707,41 @@ export function TaskResultView(): React.JSX.Element {
             selectedArtifactId={activeArtifactId}
             onSelect={handleSelectArtifact}
             kind={isGenerationTask ? 'markdown' : 'excel'}
+            mockProvider={isMockProvider}
           />
         </aside>
       </div>
 
-      <TaskHistoryPanel
-        task={task}
-        // 生成形态在操作记录之上展示版本历史：跨版本全部 markdown 产物，点击切换预览。
-        versionedArtifacts={isGenerationTask ? artifacts : undefined}
-        selectedArtifactId={activeArtifactId}
-        onSelectArtifact={isGenerationTask ? handleSelectArtifact : undefined}
-      />
+      {/* 来源材料文件区【步骤 10，PRD §5.15】：只读消费统一来源行，承接资料库
+          回链徽标、已删条目提示条与副本缺失错误态；置于结果预览/导出板块下方，
+          让结果正文优先呈现；无来源文件（历史快照缺失）时整块不渲染。 */}
+      {sourceCount > 0 && task.sourceFiles ? (
+        <section className="task-result__sources" aria-labelledby="task-result-sources-title">
+          <h2 id="task-result-sources-title" className="task-result__sources-title">
+            来源材料
+          </h2>
+          <div className="task-result__source-list">
+            {task.sourceFiles.map((file) => (
+              <SourceFileRow key={file.id} file={file} />
+            ))}
+          </div>
+        </section>
+      ) : null}
 
-      {exportMessage ? (
+      {/* 版本历史/操作记录板块【用户实测反馈 2026-09-06】：生成结果页暂不展示
+          （版本切换由导出面板的单选承接）；填表形态保留操作记录。 */}
+      {!isGenerationTask ? <TaskHistoryPanel task={task} /> : null}
+
+      {/* 填表形态的导出反馈保留在页面底部（生成形态的反馈在预览板块动作区内）。 */}
+      {exportMessage && !isGenerationTask ? (
         <p className="task-result__export-message" role="status">
           {exportMessage}
         </p>
       ) : null}
 
       <div className="task-result__actions">
-        {viewMode === 'completed' && isGenerationTask ? (
-          <>
-            {copyStatus === 'copied' ? (
-              <p
-                className="task-result__copy-feedback task-result__copy-feedback--ok"
-                role="status"
-              >
-                正文已复制到剪贴板。
-              </p>
-            ) : null}
-            {copyStatus === 'failed' ? (
-              <p
-                className="task-result__copy-feedback task-result__copy-feedback--error"
-                role="alert"
-              >
-                复制失败：剪贴板不可用或被拒绝，请重试。
-              </p>
-            ) : null}
-            <Button
-              variant="outlined"
-              disabled={!artifactContent || contentLoading}
-              isLoading={copyStatus === 'copying'}
-              loadingLabel="正在复制"
-              leadingIcon={<Copy size={16} strokeWidth={2} aria-hidden="true" />}
-              onClick={() => void handleCopyContent()}
-            >
-              {copyStatus === 'copied'
-                ? '已复制'
-                : copyStatus === 'failed'
-                  ? '复制失败，请重试'
-                  : '复制正文'}
-            </Button>
-          </>
-        ) : null}
+        {/* 生成形态的复制/导出动作已移入 Markdown 预览板块内部下方（用户实测
+            反馈 2026-09-06）；底部动作区仅保留填表动作与生成编辑态入口。 */}
         {viewMode === 'completed' && !isGenerationTask ? (
           <Button
             variant="outlined"
@@ -755,41 +763,20 @@ export function TaskResultView(): React.JSX.Element {
             继续编辑
           </Button>
         ) : null}
-        {viewMode === 'failed' ? (
-          // 失败终态主操作是重新执行（PRD §5.15：失败语义与首次分析一致）。
+        {/* 重新执行入口已按用户反馈移除（2026-09-06）：startRerun 能力保留在
+            service/IPC 层，后续需要时恢复入口即可。 */}
+        {!isGenerationTask ? (
           <Button
-            variant="primary"
-            isLoading={rerunning}
-            loadingLabel="正在进入编辑"
-            leadingIcon={<RefreshCw size={16} strokeWidth={2} aria-hidden="true" />}
-            onClick={() => void handleStartRerun()}
+            variant={viewMode === 'completed' ? 'primary' : 'outlined'}
+            disabled={!selectedArtifact}
+            isLoading={exporting}
+            loadingLabel="正在导出"
+            leadingIcon={<Download size={16} strokeWidth={2} aria-hidden="true" />}
+            onClick={() => void handleExport(selectedArtifact?.artifactId ?? '')}
           >
-            重新执行
+            导出结果{selectedArtifact ? ` v${selectedArtifact.version}` : ''}
           </Button>
         ) : null}
-        {viewMode === 'completed' ? (
-          // 完成态的重新执行为次级动作（§13 文案"重新执行"），主操作仍是导出。
-          <Button
-            variant="outlined"
-            isLoading={rerunning}
-            loadingLabel="正在进入编辑"
-            leadingIcon={<RefreshCw size={16} strokeWidth={2} aria-hidden="true" />}
-            onClick={() => void handleStartRerun()}
-          >
-            重新执行
-          </Button>
-        ) : null}
-        <Button
-          variant={viewMode === 'completed' ? 'primary' : 'outlined'}
-          disabled={!selectedArtifact}
-          isLoading={exporting}
-          loadingLabel="正在导出"
-          leadingIcon={<Download size={16} strokeWidth={2} aria-hidden="true" />}
-          onClick={() => void handleExport(selectedArtifact?.artifactId ?? '')}
-        >
-          {isGenerationTask ? '导出 Markdown' : '导出结果'}
-          {selectedArtifact ? ` v${selectedArtifact.version}` : ''}
-        </Button>
       </div>
     </Wrapper>
   )

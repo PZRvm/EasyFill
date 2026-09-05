@@ -16,13 +16,20 @@ const electronMocks = vi.hoisted(() => {
     handlers,
     writeText: vi.fn(),
     handle: vi.fn((channel: string, handler: Handler) => handlers.set(channel, handler)),
-    removeHandler: vi.fn((channel: string) => handlers.delete(channel))
+    removeHandler: vi.fn((channel: string) => handlers.delete(channel)),
+    // 推送桥（SSE 批次）：getAllWindows 默认无窗口，用例按需覆写为带
+    // webContents.send 记录桩的假窗口，验证推送桥把事件转发到所有窗口。
+    windowSend: vi.fn(),
+    getAllWindows: vi.fn(
+      () => [] as Array<{ webContents: { send: (channel: string, payload: unknown) => void } }>
+    )
   }
 })
 
 vi.mock('electron', () => ({
   clipboard: { writeText: electronMocks.writeText },
-  ipcMain: { handle: electronMocks.handle, removeHandler: electronMocks.removeHandler }
+  ipcMain: { handle: electronMocks.handle, removeHandler: electronMocks.removeHandler },
+  BrowserWindow: { getAllWindows: electronMocks.getAllWindows }
 }))
 
 import { registerIpcHandlers } from './register-handlers'
@@ -40,6 +47,9 @@ describe('Main IPC 严格边界', () => {
     electronMocks.handle.mockClear()
     electronMocks.removeHandler.mockClear()
     electronMocks.writeText.mockClear()
+    electronMocks.windowSend.mockClear()
+    electronMocks.getAllWindows.mockClear()
+    electronMocks.getAllWindows.mockReturnValue([])
     rootDir = await mkdtemp(join(tmpdir(), 'easyfill-ipc-'))
     core = new EasyFillService({
       dbPath: join(rootDir, 'easyfill.db'),
@@ -75,12 +85,66 @@ describe('Main IPC 严格边界', () => {
 
   it('全部固定 Channel 与 Handler 一一对应，且清理函数移除全部注册', () => {
     const cleanup = registerIpcHandlers(services)
-    const channels = Object.values(IPC_CHANNELS).flatMap((domain) => Object.values(domain))
+    // generationStream 是 Main→Renderer 单向推送通道（无 invoke handler，
+    // 经 service 事件出口桥接 webContents.send），不计入 handler 注册集。
+    const invokeChannels = Object.values(IPC_CHANNELS)
+      .flatMap((domain) => Object.values(domain))
+      .filter((channel) => channel !== IPC_CHANNELS.tasks.generationStream)
 
-    expect([...electronMocks.handlers.keys()].sort()).toEqual([...channels].sort())
-    expect(electronMocks.handle).toHaveBeenCalledTimes(channels.length)
+    expect([...electronMocks.handlers.keys()].sort()).toEqual([...invokeChannels].sort())
+    expect(electronMocks.handle).toHaveBeenCalledTimes(invokeChannels.length)
     cleanup()
     expect(electronMocks.handlers.size).toBe(0)
+  })
+
+  it('生成流推送桥把 service 事件出口转发到所有窗口，watch-generation 返回快照', async () => {
+    // 桩服务：只实现本用例触达的两个出口（注册阶段其余 handler 惰性不调用）。
+    let bridgeListener:
+      ((taskId: string, event: { event: string; id: number; data: unknown }) => void) | undefined
+    const stubCore = {
+      onGenerationStreamEvent: (listener: typeof bridgeListener) => {
+        bridgeListener = listener
+        return () => {
+          bridgeListener = undefined
+        }
+      },
+      watchGeneration: (taskId: string) => ({
+        task_id: taskId,
+        phase: 'generate_output',
+        text: '# 已累积',
+        started_at: '2026-09-05T21:00:00+08:00'
+      })
+    } as unknown as EasyFillService
+    electronMocks.getAllWindows.mockReturnValue([
+      { webContents: { send: electronMocks.windowSend } },
+      { webContents: { send: electronMocks.windowSend } }
+    ])
+    const cleanup = registerIpcHandlers({ core: stubCore, library })
+
+    // invoke：快照经冻结 schema 校验后返回
+    const watchHandler = electronMocks.handlers.get(IPC_CHANNELS.tasks.watchGeneration)
+    const watched = await watchHandler?.({}, { taskId: 'task-stream-1' })
+    expect(watched).toMatchObject({
+      ok: true,
+      data: { task_id: 'task-stream-1', phase: 'generate_output', text: '# 已累积' }
+    })
+
+    // 推送：service 出口事件 → 两个窗口各收到一次 webContents.send
+    bridgeListener?.('task-stream-1', {
+      event: 'delta',
+      id: 3,
+      data: { seq: 3, text: '增量' }
+    })
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(2)
+    expect(electronMocks.windowSend).toHaveBeenCalledWith(IPC_CHANNELS.tasks.generationStream, {
+      taskId: 'task-stream-1',
+      event: { event: 'delta', id: 3, data: { seq: 3, text: '增量' } }
+    })
+
+    // 清理解绑推送桥：后续 service 事件不再触达窗口
+    cleanup()
+    bridgeListener?.('task-stream-1', { event: 'done', id: 4, data: {} })
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(2)
   })
 
   it('输入 Schema 拒绝任意路径和额外字段，且校验失败不执行 Service', async () => {

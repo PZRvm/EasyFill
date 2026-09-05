@@ -19,7 +19,7 @@ describe('MarkdownPreview（生成形态私有组件）', () => {
   // 项目未开启 vitest globals，RTL 自动清理不生效，测试间需显式卸载避免查询串染。
   afterEach(() => cleanup())
 
-  it('以等宽 pre 块渲染正文原文并标注预览语义', () => {
+  it('把正文渲染为 Markdown 排版（标题/列表）并标注预览语义', () => {
     render(
       <StyleProvider>
         <MarkdownPreview
@@ -31,18 +31,66 @@ describe('MarkdownPreview（生成形态私有组件）', () => {
       </StyleProvider>
     )
 
-    // 预览语义必须显式标注，且明确不做 Markdown 渲染引擎。
+    // 预览语义显式标注：按 Markdown 语法渲染。
     expect(screen.getByText('Markdown 预览')).toBeInTheDocument()
-    expect(screen.getByText(/不做 Markdown 渲染/)).toBeInTheDocument()
+    expect(screen.getByText(/按 Markdown 语法渲染/)).toBeInTheDocument()
     expect(screen.getByText(/生成结果-v2\.md/)).toBeInTheDocument()
 
-    // 正文渲染在等宽 pre 块中（原文保留，不经过任何渲染器）。
-    const pre = document.querySelector('pre.markdown-preview__pre')
-    expect(pre).not.toBeNull()
-    expect(pre).toHaveTextContent('# 易填通生成结果')
-    expect(pre).toHaveTextContent('- 来源材料：2 份')
+    // Markdown 渲染生效：# 标记消费为标题元素，列表项渲染为 li。
+    const body = document.querySelector('.markdown-render')
+    expect(body).not.toBeNull()
+    expect(body?.querySelector('h1')).toHaveTextContent('易填通生成结果')
+    expect(body?.querySelector('li')).toHaveTextContent('来源材料：2 份')
+    expect(body?.textContent).not.toContain('#')
     // 未截断时不出现截断提示。
     expect(screen.queryByText(/正文超过读取上限/)).not.toBeInTheDocument()
+  })
+
+  it('正文链接降级为非交互文本：不产生可点击 <a>，文本与完整地址保留', () => {
+    render(
+      <StyleProvider>
+        <MarkdownPreview
+          artifact={artifact}
+          content={{
+            text: '参考 [官方文档](https://docs.example.com/guide?a=1) 了解更多。',
+            truncated: false
+          }}
+          loading={false}
+          error={null}
+        />
+      </StyleProvider>
+    )
+
+    const body = document.querySelector('.markdown-render')
+    expect(body).not.toBeNull()
+
+    // 外链白名单为空 + 导航守卫拦截，链接必须降级为 span 纯文本而非死链接 <a>。
+    expect(body?.querySelector('a')).toBeNull()
+
+    // 链接文本保留在降级元素内，title 悬浮提示完整 href 供用户自行复制访问。
+    const plain = body?.querySelector('.markdown-render__link-plain')
+    expect(plain).not.toBeNull()
+    expect(plain).toHaveTextContent('官方文档')
+    expect(plain).toHaveAttribute('title', 'https://docs.example.com/guide?a=1')
+    expect(body?.textContent).toContain('了解更多')
+  })
+
+  it('actions 插槽渲染在板块内部下方（复制/导出动作区）', () => {
+    render(
+      <StyleProvider>
+        <MarkdownPreview
+          artifact={artifact}
+          content={{ text: '正文', truncated: false }}
+          loading={false}
+          error={null}
+          actions={<button type="button">导出 Markdown v2</button>}
+        />
+      </StyleProvider>
+    )
+
+    const actionsArea = document.querySelector('.markdown-preview__actions')
+    expect(actionsArea).not.toBeNull()
+    expect(actionsArea).toHaveTextContent('导出 Markdown v2')
   })
 
   it('truncated=true 时显示截断提示并说明复制也是截断内容', () => {
@@ -104,6 +152,6 @@ describe('MarkdownPreview（生成形态私有组件）', () => {
 
     expect(screen.getByText('暂无生成结果正文。')).toBeInTheDocument()
     // 无产物时说明行不再拼接文件名，但预览语义保持。
-    expect(screen.getByText('等宽原文预览，不做 Markdown 渲染。')).toBeInTheDocument()
+    expect(screen.getByText('按 Markdown 语法渲染预览。')).toBeInTheDocument()
   })
 })

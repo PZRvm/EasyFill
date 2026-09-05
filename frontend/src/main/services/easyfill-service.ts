@@ -27,6 +27,10 @@ import {
   updateTaskPromptInputSchema
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
+import type {
+  GenerationResultData,
+  GenerationWatchSnapshot
+} from '@shared/contracts/generation-stream'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
 import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
@@ -92,6 +96,11 @@ import {
 import type { MockScenario } from './analysis-mock-engine'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
+import {
+  GenerationStreamSessions,
+  type GenerationStreamListener,
+  type RawGenerationStreamEvent
+} from './generation-stream-session'
 import { BackendClient } from './backend-client/client'
 import {
   createCredentialStore,
@@ -113,8 +122,10 @@ import type { TaskFileStore } from './task-file-store'
 // IPC 边界零变化：方法名、入参与出参与退役前的内存 Mock 服务完全一致；文件/对话框
 // 相关方法因真实 I/O 改为 async（IPC Handler 本就 await action，Renderer 无感知）。
 //
-// 内存态边界（仅允许三类）：session（鉴权 Mock 至阶段 4）、settings（仅两项可编辑值，
-// localDataPath 由数据根实时派生）、scenario（场景开关）。任务与资料库数据一律查库。
+// 内存态边界（仅允许四类）：session（鉴权 Mock 至阶段 4）、settings（仅两项可编辑值，
+// localDataPath 由数据根实时派生）、scenario（场景开关）、generationStreams（生成流式
+// 会话——实时增量只在内存与推送流中，绝不写 SQLite，计划 §2.2 数据原则）。任务与
+// 资料库数据一律查库。
 //
 // 阶段 4 扩展：任务类型分叉（生成任务无目标表/Form Schema/字段决策，confirmTask
 // 为生成入口）、任务提示词（analysis_version.prompt 唯一存储点，修改即新版本）、
@@ -164,6 +175,11 @@ export interface EasyFillServiceOptions {
    * 生产缺省延迟加载 Electron safeStorage，单测注入确定性桩避免依赖原生模块。
    */
   safeStorage?: SafeStorageAdapter
+  /**
+   * mock 生成流的事件间隔（毫秒）【SSE 流式改造批次·步骤 8】：生产默认 30
+   * （进度页可观察逐段渲染）；单测注入 0 消除等待、E2E 显式设置保证时序稳定。
+   */
+  mockStreamIntervalMs?: number
 }
 
 /** 一次性文件读取失败注入的 task_event 标记（替代 mock 时代的内存去重集合）。 */
@@ -266,6 +282,50 @@ function estimateInputUnits(sizeBytes: number): number {
 
 function cancelledSelectionError(): EasyFillError {
   return taskError('FILE_SELECTION_CANCELLED', '已取消文件选择', false)
+}
+
+/**
+ * 生成触发的本地 analyzing 快照【SSE 流式改造批次·步骤 8，real/mock 共用形状】：
+ * 202 受理（或 mock 等价触发）后立即落库并返回给 Renderer——进度页可马上进入，
+ * 生成本体在 Main 后台流式推进（生成期间状态恒为 analyzing）。
+ */
+function generationAnalyzingState(current: FillTaskState, now: string): FillTaskState {
+  return {
+    ...current,
+    status: 'analyzing',
+    progress: 70,
+    steps: generationStepsAt('generate-output', 'running'),
+    error: undefined,
+    updatedAt: now
+  }
+}
+
+/**
+ * 把 Markdown 按行切块（保留行尾换行、跳过空块），供 mock 生成流逐 delta 输出：
+ * 切块拼接结果与原文逐字符一致（诚实性：增量即产物原文，不加工）。
+ */
+function chunkMarkdownByLine(markdown: string): string[] {
+  const lines = markdown.split('\n')
+  const chunks: string[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const chunk = index === lines.length - 1 ? lines[index] : `${lines[index]}\n`
+    if (chunk !== '') chunks.push(chunk)
+  }
+  return chunks
+}
+
+/** 可取消的毫秒等待（生成流泵的事件间隔；abort 后立即返回，用于页面离场中止泵）。 */
+function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish)
+  })
 }
 
 /**
@@ -426,11 +486,22 @@ export class EasyFillService {
   private closed = false
   /** 惰性创建的资料库副本存储：首次从资料库加入来源材料时才构造（见 resolveLibraryStore）。 */
   private libraryFileStore?: LibraryFileStore
+  /**
+   * 生成流式会话登记表【SSE 流式改造批次·步骤 8】：每任务一条内存会话
+   * （phase/text/startedAt），实时增量不写 SQLite（计划 §2.2 数据原则）；
+   * 订阅出口由主会话在 register-handlers 桥接到 webContents.send。
+   */
+  private readonly generationStreams = new GenerationStreamSessions()
+  /** 每任务生成流的中止控制器（real SSE 订阅与 mock 泵共用；终态/取消/离场清理时 abort）。 */
+  private readonly generationAborters = new Map<string, AbortController>()
+  /** mock 生成流的事件间隔（毫秒）：生产默认 30，单测注入 0 消除等待。 */
+  private readonly mockStreamIntervalMs: number
 
   constructor(options: EasyFillServiceOptions) {
     this.scenario = options.scenario ?? 'success'
     this.injectedDialogs = options.dialogs
     this.injectedFetch = options.fetch
+    this.mockStreamIntervalMs = options.mockStreamIntervalMs ?? 30
     this.dbPath = options.dbPath
     this.dataRootDir = dirname(options.dbPath)
     this.tasksRootDir = options.tasksRootDir
@@ -467,6 +538,10 @@ export class EasyFillService {
   close(): void {
     if (this.closed) return
     this.closed = true
+    // 生成流是唯一可能跨越 close 的后台任务：先中止订阅（泵体感知 abort 后不再写库），
+    // 再关闭数据库连接，避免后台终态落库撞上已关闭的连接。
+    for (const controller of this.generationAborters.values()) controller.abort()
+    this.generationAborters.clear()
     closeDatabase(this.db)
   }
 
@@ -1299,6 +1374,13 @@ export class EasyFillService {
       updatedAt: nowIso()
     }
     this.saveTaskState(next)
+    // 生成中取消（analyzing 属可取消态）：本地置 cancelled 的同时中止后台生成流订阅，
+    // 防止迟到的 done/error 事件覆盖本地终态（终态落库侧另有 analyzing 门禁双保险）。
+    // 远端执行的协作取消由服务端流内取消机制负责，本调用不触碰远端端点。
+    if (this.generationAborters.has(taskId)) {
+      this.generationAborters.get(taskId)?.abort()
+      this.generationAborters.delete(taskId)
+    }
     // 直接返回刚保存的状态（retryable 为真值；读回路径按错误码还原，见 repairStateFidelity）。
     return clone(next)
   }
@@ -1646,13 +1728,19 @@ export class EasyFillService {
   }
 
   /**
-   * 生成任务执行路径【阶段 4】：文件就绪后的"开始生成"（confirmTask 按 taskType
-   * 分叉进入；容量门禁已移除，2026-09）。链路 = 生成（引擎确定性 Markdown 夹具，
-   * 如实标注 Mock）→ 写入任务存储 → 登记 artifact_type='markdown' 产物（含
-   * content_hash）→ completed。不构建 Form Schema、不产出字段决策（生成任务不触碰
-   * 五表，负向约束）；失败注入沿用既有机制（全局场景或来源文件名标记，经
-   * generationFailureForScenario 映射，三类失败均定位 generate-output 步骤、
-   * retryable=true 允许同输入集重试）。
+   * 生成任务执行路径【阶段 4 建立 / SSE 流式改造批次·步骤 8 重构】：文件就绪后的
+   * "开始生成"（confirmTask 按 taskType 分叉进入；容量门禁已移除，2026-09）。
+   *
+   * 流式编排（real 与 mock 同一出口，UI 代码路径唯一）：
+   * 1. 触发（real：POST /generate 202 受理；mock：等价的本地触发）后立即置本地
+   *    analyzing 快照并返回——Renderer 马上可导航进度页，15s 默认超时不再作用于
+   *    生成本体（改造前同步阻塞的核心隐患顺带修复）；
+   * 2. Main 后台持有事件流（real：SSE 订阅；mock：本地泵），delta 累积入内存
+   *    StreamSession 并推 tasks:generation-stream；
+   * 3. done → 复用既有写盘/指纹对账/产物登记/completed 落库路径；error/cancelled
+   *    → 复用既有失败/取消映射。
+   * 失败注入（mock）沿用既有机制（generationFailureForScenario），改为在流内以
+   * error 事件呈现（与真实服务端失败同形态），不再从 confirmTask 同步抛出。
    */
   private async confirmGenerationTask(current: FillTaskState): Promise<FillTaskState> {
     const taskId = current.taskId
@@ -1661,110 +1749,46 @@ export class EasyFillService {
     }
     this.assertFilesReady(current)
     const now = nowIso()
-    // real 模式分派【阶段 5 步骤 10】：生成经后端 POST /generate（prompt 原文重提交，
-    // 服务端按创建时指纹比对一致性），同步取回 Markdown 后复用既有产物登记路径；
-    // 失败注入由服务端负责（Mock Provider 文件名标记同语义），跳过本地场景注入。
+    // real 模式分派【阶段 5 步骤 10 → SSE 批次改为触发 + 流式订阅】。
     if (this.isRealBackend) {
       return this.confirmRemoteGenerationTask(current, now)
     }
-    const started: FillTaskState = {
-      ...current,
-      status: 'analyzing',
-      progress: 70,
-      steps: generationStepsAt('generate-output', 'running'),
-      error: undefined,
-      updatedAt: now
-    }
-    const failure = generationFailureForScenario(
-      this.scenario,
-      (current.sourceFiles ?? []).map((file) => file.fileName)
-    )
-    if (failure) {
-      // 场景失败先落库（失败状态可重试），再把原始错误抛给调用方（对齐填表 analyzeTask）。
-      this.saveTaskState({
-        ...started,
-        status: 'failed',
-        error: failure.error,
-        decisions: [],
-        steps: generationStepsAt(failure.stepId, 'failed'),
-        updatedAt: now
-      })
-      throw failure.error
-    }
-
-    // 产物版本 = 生成产物序列 + 1（对齐填表输出产物的计数口径：同版本重复生成产生
-    // 新序列号，天然满足 UNIQUE(task_id, artifact_type, artifact_version)；正常
-    // "改输入 → 新版本 → 生成"闭环中与 analysisVersion 同步递增）。
-    const storedArtifacts = listTaskArtifacts(this.db, taskId)
+    // mock 对等：触发产物与失败判定在入口同步确定（确定性夹具），推送与终态
+    // 对账走与 real 完全相同的 StreamSession + 后台泵路径。
     const artifactVersion =
-      storedArtifacts.filter((artifact) => artifact.artifactType === 'markdown').length + 1
+      listTaskArtifacts(this.db, taskId).filter((artifact) => artifact.artifactType === 'markdown')
+        .length + 1
     const markdown = buildGenerationMarkdown(
       current.sourceFiles ?? [],
       current.prompt ?? '',
       artifactVersion
     )
-    const write = await this.writeTaskTextFile(taskId, markdown, '.md')
-    const artifactId = `${taskId}-markdown-${artifactVersion}`
-    const artifactDto = {
-      artifactId,
-      artifactType: 'markdown' as const,
-      version: artifactVersion,
-      fileName: generationArtifactFileName(artifactVersion),
-      createdAt: now
-    }
-    let next: FillTaskState = {
-      ...started,
-      status: 'completed',
-      progress: 100,
-      steps: completedGenerationSteps(),
-      artifacts: [...(current.artifacts ?? []), artifactDto],
-      updatedAt: now
-    }
-    delete next.error
-    next = appendActivity(
-      next,
-      'result_generated',
-      `已生成结果文件 v${artifactVersion}`,
-      undefined,
-      now
+    const failure = generationFailureForScenario(
+      this.scenario,
+      (current.sourceFiles ?? []).map((file) => file.fileName)
     )
-    // 聚合保存失败时的孤儿补偿【审查 L5 收口】：产物文件已写盘但落库失败会留下
-    // "有文件无行"的孤儿；对齐 appendSourceFiles 的批次回收模式——尽力回收物理
-    // 文件（回收失败记 task_event 但不掩盖原始错误），再抛回原始错误。
-    try {
-      this.saveTaskState(next, new Map(), {
-        artifactFacts: [
-          {
-            artifactId,
-            pathRef: write.pathRef,
-            artifactType: 'markdown',
-            contentHash: write.contentHash
-          }
-        ]
-      })
-    } catch (saveError) {
-      try {
-        await this.store.removeFile(write.pathRef)
-      } catch (reclaimError) {
-        const message = reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
-        appendTaskEvent(this.db, {
-          taskId,
-          eventType: FILE_CLEANUP_FAILED_EVENT,
-          errorCode: 'TASK_FILE_CLEANUP_FAILED',
-          detail: { pathRef: write.pathRef, message }
-        })
-      }
-      throw saveError
-    }
+    const analyzing = generationAnalyzingState(current, now)
+    this.generationStreams.begin(taskId, now)
+    this.saveTaskState(analyzing)
+    this.runGenerationPump(taskId, (controller) =>
+      this.pumpMockGenerationStream(
+        taskId,
+        markdown,
+        failure ? failure.error : null,
+        current.analysisVersion ?? 1,
+        artifactVersion,
+        controller
+      )
+    )
     return this.loadTaskState(taskId)
   }
 
   /**
-   * real 模式生成执行路径【阶段 5 步骤 10】：POST /api/tasks/{remote_task_id}/generate
-   * （prompt 原文重提交）→ 同步取回 Markdown → 复用既有 writeTaskTextFile + 产物登记
-   * （artifact_type=markdown，版本=存量+1）→ completed。产物正文按服务端 artifact_meta
-   * 指纹对账，不一致按生成产物无效失败（不登记半可信产物）。失败映射与落库口径同
-   * mock：failed 定位 generate-output 步骤、错误码经 mapRemoteTaskError 归一后抛出。
+   * real 模式生成触发路径【SSE 流式改造批次·步骤 8】：POST /generate 202 受理
+   * （prompt 原文重提交，服务端按创建时指纹比对一致性）→ 立即置本地 analyzing
+   * 快照 + 登记 StreamSession → 后台持有 SSE 订阅 → 返回快照。
+   * 触发失败（受理前）：与旧同步路径同口径落库并抛出（failed 定位 generate-output
+   * 步骤、错误码经 mapRemoteTaskError 归一、元凶文件标记走共用辅助）。
    */
   private async confirmRemoteGenerationTask(
     current: FillTaskState,
@@ -1780,102 +1804,343 @@ export class EasyFillService {
         false
       )
     }
-    const started: FillTaskState = {
-      ...current,
-      status: 'analyzing',
-      progress: 70,
-      steps: generationStepsAt('generate-output', 'running'),
-      error: undefined,
-      updatedAt: now
-    }
-    // 产物版本 = 生成产物序列 + 1（与 mock 同口径：UNIQUE(task_id, artifact_type, version)）
+    // 产物版本在触发时固定：生成期间任务处于 analyzing，文件集不可编辑，版本稳定
+    // （与旧同步路径同口径：UNIQUE(task_id, artifact_type, version) 的存量 +1）。
     const artifactVersion =
       listTaskArtifacts(this.db, taskId).filter((artifact) => artifact.artifactType === 'markdown')
         .length + 1
+    const analyzing = generationAnalyzingState(current, now)
     try {
-      const result = await createTaskApi({ client: this.backendClient() }).generate({
+      const accepted = await createTaskApi({ client: this.backendClient() }).triggerGeneration({
         taskId: remoteTaskId,
         prompt: current.prompt ?? ''
       })
-      const write = await this.writeTaskTextFile(taskId, result.markdown, '.md')
-      const artifactId = `${taskId}-markdown-${artifactVersion}`
-      const artifactDto = {
-        artifactId,
-        artifactType: 'markdown' as const,
-        version: artifactVersion,
-        fileName: generationArtifactFileName(artifactVersion),
-        createdAt: now
-      }
-      let next: FillTaskState = {
-        ...started,
-        status: 'completed',
-        progress: 100,
-        steps: completedGenerationSteps(),
-        artifacts: [...(current.artifacts ?? []), artifactDto],
-        updatedAt: now
-      }
-      delete next.error
-      next = appendActivity(
-        next,
-        'result_generated',
-        `已生成结果文件 v${artifactVersion}`,
-        undefined,
-        now
+      // 受理成功：analyzing 快照落库（Renderer 马上可导航进度页）+ 会话登记，
+      // SSE 订阅在后台推进（delta 累积推送、done/error/cancelled 终态对账）。
+      this.generationStreams.begin(taskId, now)
+      this.saveTaskState(analyzing)
+      this.runGenerationPump(taskId, (controller) =>
+        this.consumeRemoteGenerationStream(taskId, accepted.streamPath, artifactVersion, controller)
       )
-      // 孤儿补偿对齐 mock 路径：产物文件已写盘但登记失败时回收物理文件再抛回原错误
-      try {
-        // 服务端产物指纹对账（防御性复核，服务端已自校验）：不一致不登记
-        if (write.contentHash !== result.artifactMeta.contentHash) {
-          throw taskError(
-            'GENERATION_OUTPUT_INVALID',
-            '生成产物与服务端指纹不一致，已放弃登记',
-            true
-          )
-        }
-        this.saveTaskState(next, new Map(), {
-          artifactFacts: [
-            {
-              artifactId,
-              pathRef: write.pathRef,
-              artifactType: 'markdown',
-              contentHash: write.contentHash
-            }
-          ]
-        })
-      } catch (saveOrVerifyError) {
-        try {
-          await this.store.removeFile(write.pathRef)
-        } catch (reclaimError) {
-          const message =
-            reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
-          appendTaskEvent(this.db, {
-            taskId,
-            eventType: FILE_CLEANUP_FAILED_EVENT,
-            errorCode: 'TASK_FILE_CLEANUP_FAILED',
-            detail: { pathRef: write.pathRef, message }
-          })
-        }
-        throw saveOrVerifyError
-      }
       return this.loadTaskState(taskId)
     } catch (error) {
       const mapped = mapRemoteTaskError(error)
-      // 文件级定位【与 prepare 同口径】：元凶标记走共用辅助 markFilesByCulprit——
-      // 服务端适配失败 details.file_name 点名元凶文件时只标记该文件失败，其余文件
-      // 回 pending 等待重试；无定位信息（超时等非文件错误）保持任务级失败、
-      // 文件态不动（prepare 侧无定位时为整批标记，差异原因见辅助注释）。
-      const sourceFiles = markFilesByCulprit(current.sourceFiles ?? [], mapped, 'untouched')
-      this.saveTaskState({
-        ...started,
-        status: 'failed',
-        error: mapped,
-        decisions: [],
-        sourceFiles,
-        steps: generationStepsAt('generate-output', 'failed'),
-        updatedAt: nowIso()
-      })
+      this.saveGenerationFailure(analyzing, mapped)
       throw mapped
     }
+  }
+
+  // ===== 生成流式编排（SSE 流式改造批次·步骤 8）=====
+
+  /** tasks:watch-generation 服务侧实现：返回运行中任务的流式快照（未运行为 null）。 */
+  watchGeneration(taskId: string): GenerationWatchSnapshot | null {
+    this.assertSession()
+    return this.generationStreams.snapshot(taskId)
+  }
+
+  /**
+   * 进程内事件订阅出口：主会话在 register-handlers 桥接到 webContents.send
+   * （tasks:generation-stream 单向推送）。service 不直接触碰 Renderer（进程边界），
+   * 负载为契约校验产物（generation-stream 契约，snake_case 原样）。返回解绑函数。
+   */
+  onGenerationStreamEvent(listener: GenerationStreamListener): () => void {
+    return this.generationStreams.subscribe(listener)
+  }
+
+  /** 清理入口（页面离场时主会话调用）：中止仍在进行的订阅并移除会话（快照此后为 null）。 */
+  disposeGenerationStream(taskId: string): void {
+    this.generationAborters.get(taskId)?.abort()
+    this.generationAborters.delete(taskId)
+    this.generationStreams.clear(taskId)
+  }
+
+  /**
+   * 生成流后台执行包装：登记每任务中止控制器，fire-and-forget 运行泵体——
+   * confirmTask 的触发路径不等待生成完成（202 语义）。泵体任何异常按生成失败落库
+   * （失败可见原则），不允许未处理拒绝；close() 已中止后仍触发的落库失败仅记日志。
+   */
+  private runGenerationPump(
+    taskId: string,
+    pump: (controller: AbortController) => Promise<void>
+  ): void {
+    const controller = new AbortController()
+    this.generationAborters.set(taskId, controller)
+    void (async () => {
+      try {
+        await pump(controller)
+      } catch (error) {
+        console.error(`[EasyFillService] 生成流后台执行异常：${taskId}`, error)
+        try {
+          this.failGenerationIfActive(taskId, normalizeEasyFillError(error))
+        } catch (saveError) {
+          // close() 已关库（teardown 竞态）：写库失败只记日志，不产生未处理拒绝。
+          console.error(`[EasyFillService] 生成失败落库未完成：${taskId}`, saveError)
+        }
+      } finally {
+        if (this.generationAborters.get(taskId) === controller) {
+          this.generationAborters.delete(taskId)
+        }
+      }
+    })()
+  }
+
+  /**
+   * real 模式 SSE 消费循环：openEventStream 独立于 request() 的 15s 超时体系
+   * （30s 心跳空闲超时 + Last-Event-ID 自动重连由传输层负责）；每个事件先经契约
+   * 校验入会（坏事件在登记表内丢弃，不崩流），终态识别后主动 abort 订阅
+   * （未到终态的断开由传输层自动重连续传）。
+   * - done → 复用既有写盘/指纹对账/产物登记/completed 落库路径；
+   * - error → 复用既有失败映射（mapRemoteTaskError + 元凶文件标记）；
+   * - cancelled → 复用既有取消落库口径；
+   * - 重连预算耗尽（传输层 reject）→ 按失败映射落库，不静默断流。
+   */
+  private async consumeRemoteGenerationStream(
+    taskId: string,
+    streamPath: string,
+    artifactVersion: number,
+    controller: AbortController
+  ): Promise<void> {
+    // 终态收尾动作在订阅收束后执行（onEvent 内只登记事件 + abort，保持回调同步轻量）。
+    // 用 ref 容器承载：闭包内赋值不会被 TS 控制流收窄成 null。
+    const finish: { action: (() => Promise<void> | void) | null } = { action: null }
+    try {
+      await this.backendClient().openEventStream(streamPath, {
+        signal: controller.signal,
+        onEvent: (sse) => {
+          const applied = this.generationStreams.apply(taskId, {
+            event: sse.event,
+            id: sse.id,
+            data: sse.data
+          })
+          if (!applied) return
+          if (applied.event === 'done') {
+            const { result } = applied.data
+            controller.abort()
+            finish.action = () => this.finalizeGenerationRun(taskId, result, artifactVersion)
+          } else if (applied.event === 'error') {
+            const payload = applied.data.error
+            const mapped = mapRemoteTaskError(
+              createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
+            )
+            controller.abort()
+            finish.action = () => Promise.resolve(this.failGenerationIfActive(taskId, mapped))
+          } else if (applied.event === 'cancelled') {
+            controller.abort()
+            finish.action = () => Promise.resolve(this.cancelGenerationRun(taskId))
+          }
+        }
+      })
+    } catch (error) {
+      // 重连预算耗尽等致命传输失败：任务置 failed（可重试），事件流不允许静默断掉。
+      this.failGenerationIfActive(taskId, mapRemoteTaskError(error))
+      return
+    }
+    if (finish.action) await finish.action()
+  }
+
+  /**
+   * mock 模式生成流泵：与 real 共用 StreamSession 登记表、推送出口与终态对账路径。
+   * 事件序对齐服务端冻结契约：meta → status×4（四节点）→ delta×N（确定性 Markdown
+   * 按行切块，拼接与产物全文逐字符一致）→ done；场景失败在 generate_output 节点转
+   * error 事件（不产 delta）。事件间隔默认 30ms（生产演示节奏），间隔等待可被取消
+   * （页面离场清理即中止泵）。事件同样先经 generationStreamEventSchema 校验再入会。
+   */
+  private async pumpMockGenerationStream(
+    taskId: string,
+    markdown: string,
+    failure: EasyFillError | null,
+    analysisVersion: number,
+    artifactVersion: number,
+    controller: AbortController
+  ): Promise<void> {
+    // seq 即事件 id（单调递增），delta 载荷内的 seq 与事件 id 同值（对齐服务端口径）。
+    let seq = 0
+    let first = true
+    const event = (type: string, data: (seq: number) => unknown): RawGenerationStreamEvent => {
+      seq += 1
+      return { event: type, id: seq, data: data(seq) }
+    }
+    const emit = async (raw: RawGenerationStreamEvent): Promise<boolean> => {
+      // 间隔只作用于事件之间（首个事件立即推送）；abort 后立即停止泵。
+      if (controller.signal.aborted) return false
+      if (!first) await sleepCancellable(this.mockStreamIntervalMs, controller.signal)
+      first = false
+      if (controller.signal.aborted) return false
+      this.generationStreams.apply(taskId, raw)
+      return true
+    }
+    const binding = defaultProviderBinding()
+    if (
+      !(await emit(
+        event('meta', () => ({
+          request_id: `mock-${taskId}-v${artifactVersion}`,
+          task_id: taskId,
+          analysis_version: analysisVersion,
+          provider: { provider_id: binding.providerId, model_id: binding.modelId },
+          replayed: false
+        }))
+      ))
+    ) {
+      return
+    }
+    // 节点状态只在工作流真实到达时发布（进度不撒谎）：失败场景终止于 generate_output；
+    // validate 节点在真实工作流位于模型调用之后（backend test_generation_stream 契约
+    // 锁定的时序），因此 Mock 对等路径也必须在 delta 全部发完后再发 validate——
+    // 成功路径事件序为 meta→status×3→delta×N→status(validate)→done，与真实后端一致。
+    const phases = ['verify_files', 'adapt_inputs', 'generate_output'] as const
+    for (const phase of phases) {
+      if (!(await emit(event('status', () => ({ phase, started_at: nowIso() }))))) {
+        return
+      }
+    }
+    if (failure) {
+      if (
+        await emit(
+          event('error', () => ({
+            error: { code: failure.code, message: failure.message, retryable: failure.retryable },
+            last_seq: seq
+          }))
+        )
+      ) {
+        this.failGenerationIfActive(taskId, failure)
+      }
+      return
+    }
+    for (const chunk of chunkMarkdownByLine(markdown)) {
+      if (!(await emit(event('delta', (current) => ({ seq: current, text: chunk }))))) {
+        return
+      }
+    }
+    if (!(await emit(event('status', () => ({ phase: 'validate', started_at: nowIso() }))))) {
+      return
+    }
+    // done 载荷与旧同步响应同构：全文 + 指纹（本地计算的 content_hash 与写盘路径
+    // 的 sha256 同源，终态对账必然一致——对账逻辑本身零改动，real/mock 共用）。
+    const result: GenerationResultData = {
+      task_id: taskId,
+      status: 'completed',
+      analysis_version: analysisVersion,
+      markdown,
+      artifact_meta: {
+        artifact_type: 'markdown',
+        content_hash: createHash('sha256').update(markdown, 'utf8').digest('hex'),
+        character_count: markdown.length
+      }
+    }
+    if (await emit(event('done', () => ({ result })))) {
+      await this.finalizeGenerationRun(taskId, result, artifactVersion)
+    }
+  }
+
+  /**
+   * 生成成功终态对账【从旧同步路径原样迁移，写盘/指纹对账/产物登记/completed 落库
+   * 零改动，仅调用来源改为流式 done】。产物正文按服务端 artifact_meta 指纹对账，
+   * 不一致按生成产物无效失败（不登记半可信产物）；登记失败回收物理文件（孤儿补偿）。
+   * 任务已被本地取消等并发终态优先：非 analyzing 不复活（DB 是终态单一事实源）。
+   */
+  private async finalizeGenerationRun(
+    taskId: string,
+    result: GenerationResultData,
+    artifactVersion: number
+  ): Promise<void> {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    const now = nowIso()
+    const write = await this.writeTaskTextFile(taskId, result.markdown, '.md')
+    const artifactId = `${taskId}-markdown-${artifactVersion}`
+    const artifactDto = {
+      artifactId,
+      artifactType: 'markdown' as const,
+      version: artifactVersion,
+      fileName: generationArtifactFileName(artifactVersion),
+      createdAt: now
+    }
+    let next: FillTaskState = {
+      ...current,
+      status: 'completed',
+      progress: 100,
+      steps: completedGenerationSteps(),
+      artifacts: [...(current.artifacts ?? []), artifactDto],
+      updatedAt: now
+    }
+    delete next.error
+    next = appendActivity(
+      next,
+      'result_generated',
+      `已生成结果文件 v${artifactVersion}`,
+      undefined,
+      now
+    )
+    try {
+      // 服务端产物指纹对账（防御性复核，服务端已自校验）：不一致不登记
+      if (write.contentHash !== result.artifact_meta.content_hash) {
+        throw taskError('GENERATION_OUTPUT_INVALID', '生成产物与服务端指纹不一致，已放弃登记', true)
+      }
+      this.saveTaskState(next, new Map(), {
+        artifactFacts: [
+          {
+            artifactId,
+            pathRef: write.pathRef,
+            artifactType: 'markdown',
+            contentHash: write.contentHash
+          }
+        ]
+      })
+    } catch (saveOrVerifyError) {
+      // 孤儿补偿：产物文件已写盘但登记/对账失败时回收物理文件再抛回原错误
+      try {
+        await this.store.removeFile(write.pathRef)
+      } catch (reclaimError) {
+        const message = reclaimError instanceof Error ? reclaimError.message : String(reclaimError)
+        appendTaskEvent(this.db, {
+          taskId,
+          eventType: FILE_CLEANUP_FAILED_EVENT,
+          errorCode: 'TASK_FILE_CLEANUP_FAILED',
+          detail: { pathRef: write.pathRef, message }
+        })
+      }
+      throw saveOrVerifyError
+    }
+  }
+
+  /**
+   * 生成失败统一落库（触发失败与流式失败共用口径）：failed 定位 generate-output
+   * 步骤、元凶文件标记走共用辅助 markFilesByCulprit（confirm 侧 noCulprit='untouched'，
+   * 差异原因见该辅助注释）。
+   */
+  private saveGenerationFailure(base: FillTaskState, error: EasyFillError): void {
+    this.saveTaskState({
+      ...base,
+      status: 'failed',
+      error,
+      decisions: [],
+      sourceFiles: markFilesByCulprit(base.sourceFiles ?? [], error, 'untouched'),
+      steps: generationStepsAt('generate-output', 'failed'),
+      updatedAt: nowIso()
+    })
+  }
+
+  /**
+   * 流式生成失败落库（error 事件 / 重连耗尽 / 终态对账异常共用）：仅 analyzing 态
+   * 写入——任务已被本地取消或重试推进时不覆盖（DB 终态单一事实源）。
+   */
+  private failGenerationIfActive(taskId: string, error: EasyFillError): void {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    this.saveGenerationFailure(current, error)
+  }
+
+  /** SSE cancelled 终态：复用既有取消落库口径（cancelled + TASK_CANCELLED，可重试）。 */
+  private cancelGenerationRun(taskId: string): void {
+    const current = this.loadTaskState(taskId)
+    if (current.status !== 'analyzing') return
+    this.saveTaskState({
+      ...current,
+      status: 'cancelled',
+      error: taskError('TASK_CANCELLED', '任务已由用户取消', true),
+      decisions: [],
+      updatedAt: nowIso()
+    })
   }
 
   async exportTask(taskId: string, artifactId: string): Promise<string> {

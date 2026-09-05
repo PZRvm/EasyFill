@@ -9,7 +9,12 @@ import { StyleProvider } from '../../app/providers/StyleProvider'
 const apiMocks = vi.hoisted(() => ({
   handleApiError: vi.fn((error: unknown) => error),
   tasks: {
-    get: vi.fn()
+    get: vi.fn(),
+    // SSE 流式改造批次·步骤 9：进度页为生成任务挂载实时预览面板，面板消费
+    // watchGeneration 快照与 onGenerationStream 推送订阅；视图测试缺省返回
+    // null 快照与空解绑（面板呈现"无进行中生成流"等待态）。
+    watchGeneration: vi.fn().mockResolvedValue(null),
+    onGenerationStream: vi.fn().mockReturnValue(() => undefined)
   },
   // 阶段 5 步骤 10：进度页读取一次设置（连接模式）供填表 Mock 分析提示；
   // 缺省 mock 模式，测试内可按需覆盖返回值。
@@ -60,8 +65,8 @@ const directTask: FillTaskState = {
   updatedAt: '2026-08-17T01:00:00.000Z'
 }
 
-// 生成任务快照：步骤 id/label 与 analysis-mock-engine 的生成四步序列一致，
-// 步骤状态由 Main 推进，Renderer 只渲染。
+// 生成任务快照：步骤 id/label 与 analysis-mock-engine 的生成三步序列一致
+// （容量复核步骤已随容量门禁移除），步骤状态由 Main 推进，Renderer 只渲染。
 const generationTask: FillTaskState = {
   taskId: 'task-generate',
   userId: 'user-1',
@@ -104,7 +109,6 @@ const generationTask: FillTaskState = {
   progress: 70,
   steps: [
     { id: 'adapt-inputs', label: '适配来源材料', status: 'completed' },
-    { id: 'check-capacity', label: '复核上下文容量', status: 'completed' },
     { id: 'generate-output', label: '执行内容生成', status: 'running' },
     { id: 'register-artifacts', label: '登记生成产物', status: 'pending' }
   ],
@@ -118,7 +122,7 @@ describe('阶段 1 直接分析进度', () => {
   // 项目未开启 vitest globals，RTL 自动清理不生效，测试间需显式卸载避免查询串染。
   afterEach(() => cleanup())
 
-  it('固定呈现直接上下文六步骤，不透传旧步骤文案', () => {
+  it('固定呈现直接上下文五步骤，不透传旧步骤文案', () => {
     const { container } = render(
       <StyleProvider>
         <AnalysisProgressPanel task={directTask} onContinue={() => undefined} />
@@ -127,7 +131,6 @@ describe('阶段 1 直接分析进度', () => {
 
     for (const label of [
       '文件准备',
-      '容量复核',
       '整批提交',
       '直接模型分析',
       '结构化输出校验',
@@ -135,6 +138,8 @@ describe('阶段 1 直接分析进度', () => {
     ]) {
       expect(screen.getByText(label)).toBeInTheDocument()
     }
+    // 容量复核步骤已随容量门禁移除（2026-09 产品决策），UI 不得再出现。
+    expect(screen.queryByText('容量复核')).not.toBeInTheDocument()
     expect(container.textContent).not.toContain('旧分析标签')
     expect(container.textContent).not.toContain(`${'检'}${'索'}`)
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '56')
@@ -187,17 +192,18 @@ describe('real 模式填表分析提示', () => {
 describe('生成任务进度面板', () => {
   afterEach(() => cleanup())
 
-  it('按生成四步序列渲染，不出现填表六步与目标表表述', () => {
+  it('按生成三步序列渲染，不出现填表步骤与目标表表述', () => {
     const { container } = render(
       <StyleProvider>
         <AnalysisProgressPanel task={generationTask} onContinue={() => undefined} />
       </StyleProvider>
     )
 
-    // 生成四步（引擎 initialGenerationSteps 口径）。
-    for (const label of ['适配来源材料', '复核上下文容量', '执行内容生成', '登记生成产物']) {
+    // 生成三步（引擎 initialGenerationSteps 口径；容量复核已移除）。
+    for (const label of ['适配来源材料', '执行内容生成', '登记生成产物']) {
       expect(screen.getByText(label)).toBeInTheDocument()
     }
+    expect(screen.queryByText('复核上下文容量')).not.toBeInTheDocument()
     // 填表六步文案不得出现在生成形态。
     for (const label of [
       '文件准备',
@@ -215,8 +221,8 @@ describe('生成任务进度面板', () => {
       'aria-valuenow',
       '70'
     )
-    // 步骤状态来自 Main 快照：生成执行中、产物登记待开始。
-    expect(screen.getAllByText('已完成').length).toBeGreaterThanOrEqual(2)
+    // 步骤状态来自 Main 快照：适配已完成、生成执行中、产物登记待开始。
+    expect(screen.getAllByText('已完成').length).toBe(1)
     expect(screen.getAllByText('正在处理').length).toBe(1)
   })
 
@@ -284,17 +290,23 @@ describe('生成任务进度页（视图级）', () => {
     )
 
     expect(await screen.findByText('适配来源材料')).toBeInTheDocument()
-    expect(screen.getByText('复核上下文容量')).toBeInTheDocument()
     expect(screen.getByText('执行内容生成')).toBeInTheDocument()
     expect(screen.getByText('登记生成产物')).toBeInTheDocument()
+    expect(screen.queryByText('复核上下文容量')).not.toBeInTheDocument()
 
     // 生成任务没有目标表：摘要只描述来源材料，不得出现 undefined 兜底。
     expect(screen.getByText(/2 份来源材料/)).toBeInTheDocument()
     expect(container.textContent).not.toContain('undefined')
     expect(container.textContent).not.toContain('目标表')
 
+    // SSE 批次·步骤 9：生成形态挂载实时预览面板，按路由任务 ID 订阅生成流。
+    expect(screen.getByText('生成内容实时预览')).toBeInTheDocument()
+    expect(screen.getByText(/当前没有进行中的生成流/)).toBeInTheDocument()
+
     await waitFor(() => {
       expect(apiMocks.tasks.get).toHaveBeenCalledWith('task-generate')
+      expect(apiMocks.tasks.watchGeneration).toHaveBeenCalledWith('task-generate')
+      expect(apiMocks.tasks.onGenerationStream).toHaveBeenCalledTimes(1)
     })
   })
 })

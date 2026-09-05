@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BackendClient, type BackendRequestLogEntry } from './client'
+import { BackendClient, type BackendClientOptions, type BackendRequestLogEntry } from './client'
+import type { SseEvent } from './sse-parser'
 
 // BackendClient 单元测试：统一信封解析（成功/失败/非 JSON）、X-Request-ID 透传日志、
 // 超时与有限重试（仅 retryable）与鉴权头注入。fetch 全部为手写桩（仓库未引入 msw），
@@ -280,5 +281,237 @@ describe('BackendClient 请求头与请求体', () => {
     // multipart 的 Content-Type 含随机 boundary，必须由 fetch 生成，客户端不得预设。
     expect(formHeaders['content-type']).toBeUndefined()
     expect(seenInit?.body).toBe(form)
+  })
+})
+
+// ===== openEventStream（SSE 事件流订阅） =========================================
+//
+// fetch 全部为 ReadableStream 桩（Node 22 内置 Response/ReadableStream），不发真实网络；
+// "挂起流"通过对齐 undici 的 abort 语义（中止后 reader.read() 以 AbortError 拒绝）
+// 来驱动空闲超时与调用方取消路径。退避基数为 0（无真实等待），空闲超时用 25ms 级小值。
+
+/** 组装事件流响应桩：先按块推送文本，随后关流（keepOpen=false）或保持挂起。 */
+function sseStreamResponse(chunks: string[], keepOpen: boolean, signal?: AbortSignal): Response {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+      if (!keepOpen) {
+        controller.close()
+        return
+      }
+      // 挂起流：只在 abort 触发时以 AbortError 终止，模拟真实 fetch 的中止行为。
+      signal?.addEventListener('abort', () => {
+        controller.error(new DOMException('This operation was aborted', 'AbortError'))
+      })
+    }
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' }
+  })
+}
+
+/** 组装事件流客户端与捕获桩（退避清零、日志静默），getToken 等经 overrides 注入。 */
+function createStreamClient(overrides: Partial<BackendClientOptions> = {}): {
+  client: BackendClient
+  fetchMock: ReturnType<typeof vi.fn>
+} {
+  const fetchMock = vi.fn()
+  const client = new BackendClient({
+    baseUrl: 'http://127.0.0.1:5999',
+    fetch: fetchMock as unknown as typeof globalThis.fetch,
+    retryDelayMs: 0,
+    log: () => {},
+    ...overrides
+  })
+  return { client, fetchMock }
+}
+
+/** 单连接事件样本：meta →（心跳）→ delta → done，id 单调递增。 */
+const STREAM_EVENTS = [
+  'event: meta\nid: 1\ndata: {"task_id":"t1","replayed":true}\n\n',
+  ': ping\n\n',
+  'event: delta\nid: 2\ndata: {"seq":2,"text":"中文增量"}\n\n',
+  'event: done\nid: 3\ndata: {"result":{}}\n\n'
+]
+
+describe('BackendClient openEventStream 事件派发与收束', () => {
+  it('单连接：事件按序派发（data 已 JSON 化），鉴权头经 getToken 注入，done 后调用方 abort 正常收束', async () => {
+    const { client, fetchMock } = createStreamClient({ getToken: () => 'jwt-stream-1' })
+    fetchMock.mockImplementation((_url: unknown, init?: RequestInit) =>
+      Promise.resolve(sseStreamResponse(STREAM_EVENTS, false, init?.signal ?? undefined))
+    )
+    const controller = new AbortController()
+    const received: SseEvent[] = []
+
+    await client.openEventStream('/api/tasks/t1/events', {
+      signal: controller.signal,
+      onEvent: (event) => {
+        received.push(event)
+        // 调用方语义：识别终态事件后立即 abort（openEventStream 自身不感知终态）。
+        if (event.event === 'done') controller.abort()
+      }
+    })
+
+    expect(received).toEqual([
+      { event: 'meta', id: '1', data: { task_id: 't1', replayed: true } },
+      { event: 'delta', id: '2', data: { seq: 2, text: '中文增量' } },
+      { event: 'done', id: '3', data: { result: {} } }
+    ])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit
+    const headers = init.headers as Record<string, string>
+    expect(headers['accept']).toBe('text/event-stream')
+    expect(headers['authorization']).toBe('Bearer jwt-stream-1')
+    // 初始无 lastEventId 时不发 Last-Event-ID 头。
+    expect(headers['last-event-id']).toBeUndefined()
+    expect(init.method).toBe('GET')
+    expect(init.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it('未收到终态时调用方 abort：Promise 正常 resolve（取消不是错误），不再发起新连接', async () => {
+    const { client, fetchMock } = createStreamClient()
+    fetchMock.mockImplementation((_url: unknown, init?: RequestInit) =>
+      Promise.resolve(sseStreamResponse([], true, init?.signal ?? undefined))
+    )
+    const controller = new AbortController()
+    const promise = client.openEventStream('/api/tasks/t1/events', {
+      signal: controller.signal,
+      onEvent: () => {}
+    })
+    setTimeout(() => controller.abort(), 20)
+
+    await expect(promise).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('onEvent 回调抛错：致命收束（不重连、不吞错），错误经 normalizeEasyFillError 归一', async () => {
+    const { client, fetchMock } = createStreamClient()
+    fetchMock.mockImplementation((_url: unknown, init?: RequestInit) =>
+      Promise.resolve(
+        sseStreamResponse(STREAM_EVENTS.slice(0, 1), false, init?.signal ?? undefined)
+      )
+    )
+
+    await expect(
+      client.openEventStream('/api/tasks/t1/events', {
+        onEvent: () => {
+          throw new Error('消费回调缺陷')
+        }
+      })
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR', retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('BackendClient openEventStream 断线重连', () => {
+  it('连接断开后带最新 Last-Event-ID 重连：初始游标来自入参，随后被流内 id 覆盖', async () => {
+    const { client, fetchMock } = createStreamClient()
+    let call = 0
+    fetchMock.mockImplementation((_url: unknown, init?: RequestInit) => {
+      call += 1
+      // 第一次连接：推送两个 delta 后关流（无终态）；第二次：推送 done 后关流。
+      const chunks =
+        call === 1
+          ? ['event: delta\nid: 4\ndata: {"seq":4}\n\n', 'event: delta\nid: 5\ndata: {"seq":5}\n\n']
+          : ['event: done\nid: 6\ndata: {"result":{}}\n\n']
+      return Promise.resolve(sseStreamResponse(chunks, false, init?.signal ?? undefined))
+    })
+    const controller = new AbortController()
+    const received: SseEvent[] = []
+
+    await client.openEventStream('/api/tasks/t1/events', {
+      lastEventId: '0',
+      signal: controller.signal,
+      onEvent: (event) => {
+        received.push(event)
+        if (event.event === 'done') controller.abort()
+      }
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const firstHeaders = (fetchMock.mock.calls[0]?.[1] as RequestInit).headers as Record<
+      string,
+      string
+    >
+    const secondHeaders = (fetchMock.mock.calls[1]?.[1] as RequestInit).headers as Record<
+      string,
+      string
+    >
+    // 初始游标与断线后的最新游标都如实上送。
+    expect(firstHeaders['last-event-id']).toBe('0')
+    expect(secondHeaders['last-event-id']).toBe('5')
+    expect(received.map((e) => [e.event, e.id])).toEqual([
+      ['delta', '4'],
+      ['delta', '5'],
+      ['done', '6']
+    ])
+  })
+
+  it('空闲超时（无任何字节/心跳）判死连接并重连；预算耗尽后以 BACKEND_TIMEOUT 收束', async () => {
+    const { client, fetchMock } = createStreamClient()
+    // 挂起流：两轮连接都永不吐字节，25ms 空闲计时触发 abort。
+    fetchMock.mockImplementation((_url: unknown, init?: RequestInit) =>
+      Promise.resolve(sseStreamResponse([], true, init?.signal ?? undefined))
+    )
+    const controller = new AbortController()
+    const received: SseEvent[] = []
+
+    await expect(
+      client.openEventStream('/api/tasks/t1/events', {
+        signal: controller.signal,
+        idleTimeoutMs: 25,
+        maxReconnects: 1,
+        onEvent: (event) => received.push(event)
+      })
+    ).rejects.toMatchObject({ code: 'BACKEND_TIMEOUT', retryable: true })
+
+    // 首连 + 1 次重连后如实失败；全程没有事件可派发。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(received).toEqual([])
+  })
+
+  it('传输层连接失败：按重连预算补发，耗尽后以 BACKEND_UNREACHABLE 收束', async () => {
+    const { client, fetchMock } = createStreamClient()
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'))
+
+    await expect(
+      client.openEventStream('/api/tasks/t1/events', {
+        maxReconnects: 2,
+        onEvent: () => {}
+      })
+    ).rejects.toMatchObject({ code: 'BACKEND_UNREACHABLE', retryable: true })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('retryable 失败信封（HTTP 503）：重连耗尽后以服务端错误码收束', async () => {
+    const { client, fetchMock } = createStreamClient()
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(jsonResponse(errEnvelope('REQUEST_FAILED', '服务暂不可用', true), 503))
+    )
+
+    await expect(
+      client.openEventStream('/api/tasks/t1/events', {
+        maxReconnects: 1,
+        onEvent: () => {}
+      })
+    ).rejects.toMatchObject({ code: 'REQUEST_FAILED', retryable: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('非 retryable 失败信封（HTTP 404 TASK_NOT_FOUND）：立即致命收束，不进入重连循环', async () => {
+    const { client, fetchMock } = createStreamClient()
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(jsonResponse(errEnvelope('TASK_NOT_FOUND', '任务不存在', false), 404))
+    )
+
+    await expect(
+      client.openEventStream('/api/tasks/t1/events', {
+        maxReconnects: 3,
+        onEvent: () => {}
+      })
+    ).rejects.toMatchObject({ code: 'TASK_NOT_FOUND', retryable: false })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

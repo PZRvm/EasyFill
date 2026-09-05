@@ -19,21 +19,22 @@ interface DirectAnalysisStep {
   label: string
 }
 
+// 填表任务五步序列：id 与 analysis-mock-engine 的 initialAnalysisSteps 一一对应
+// （容量复核步骤已随容量门禁移除，2026-09 产品决策）。
 const directAnalysisSteps: ReadonlyArray<DirectAnalysisStep> = [
   { id: 'prepare-files', label: '文件准备' },
-  { id: 'check-capacity', label: '容量复核' },
   { id: 'submit-batch', label: '整批提交' },
   { id: 'direct-analysis', label: '直接模型分析' },
   { id: 'validate-output', label: '结构化输出校验' },
   { id: 'human-review', label: '等待人工处理' }
 ]
 
-// 生成任务四步序列【阶段 4】：id 与 analysis-mock-engine 的 initialGenerationSteps
-// 一一对应（适配 → 容量 → 生成 → 产物登记），文案沿用引擎口径；步骤状态仍只读
-// Main 推进的 state.steps，Renderer 不自行推进。
+// 生成任务三步序列：id 与 analysis-mock-engine 的 initialGenerationSteps 一一
+// 对应（适配 → 生成 → 产物登记；容量复核步骤已随容量门禁移除，2026-09 产品决策，
+// Main 侧步骤数据不再产出该阶段）；步骤状态仍只读 Main 推进的 state.steps，
+// Renderer 不自行推进。
 const generationProgressSteps: ReadonlyArray<DirectAnalysisStep> = [
   { id: 'adapt-inputs', label: '适配来源材料' },
-  { id: 'check-capacity', label: '复核上下文容量' },
   { id: 'generate-output', label: '执行内容生成' },
   { id: 'register-artifacts', label: '登记生成产物' }
 ]
@@ -400,8 +401,8 @@ export function AnalysisProgressPanel({
           <p className="analysis-panel__notice-title">完整材料整批处理，原文件保持不变</p>
           <p className="analysis-panel__notice-copy">
             {isGeneration
-              ? '全部来源材料与任务提示词会在容量通过后进入同一次生成请求；结果只登记为新的 Markdown 产物，不修改任何原始文件。'
-              : '目标表、Form Schema 与全部来源材料会在容量通过后进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。'}
+              ? '全部来源材料与任务提示词会进入同一次生成请求；结果只登记为新的 Markdown 产物，不修改任何原始文件。'
+              : '目标表、Form Schema 与全部来源材料会进入同一次模型请求；人工确认前不会写入或覆盖原始 Excel。'}
           </p>
           {/* real 模式填表诚实提示【阶段 5 步骤 10】：填表分析仍为本地 Mock，
               真实填表分析在阶段 6 接入——不谎称真实，也不静默混用。 */}
