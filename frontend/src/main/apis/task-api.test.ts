@@ -667,6 +667,8 @@ describe('task-api getTaskStatus analysis_result（阶段 6 恢复通道）', ()
           required: true,
           status: 'Confirmed',
           proposedValue: 'CERT-001',
+          // Confirmed 的 proposed_value 提升为终值（审核页必填非空门禁依赖）
+          finalValue: 'CERT-001',
           candidates: [],
           sources: [
             {
@@ -739,6 +741,7 @@ describe('task-api getTaskStatus analysis_result（阶段 6 恢复通道）', ()
           required: false,
           status: 'Confirmed',
           proposedValue: '3.6',
+          finalValue: '3.6',
           reason: '成绩说明原文摘录',
           candidates: [],
           sources: [
@@ -757,6 +760,7 @@ describe('task-api getTaskStatus analysis_result（阶段 6 恢复通道）', ()
           required: false,
           status: 'Confirmed',
           proposedValue: '金牌',
+          finalValue: '金牌',
           reason: '奖牌图片识别',
           candidates: [],
           sources: [

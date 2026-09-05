@@ -231,13 +231,39 @@ def _analysis_source_reference(source: Mapping[str, Any], index: int) -> dict[st
     return reference
 
 
-def _confirmed_field_output(field_id: str, label: str, reference: dict[str, Any]) -> dict[str, Any]:
-    """Confirmed 决策夹具：确定性占位值 + 单条来源引用（ANL-006 自洽）。"""
+def _mock_constrained_value(field: Mapping[str, Any], base: str) -> str:
+    """按字段约束归一 Mock 占位值：尊重 data_type 可解析性与 max_length。
 
+    校验器（analysis_validation）对 number/date/boolean 的可解析性与长度上限
+    逐字段复核——Mock 占位值必须落在约束内，否则夹具会在带真实约束的目标表
+    （如证件号码 maxLength=18）上被自己的校验器拒绝（阶段 6 步骤 12 E2E 实测
+    发现的保真度缺口）。确定性口径不变：同输入同输出。
+    """
+    data_type = field.get("data_type")
+    if data_type == "number":
+        value = "1"
+    elif data_type == "boolean":
+        value = "true"
+    elif data_type == "date":
+        value = "2026-01-01"
+    else:
+        value = base
+    max_length = field.get("max_length")
+    if isinstance(max_length, int) and max_length > 0 and len(value) > max_length:
+        value = value[:max_length]
+    return value or "值"
+
+
+def _confirmed_field_output(
+    field_id: str, field: Mapping[str, Any], reference: dict[str, Any]
+) -> dict[str, Any]:
+    """Confirmed 决策夹具：确定性占位值（按字段约束归一）+ 单条来源引用。"""
+
+    label = str(field.get("label") or field_id)
     return {
         "field_id": field_id,
         "status": "Confirmed",
-        "proposed_value": f"{label}（Mock 确认值）",
+        "proposed_value": _mock_constrained_value(field, f"{label}（Mock 确认值）"),
         "sources": [reference],
     }
 
@@ -287,14 +313,21 @@ def build_analysis_fixture(
         field_id = str(field.get("id") or f"field-{index + 1}")
         label = str(field.get("label") or field_id)
         if index == 1:
-            # 规则 1：第二字段固定 Conflict（双候选各带来源，不静默决胜）
+            # 规则 1：第二字段固定 Conflict（双候选各带来源，不静默决胜）；
+            # 候选值按字段约束归一（maxLength/dataType 内的确定性占位）
             outputs.append(
                 {
                     "field_id": field_id,
                     "status": "Conflict",
                     "alternatives": [
-                        {"value": f"{label}候选一（Mock）", "sources": [references[0]]},
-                        {"value": f"{label}候选二（Mock）", "sources": [fallback_reference]},
+                        {
+                            "value": _mock_constrained_value(field, f"{label}候选一（Mock）"),
+                            "sources": [references[0]],
+                        },
+                        {
+                            "value": _mock_constrained_value(field, f"{label}候选二（Mock）"),
+                            "sources": [fallback_reference],
+                        },
                     ],
                 }
             )
@@ -304,15 +337,16 @@ def build_analysis_fixture(
         elif field.get("required") and not confirmed_used:
             # 规则 3：首个必填字段 Confirmed（占位值 + 第一份声明来源）
             confirmed_used = True
-            outputs.append(_confirmed_field_output(field_id, label, references[0]))
+            outputs.append(_confirmed_field_output(field_id, field, references[0]))
         elif field.get("generative"):
-            # 规则 4：生成性字段 Inferred（摘要 + reason + 第二份声明来源）
+            # 规则 4：生成性字段 Inferred（摘要 + reason + 第二份声明来源）；
+            # 摘要值同样按字段约束归一（如个人简介 maxLength=300）
             outputs.append(
                 {
                     "field_id": field_id,
                     "status": "Inferred",
-                    "proposed_value": (
-                        f"依据{len(declared_sources)}份材料归纳的{label}（Mock 推断）"
+                    "proposed_value": _mock_constrained_value(
+                        field, f"依据{len(declared_sources)}份材料归纳的{label}（Mock 推断）"
                     ),
                     "reason": (
                         f"Mock 推断演示：依据{len(declared_sources)}份来源材料归纳，需人工复核"
@@ -322,7 +356,7 @@ def build_analysis_fixture(
             )
         else:
             # 规则 5：其余字段一律 Confirmed（与规则 3 同口径，故产物逐字等价）
-            outputs.append(_confirmed_field_output(field_id, label, references[0]))
+            outputs.append(_confirmed_field_output(field_id, field, references[0]))
     return {"fields": outputs}
 
 

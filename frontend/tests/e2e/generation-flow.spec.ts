@@ -211,14 +211,16 @@ test('生成任务闭环与跨重启持久', async () => {
   }
 })
 
-// 填表任务提示词选填回归（real 模式）：带提示词的填表任务仍可走完既有分析入口；
-// real 模式下填表分析保持本地 Mock（真实填表分析属阶段 6，无行为回归）。
+// 填表任务提示词选填回归（real 模式）：带提示词的填表任务仍可走完分析入口。
+// 【阶段 6 更新】real 模式填表分析已接入真实链路（客户端读表构建 Form Schema →
+// 服务端 analyze → SSE 决策），目标表必须用真实 xlsx 夹具——旧占位 xlsx 会被
+// 客户端字节校验以 FILE_UNREADABLE 拒绝，那正是该防线的预期行为。
 test('填表任务携带选填提示词进入既有分析链路', async () => {
   const { app, page } = await launchApp({ real: true })
   try {
     await stubDialogs(
       app,
-      [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx')]],
+      [[fixture('scenario1-target.xlsx')], [fixture('个人简历.docx')]],
       join(tmpdir(), 'e2e-fill-prompt-export.xlsx')
     )
     await login(page)
@@ -226,7 +228,7 @@ test('填表任务携带选填提示词进入既有分析链路', async () => {
     await page.getByRole('button', { name: '新建填表任务' }).click()
     await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 带提示词填表任务')
     await page.getByRole('button', { name: '选择目标工作簿' }).click()
-    await expect(page.getByText('奖学金申请.xlsx')).toBeVisible()
+    await expect(page.getByText('scenario1-target.xlsx')).toBeVisible()
     await page.getByRole('button', { name: '添加来源材料' }).click()
     // 填表任务提示词选填：填写后随开始动作落库，且不参与开始分析的门禁。
     await page.getByLabel('任务提示词').fill('户籍地址按最新材料填写')
@@ -236,7 +238,9 @@ test('填表任务携带选填提示词进入既有分析链路', async () => {
     })
     await privacyConfirmation.click()
     await page.getByRole('button', { name: '开始分析' }).click()
-    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
   } finally {
     await app.close()
   }

@@ -87,17 +87,20 @@ def _form_field(
     *,
     required: bool = False,
     generative: bool = False,
+    data_type: str = "string",
+    max_length: int | None = None,
 ) -> dict:
-    """构造 FormFieldData 形状的字段声明（Mock 夹具只消费 id/label/required/generative）。"""
+    """构造 FormFieldData 形状的字段声明（Mock 夹具消费 id/label/required/
+    generative 与约束位 data_type/max_length——占位值按约束归一）。"""
     return {
         "id": field_id,
         "label": label,
         "semantic_type": None,
         "sheet": "汇总表",
         "target_range": f"B{len(field_id) + 1}",
-        "data_type": "string",
+        "data_type": data_type,
         "required": required,
-        "max_length": None,
+        "max_length": max_length,
         "format": None,
         "existing_value": None,
         "generative": generative,
@@ -751,3 +754,69 @@ class TestAnalysisStreamSingleFinal:
             )
         assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
         assert excinfo.value.retryable is True
+
+
+class TestAnalysisFixtureFieldConstraints:
+    """占位值必须落在字段约束内（阶段 6 步骤 12 E2E 实测发现的保真度缺口回归：
+    带 maxLength/dataType 约束的真实目标表上，夹具曾被自己的校验器拒绝）。"""
+
+    def test_constrained_fixture_passes_validator(self):
+        """带约束字段（maxLength=18 的 string、number、date、boolean）的夹具产物
+        经 validate_analysis_output 全量复核通过。"""
+        from src.agent.workflows.analysis_validation import validate_analysis_output
+        from src.api.tasks.schema.analysis import (
+            AnalysisModelOutput,
+            FormSchemaData,
+            SourceDeclaration,
+        )
+
+        fields = [
+            _form_field("f0", "姓名*", required=True),
+            _form_field("f1", "证件号码*（18位）", required=True, max_length=18),
+            # 第三字段按冻结映射固定 Missing（dataType 断言避开该位）
+            _form_field("f2", "就读院校*", required=True),
+            _form_field("f3", "出生日期", data_type="date"),
+            _form_field("f4", "积分", data_type="number"),
+            _form_field("f5", "在籍", data_type="boolean"),
+            _form_field("f6", "个人简介（≤300字）", generative=True, max_length=300),
+        ]
+        payload = _analysis_payload(fields, [_analysis_source("src-1", "材料.pdf")])
+        provider = MockProvider()
+        output = provider.structured_generate(
+            operation="analyze", payload=payload, response_schema=AnalysisModelOutput
+        )
+        result = validate_analysis_output(
+            FormSchemaData.model_validate(payload["form_schema"]),
+            [
+                SourceDeclaration.model_validate(
+                    {"source_id": source["source_id"], "file_name": source["file_name"]}
+                )
+                for source in payload["sources"]
+            ],
+            output,
+            task_id="task-analysis-1",
+            analysis_version=1,
+        )
+        by_id = {field.field_id: field for field in result.fields}
+        # maxLength=18 的第二字段（Conflict 候选）逐候选截断到位
+        for alternative in by_id["f1"].alternatives or []:
+            assert len(alternative.value) <= 18
+        # dataType 归一：date/number/boolean 的占位值可解析（校验器复核通过的前提）
+        assert by_id["f3"].proposed_value == "2026-01-01"
+        assert by_id["f4"].proposed_value == "1"
+        assert by_id["f5"].proposed_value == "true"
+
+    def test_inferred_summary_respects_max_length(self):
+        """generative 字段（个人简介 ≤300）的 Inferred 摘要截断到约束内。"""
+        fields = [
+            _form_field("f0", "姓名*", required=True),
+            _form_field("f1", "备注"),
+            _form_field("f2", "占位"),
+            _form_field("f3", "个人简介（≤300字）", generative=True, max_length=10),
+        ]
+        payload = _analysis_payload(fields, [_analysis_source("src-1", "材料.docx")])
+        fixture = MockProvider().structured_generate(
+            operation="analyze", payload=payload, response_schema=AnalysisModelOutput
+        )
+        inferred = next(field for field in fixture.fields if field.field_id == "f3")
+        assert len(inferred.proposed_value or "") <= 10

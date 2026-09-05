@@ -39,6 +39,7 @@ import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
 import { createTaskApi, mapAnalysisResult, mapRemoteTaskError } from '../apis/task-api'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
+import { getOrCreateInstallId } from '../database/repositories/app-meta-repository'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
   getLibraryEntriesByIds,
@@ -1297,7 +1298,7 @@ export class EasyFillService {
     const phase = 'adapt-inputs'
     try {
       const created = await api.createTask({
-        clientTaskId: taskId,
+        clientTaskId: this.remoteClientTaskId(taskId),
         taskType: 'generate',
         fileSetHash: computeFileSetHash(collectTaskFiles(current)),
         prompt: current.prompt ?? ''
@@ -1370,7 +1371,7 @@ export class EasyFillService {
     const api = createTaskApi({ client: this.backendClient() })
     try {
       const created = await api.createTask({
-        clientTaskId: taskId,
+        clientTaskId: this.remoteClientTaskId(taskId),
         taskType: 'form_fill',
         fileSetHash: computeFileSetHash(collectTaskFiles(current)),
         // 填表提示词选填：undefined 时 createTask 不上送 prompt 键
@@ -2798,6 +2799,31 @@ export class EasyFillService {
       fetch: this.injectedFetch,
       getToken: () => this.credentialStore.loadToken()
     })
+  }
+
+  // 安装标识缓存：app_meta 首读落库后终身不变（库文件随数据目录存亡），
+  // 惰性读取一次即可，避免每次 createTask 都查 KV 表。
+  private installIdCache: string | null = null
+
+  /**
+   * 远程幂等键（client_task_id）【阶段 6 步骤 12 缺陷修复】：由
+   * `${install_id}/${taskId}` 确定 UUID。本地任务 ID 形如 task-direct-N、每个
+   * 安装从 1 起序——裸上送会让两个独立安装（或卸载重装）登录同一账号时互相
+   * 命中对方的远程任务并 restart 重开；任务类型不可变，"生成撞填表 ID"会让
+   * analyze 被 409 拒绝。掺入安装标识后：同安装内幂等语义不变（重启后派生值
+   * 稳定），跨安装各自登记互不干扰。派生为 UUID 形（sha256 截断加连字符，
+   * 36 字符）以满足服务端冻结契约与 remote_task 列宽。
+   */
+  private remoteClientTaskId(taskId: string): string {
+    this.installIdCache ??= getOrCreateInstallId(this.db)
+    const digest = createHash('sha256').update(`${this.installIdCache}/${taskId}`).digest('hex')
+    return [
+      digest.slice(0, 8),
+      digest.slice(8, 12),
+      digest.slice(12, 16),
+      digest.slice(16, 20),
+      digest.slice(20, 32)
+    ].join('-')
   }
 
   // ===== 内部：状态装载与保存 =====

@@ -93,11 +93,15 @@ export async function startFlaskBackend(): Promise<FlaskTestBackend> {
   // 双后缀防御并行工作进程同毫秒碰撞）
   const schemaName = `easyfill_e2e_${Date.now()}_${process.pid}`
   const schemaDsn = `mysql+pymysql://root:123456@127.0.0.1:3306/${schemaName}?charset=utf8mb4`
+  // 排查开关（默认关闭）：E2E_FLASK_LOG_LEVEL 覆盖后端日志级别（INFO 会输出每请求
+  // 访问日志），E2E_FLASK_ECHO=1 把子进程输出实时回显到 Playwright 控制台——仅用于
+  // 调试真实链路失败，正常验收运行保持 WARNING + 仅失败时随异常抛出。
+  const echoChildOutput = process.env.E2E_FLASK_ECHO === '1'
   const env = {
     ...process.env,
     EASYFILL_DATABASE_URL: schemaDsn,
     EASYFILL_SECRET_KEY: E2E_SECRET_KEY,
-    EASYFILL_LOG_LEVEL: 'WARNING',
+    EASYFILL_LOG_LEVEL: process.env.E2E_FLASK_LOG_LEVEL ?? 'WARNING',
     PYTHONUNBUFFERED: '1',
     // 百炼为国内端点：强制直连，绕过开发者系统代理（代理 TLS 拦截会导致
     // 生成链路 ConnectError → 504，2026-09-05 实测）
@@ -108,6 +112,24 @@ export async function startFlaskBackend(): Promise<FlaskTestBackend> {
     ...process.env,
     EASYFILL_E2E_SERVER_DSN: TEST_MYSQL_SERVER_DSN,
     EASYFILL_E2E_SCHEMA: schemaName
+  }
+
+  // 0) 端口占用 fail-fast（2026-09-06 实测教训）：上轮泄漏的 Flask 仍监听 15973 时，
+  // 新子进程会因地址占用退出，而就绪门的 /api/health 会命中泄漏进程——本轮测试
+  // 将连到"旧库旧任务"的假后端，产生难排查的 409/数据错乱。启动前先探测端口，
+  // 任何响应都立即失败并提示清理，而不是静默打到假后端上。
+  let portOccupied = false
+  try {
+    await fetch(`${FLASK_TEST_BASE_URL}/api/health`)
+    portOccupied = true
+  } catch {
+    // fetch 抛错（连接拒绝等）说明端口空闲——期望路径，继续启动。
+  }
+  if (portOccupied) {
+    throw new Error(
+      `测试端口 ${FLASK_TEST_PORT} 已有进程响应，疑似上轮泄漏的 Flask 测试后端：` +
+        '请先 `lsof -ti :15973 | xargs kill -9` 并清理 easyfill_e2e_* 残留库后再运行'
+    )
   }
 
   // 1) 建独立测试库（utf8mb4 / utf8mb4_unicode_ci，与后端测试库同字符集口径）。
@@ -153,8 +175,13 @@ export async function startFlaskBackend(): Promise<FlaskTestBackend> {
     { cwd: BACKEND_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] }
   )
   const outputChunks: string[] = []
-  child.stdout?.on('data', (chunk: Buffer) => outputChunks.push(`[stdout] ${chunk.toString()}`))
-  child.stderr?.on('data', (chunk: Buffer) => outputChunks.push(`[stderr] ${chunk.toString()}`))
+  const collectChunk = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
+    const text = `[${stream}] ${chunk.toString()}`
+    outputChunks.push(text)
+    if (echoChildOutput) process.stdout.write(`[flask] ${text}`)
+  }
+  child.stdout?.on('data', (chunk: Buffer) => collectChunk('stdout', chunk))
+  child.stderr?.on('data', (chunk: Buffer) => collectChunk('stderr', chunk))
   const childExit = new Promise<number | null>((resolveExit) =>
     child.once('exit', (code) => resolveExit(code))
   )

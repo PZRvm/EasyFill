@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { createEasyFillError, isEasyFillError } from '@shared/errors'
 import { initialSchemaMigration } from './migrations/001-initial-schema'
 import { taskTypePromptMigration } from './migrations/002-task-type-prompt'
+import { appMetaMigration } from './migrations/003-app-meta'
 import { prepareDatabaseFile, runMigrations } from './migrations/migrator'
 import type { Migration } from './migrations/migrator'
 
@@ -18,7 +19,11 @@ import type { Migration } from './migrations/migrator'
 // - 排序/比较直接使用整数列；界面展示时再按本地时区格式化。
 
 /** 全部迁移列表：版本号从 1 开始严格连续（runMigrations 会校验）。 */
-export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration, taskTypePromptMigration]
+export const MIGRATIONS: readonly Migration[] = [
+  initialSchemaMigration,
+  taskTypePromptMigration,
+  appMetaMigration
+]
 
 /** 配置单条连接的运行参数：外键强制、WAL 日志与桌面单进程下的稳妥默认值。 */
 function configureConnection(db: Database.Database): void {

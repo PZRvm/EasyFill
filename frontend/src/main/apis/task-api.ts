@@ -327,6 +327,12 @@ function mapAnalysisDecision(decision: AnalysisFieldDecision): FieldDecision {
     required: decision.required,
     status: decision.status,
     ...(decision.proposed_value != null ? { proposedValue: decision.proposed_value } : {}),
+    // Confirmed 即"已确认可直接写入"：分析产出的 proposed_value 同时就是终值
+    // （与 mock 引擎 buildDecisions 的 finalValue 口径对齐——否则审核页的必填
+    // 非空门禁会把所有 Confirmed 必填字段误判为"仍为空"而阻断确认）。
+    ...(decision.status === 'Confirmed' && decision.proposed_value != null
+      ? { finalValue: decision.proposed_value }
+      : {}),
     ...(decision.reason != null ? { reason: decision.reason } : {}),
     candidates: decision.candidates.map((candidate) => ({
       value: candidate.value,

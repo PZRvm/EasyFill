@@ -133,7 +133,7 @@ function insertTag(id: string, name: string, owner = 'user-mock-001'): void {
 }
 
 describe('初始 Schema 结构', () => {
-  it('恰好创建 15 张业务表（不含 sqlite 内部表与 schema_version）', () => {
+  it('恰好创建 16 张业务表（不含 sqlite 内部表与 schema_version；经 openDatabase 全链迁移）', () => {
     const tables = (
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as {
         name: string
@@ -144,6 +144,7 @@ describe('初始 Schema 结构', () => {
 
     expect(tables).toEqual([
       'analysis_version',
+      'app_meta',
       'field_candidate',
       'field_decision',
       'fill_task',

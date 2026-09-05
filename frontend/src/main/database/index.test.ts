@@ -44,17 +44,17 @@ function businessTableNames(connection: Database.Database): string[] {
 }
 
 describe('openDatabase 连接与迁移入口', () => {
-  it('全新路径建库：迁移到 v2、WAL 与外键就绪', () => {
+  it('全新路径建库：迁移到 v3、WAL 与外键就绪', () => {
     db = openDatabase(dbPath)
 
-    expect(businessTableNames(db)).toHaveLength(15)
+    expect(businessTableNames(db)).toHaveLength(16)
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal')
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
     const version = db.prepare('SELECT MAX(version) AS version FROM schema_version').get() as {
       version: number
     }
-    // MIGRATIONS 当前为 001+002：全新库链式迁移到最新版本 2。
-    expect(version.version).toBe(2)
+    // MIGRATIONS 当前为 001+002+003：全新库链式迁移到最新版本 3。
+    expect(version.version).toBe(3)
   })
 
   it('重复打开幂等：不重复迁移也不产生备份文件', () => {
@@ -67,8 +67,8 @@ describe('openDatabase 连接与迁移入口', () => {
     const version = db.prepare('SELECT COUNT(*) AS count FROM schema_version').get() as {
       count: number
     }
-    // 每个已发布迁移恰登记一行：001 + 002 共两行，重复打开不再增加。
-    expect(version.count).toBe(2)
+    // 每个已发布迁移恰登记一行：001 + 002 + 003 共三行，重复打开不再增加。
+    expect(version.count).toBe(3)
     closeDatabase(db)
     expect(readdirSync(tempDir).filter((name) => name.endsWith('.bak'))).toEqual([])
     db = openDatabase(dbPath)
@@ -77,7 +77,7 @@ describe('openDatabase 连接与迁移入口', () => {
   it('0 字节文件按全新建库处理', () => {
     writeFileSync(dbPath, '')
     db = openDatabase(dbPath)
-    expect(businessTableNames(db)).toHaveLength(15)
+    expect(businessTableNames(db)).toHaveLength(16)
   })
 
   it('旧知识库库文件被备份改名，新库为空且不含旧表', () => {
@@ -91,7 +91,7 @@ describe('openDatabase 连接与迁移入口', () => {
 
     // 新库是全新 Schema：业务表齐全且不含任何旧知识库表。
     const tables = businessTableNames(db)
-    expect(tables).toHaveLength(15)
+    expect(tables).toHaveLength(16)
     expect(tables).not.toContain('document_unit')
 
     // 旧文件被改名保留，数据字节原样。

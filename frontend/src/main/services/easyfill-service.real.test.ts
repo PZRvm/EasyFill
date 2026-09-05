@@ -748,12 +748,15 @@ describe('real 模式：生成任务全链路', () => {
       'POST /api/tasks',
       'POST /api/tasks/remote-task-1/files'
     ])
-    // createTask 请求体：client_task_id=本地任务 ID、task_type、file_set_hash、prompt 原文
+    // createTask 请求体：client_task_id=安装隔离键（`${install_id}/${taskId}`，本地
+    // task-direct-N 裸上送会跨安装互撞）、task_type、file_set_hash、prompt 原文
     const createBody = JSON.parse(
       String(backend.callsWith('POST', '/api/tasks')[0]?.body)
     ) as Record<string, unknown>
     expect(createBody).toMatchObject({
-      client_task_id: taskId,
+      client_task_id: expect.stringMatching(
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      ),
       task_type: 'generate',
       prompt: '汇总这些材料的实习与成绩要点'
     })
@@ -1094,11 +1097,17 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     const { service, backend, taskId } = await setupFormFillWorkspace()
     const prepared = await service.prepareTaskFiles(taskId)
 
-    // createTask 请求体：task_type=form_fill；填表提示词选填（缺省不上送键）
+    // createTask 请求体：task_type=form_fill；client_task_id 带安装隔离前缀（见生成侧
+    // 同款注释）；填表提示词选填（缺省不上送键）
     const createBody = JSON.parse(
       String(backend.callsWith('POST', '/api/tasks')[0]?.body)
     ) as Record<string, unknown>
-    expect(createBody).toMatchObject({ client_task_id: taskId, task_type: 'form_fill' })
+    expect(createBody).toMatchObject({
+      client_task_id: expect.stringMatching(
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      ),
+      task_type: 'form_fill'
+    })
     expect('prompt' in createBody).toBe(false)
     expect(createBody['file_set_hash']).toBe(
       computeFileSetHash([prepared.targetFile!, ...(prepared.sourceFiles ?? [])])
@@ -1230,6 +1239,9 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     expect(confirmed).toMatchObject({
       fieldId: golden.fields[0]!.id,
       proposedValue: '张明远',
+      // Confirmed 的 proposed_value 同时提升为终值：审核页必填非空门禁依赖
+      // finalValue，与 mock 引擎 buildDecisions 的口径对齐（缺失会误判"仍为空"）
+      finalValue: '张明远',
       requiresReview: false
     })
     expect(confirmed?.candidates[0]?.sources[0]).toMatchObject({

@@ -737,8 +737,8 @@ describe('EasyFillService 诊断与设置真实化', () => {
     const diagnostics = ws.service.getDiagnostics()
     expect(diagnostics.taskCount).toBe(1)
     expect(diagnostics.libraryEntryCount).toBe(1)
-    // schemaVersion 来自迁移链末位版本（001+002 → v2）。
-    expect(diagnostics.schemaVersion).toBe('sqlite-v2')
+    // schemaVersion 来自迁移链末位版本（001+002+003 → v3）。
+    expect(diagnostics.schemaVersion).toBe('sqlite-v3')
     // 任务副本目录非空：storageBytes 必大于纯库文件大小。
     expect(diagnostics.databaseSizeBytes).toBeGreaterThan(0)
     expect(diagnostics.storageBytes).toBeGreaterThan(diagnostics.databaseSizeBytes)

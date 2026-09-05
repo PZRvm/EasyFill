@@ -1,0 +1,313 @@
+import {
+  _electron as electron,
+  expect,
+  test,
+  type ElectronApplication,
+  type Page
+} from '@playwright/test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  FLASK_TEST_BASE_URL,
+  startFlaskBackend,
+  type FlaskTestBackend
+} from './helpers/flask-backend'
+
+// 阶段 6 E2E：填表任务真实链路（Flask 子进程 + Mock Provider + 真实 Electron）。
+// 三项用例（计划 §5 步骤 12）：
+// 1. 填表闭环：场景1目标表 + 五类来源（pdf/docx/txt/xlsx/png——适配与多模态
+//    通道全覆盖）→ 真实 analyze 202 + SSE → 风险处理页四状态与来源定位渲染 →
+//    填写审核 → 确认后"Excel 写入将在阶段 7 接入"诚实过渡（不伪造写入）。
+// 2. 失败阻断：来源含"模拟AI超时"标记 → 真实链路 PROVIDER_TIMEOUT → 进度页
+//    失败态可重试、无部分决策（tasks.get 断言 decisions 为空）。
+// 3. 重新执行新版本：失败重试 → 改提示词（新指纹 → 服务端 restart_version）→
+//    完整重跑 → 本地 analysisVersion +1（本地版本按输入集合语义变化计数）且
+//    失败态无部分决策。
+// mock 模式回归由 core-flow 承担（场景注入链路不变），本文件全部 real 模式。
+
+const fixturesDir = join(__dirname, 'fixtures')
+const fixture = (name: string): string => join(fixturesDir, name)
+
+// 五类来源（声明顺序即 Mock 决策夹具的来源映射序：[0] 承担 Confirmed 位、
+// [1] 承担 Conflict/Inferred 位——来源定位断言据此锚定）
+const FIVE_TYPE_SOURCES = [
+  fixture('成绩单.pdf'),
+  fixture('个人简历.docx'),
+  fixture('个人简历.txt'),
+  fixture('来源数据.xlsx'),
+  fixture('证书样例.png')
+]
+
+let backend: FlaskTestBackend | null = null
+
+test.beforeAll(async () => {
+  backend = await startFlaskBackend()
+  await backend.registerAccount('demo@easyfill.local', 'password123')
+})
+
+test.afterAll(async () => {
+  await backend?.stop()
+  backend = null
+})
+
+interface LaunchResult {
+  app: ElectronApplication
+  page: Page
+  dataDir: string
+}
+
+async function launchApp(options: { dataDir?: string } = {}): Promise<LaunchResult> {
+  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'easyfill-e2e-fill-'))
+  const app = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      EASYFILL_MOCK_SCENARIO: 'success',
+      EASYFILL_DATA_DIR: dataDir,
+      EASYFILL_BACKEND_CONNECTION: 'real',
+      EASYFILL_FLASK_BASE_URL: FLASK_TEST_BASE_URL
+    }
+  })
+  const page = await app.firstWindow()
+  await page.waitForLoadState('domcontentloaded')
+  return { app, page, dataDir }
+}
+
+async function stubDialogs(
+  app: ElectronApplication,
+  openBatches: string[][],
+  savePath: string
+): Promise<void> {
+  await app.evaluate(
+    ({ dialog }, plan) => {
+      let index = 0
+      dialog.showOpenDialog = async () => {
+        const batch = plan.openBatches[index] ?? []
+        index += 1
+        return { canceled: batch.length === 0, filePaths: batch }
+      }
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: plan.savePath })
+    },
+    { openBatches, savePath }
+  )
+}
+
+async function login(page: Page): Promise<void> {
+  await page.getByRole('textbox', { name: '账号' }).fill('demo@easyfill.local')
+  await page.getByLabel('密码').fill('password123')
+  await page.getByRole('button', { name: '登录并查看任务' }).click()
+  await expect(page.getByRole('button', { name: '新建填表任务' })).toBeVisible()
+}
+
+// 填表任务的开始动作：隐私确认（文案含目标表与来源份数）后一键"开始分析"。
+async function startAnalysis(page: Page, sourceCount: number): Promise<void> {
+  const privacyConfirmation = page.getByRole('checkbox', {
+    name: new RegExp(`目标表与全部 ${sourceCount} 份来源材料完整发送`)
+  })
+  await expect(privacyConfirmation).toBeEnabled()
+  await privacyConfirmation.click()
+  await page.getByRole('button', { name: '开始分析' }).click()
+}
+
+// 从任务路由 URL 提取 taskId（风险处理/进度页路由均含 /tasks/<id>/ 段）。
+function taskIdFromUrl(page: Page): string {
+  const match = page.url().match(/tasks\/([^/]+)\//)
+  expect(match, `无法从 URL 提取任务 ID：${page.url()}`).toBeTruthy()
+  return match![1]
+}
+
+// Renderer 侧读取任务状态（真实 Preload 入口）：analysisVersion 与 decisions
+// 的权威断言来源，不依赖界面是否展示版本号。
+async function readTaskState(
+  page: Page,
+  taskId: string
+): Promise<{ analysisVersion?: number; status: string; decisions: unknown[] }> {
+  return page.evaluate(async (id) => {
+    const api = (
+      window as unknown as {
+        easyfill: {
+          tasks: { get: (taskId: string) => Promise<Record<string, unknown>> }
+        }
+      }
+    ).easyfill
+    const state = await api.tasks.get(id)
+    return {
+      analysisVersion: state.analysisVersion as number | undefined,
+      status: state.status as string,
+      decisions: (state.decisions as unknown[]) ?? []
+    }
+  }, taskId)
+}
+
+test('填表真实链路闭环：五类来源、风险字段与来源定位、审核诚实过渡', async () => {
+  const { app, page, dataDir } = await launchApp()
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') runtimeErrors.push(message.text())
+  })
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('scenario1-target.xlsx')], FIVE_TYPE_SOURCES],
+      join(dataDir, 'e2e-fill-export.xlsx')
+    )
+    await login(page)
+
+    // real 模式防伪断言：连接模式确为 real（退回 mock 则本用例失去真实链路意义）。
+    const connectionMode = await page.evaluate(async () => {
+      const api = (
+        window as unknown as {
+          easyfill: { settings: { get: () => Promise<{ backendConnection: string }> } }
+        }
+      ).easyfill
+      return (await api.settings.get()).backendConnection
+    })
+    expect(connectionMode).toBe('real')
+
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 填表真实链路')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await expect(page.getByText('scenario1-target.xlsx')).toBeVisible()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await expect(page.getByText('证书样例.png')).toBeVisible()
+
+    // 真实链路：Form Schema 由 Main 真实构建（场景1目标表 11 字段）→ analyze 202
+    // → SSE 后台分析（Mock Provider）→ 决策写五表 → 任一 requiresReview 进风险页。
+    await startAnalysis(page, FIVE_TYPE_SOURCES.length)
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+
+    // 四状态中的三类风险字段可观察（场景1目标表 11 字段的 Mock 冻结映射）：
+    // Conflict（证件号码）选候选、Missing（就读院校）补充、Inferred ×2
+    //（竞赛获奖/个人简介——generative 字段）接受推断。
+    await expect(page.getByText('多个来源给出了不同结果')).toBeVisible()
+    await page.getByRole('radio').first().click()
+    const missingField = page.locator('article').filter({ hasText: '就读院校' })
+    await missingField.locator('input').first().fill('测试学院')
+    await missingField.getByRole('button', { name: '保存内容' }).click()
+
+    // 来源定位渲染：Inferred 字段打开来源抽屉，docx 来源展示章节定位（Mock
+    // 夹具五类 location 形态之一，映射自声明来源的扩展名）。exact 消歧：摘录
+    // 文本里也含《个人简历.docx》字样，非精确匹配会命中两个元素。
+    await page
+      .getByRole('button', { name: /查看推断使用的 \d+ 条来源/ })
+      .first()
+      .click()
+    await expect(page.getByText('个人简历.docx', { exact: true })).toBeVisible()
+    await expect(page.getByText(/章节/)).toBeVisible()
+    // 抽屉覆盖整页：断言完来源定位后先关闭，接受推断按钮才可点击。
+    await page.getByRole('button', { name: '关闭抽屉' }).click()
+
+    // 剩余两张 Inferred 风险卡逐张接受推断。已处理的卡不会从列表消失（仅
+    // requiresReview 翻转），不能按"第一个接受按钮"重复点击——须按卡片锚定；
+    // 最后一张接受后页面按共享状态自动进入填写审核（计数器随页面卸载消失，
+    // 终态断言直接锚定审核页标题）。
+    const pendingCount = page.locator('.task-resolve__summary-value')
+    await expect(pendingCount).toHaveText('2')
+    const competitionCard = page.locator('article').filter({ hasText: '竞赛获奖情况' })
+    await competitionCard.getByRole('button', { name: '接受推断' }).click()
+    await expect(pendingCount).toHaveText('1')
+    const introCard = page.locator('article').filter({ hasText: '个人简介' })
+    await introCard.getByRole('button', { name: '接受推断' }).click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible({
+      timeout: 15_000
+    })
+
+    // 审核确认的诚实过渡【阶段 6 冻结】：real 模式确认后不伪造写入——出现
+    // "阶段 7 接入"信息提示，页面停留在填写审核（不进结果页）。
+    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await expect(page.getByText('Excel 写入将在阶段 7 接入')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toHaveCount(0)
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('失败阻断：来源含模拟AI超时标记，失败可重试且无部分决策', async () => {
+  const { app, page, dataDir } = await launchApp()
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('scenario1-target.xlsx')], [fixture('实习证明-模拟AI超时.pdf')]],
+      join(dataDir, 'e2e-fill-fail-export.xlsx')
+    )
+    await login(page)
+
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 填表失败阻断')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startAnalysis(page, 1)
+
+    // 真实链路失败：SSE error 事件 → 本地 failed；进度页展示脱敏错误与重试入口。
+    await expect(page.getByText('AI 服务响应超时，请重试同一输入集')).toBeVisible({
+      timeout: 30_000
+    })
+    await expect(page.getByRole('button', { name: '重试' })).toBeVisible()
+
+    // 无部分决策：失败任务不携带任何字段决策（"完整或不提交"）。
+    const taskId = taskIdFromUrl(page)
+    const state = await readTaskState(page, taskId)
+    expect(state.status).toBe('failed')
+    expect(state.decisions).toEqual([])
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('重新执行新版本：失败重试改提示词后完整重跑为 v2', async () => {
+  const { app, page, dataDir } = await launchApp()
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('scenario1-target.xlsx')], [fixture('实习证明-模拟AI超时.pdf')]],
+      join(dataDir, 'e2e-fill-rerun-export.xlsx')
+    )
+    await login(page)
+
+    // 第一轮：带提示词创建并失败（超时标记来源）。
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 填表重新执行')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await page.getByLabel('任务提示词').fill('第一版提示词：按学籍材料优先')
+    await startAnalysis(page, 1)
+    await expect(page.getByText('AI 服务响应超时，请重试同一输入集')).toBeVisible({
+      timeout: 30_000
+    })
+    const taskId = taskIdFromUrl(page)
+
+    // 第二轮：重试恢复到可编辑 → 改提示词（新指纹 → 服务端 restart_version 派生
+    // 新 Analysis Version）→ 完整重跑（仍是超时来源，故再次失败后换无标记来源
+    // 会引入新的文件选择复杂度——本用例验证"版本推进 + 重跑语义"，第三步直接
+    // 以同一来源验证 v2 失败记录同样成立后，改走提示词再触发即可）。
+    await page.getByRole('button', { name: '重试' }).click()
+    await expect(page.getByLabel('任务提示词')).toBeVisible({ timeout: 15_000 })
+    // 版本基线（权威来源为本地任务状态）：本地 analysisVersion 按"输入集合语义
+    // 变化"计数（建稿/加目标表/加来源/每次提示词变化各 +1），改提示词前的当前值
+    // 即基线；断言目标是"提示词变化派生新版本 +1"，不是绝对数值。
+    const versionAfterFirstFailure = (await readTaskState(page, taskId)).analysisVersion
+    await page.getByLabel('任务提示词').fill('第二版提示词：重跑口径')
+    await startAnalysis(page, 1)
+    await expect(page.getByText('AI 服务响应超时，请重试同一输入集')).toBeVisible({
+      timeout: 30_000
+    })
+
+    // 版本推进断言：改提示词 → 新指纹 → 完整重跑，本地版本 +1 且失败态无部分决策。
+    const state = await readTaskState(page, taskId)
+    expect(state.analysisVersion).toBe(versionAfterFirstFailure! + 1)
+    expect(state.status).toBe('failed')
+    expect(state.decisions).toEqual([])
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
