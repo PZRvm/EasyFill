@@ -75,6 +75,59 @@ describe('MarkdownPreview（生成形态私有组件）', () => {
     expect(body?.textContent).toContain('了解更多')
   })
 
+  it('非 http(s) 协议链接同样降级：mailto 不产生可点击 <a>，title 保留完整地址', () => {
+    render(
+      <StyleProvider>
+        <MarkdownPreview
+          artifact={artifact}
+          content={{
+            text: '疑问请 [邮件联系](mailto:support@example.com) 或回到任务列表。',
+            truncated: false
+          }}
+          loading={false}
+          error={null}
+        />
+      </StyleProvider>
+    )
+
+    const body = document.querySelector('.markdown-render')
+    expect(body).not.toBeNull()
+
+    // Main 侧外链通道（window-security.ts isAllowedExternalUrl）只认 https 白名单
+    // 主机，mailto 等其余协议无法转交系统浏览器，必须降级为非交互 span 而非死链接。
+    expect(body?.querySelector('a')).toBeNull()
+
+    // 链接文本与完整地址保留在降级元素内，供用户自行复制使用。
+    const plain = body?.querySelector('.markdown-render__link-plain')
+    expect(plain).not.toBeNull()
+    expect(plain).toHaveTextContent('邮件联系')
+    expect(plain).toHaveAttribute('title', 'mailto:support@example.com')
+  })
+
+  it('javascript: 等危险协议链接被净化：全文不出现可点击 <a>，文本不被吞掉', () => {
+    render(
+      <StyleProvider>
+        <MarkdownPreview
+          artifact={artifact}
+          content={{
+            text: '模型输出的 [点我](javascript:alert(1)) 不应产生任何可点击锚点。',
+            truncated: false
+          }}
+          loading={false}
+          error={null}
+        />
+      </StyleProvider>
+    )
+
+    const body = document.querySelector('.markdown-render')
+    expect(body).not.toBeNull()
+
+    // react-markdown 默认 urlTransform 把 javascript: 净化为空串，叠加本组件的
+    // span 降级构成双保险：危险协议不产生任何可点击元素，链接文本仍如实展示。
+    expect(body?.querySelector('a')).toBeNull()
+    expect(body?.textContent).toContain('点我')
+  })
+
   it('actions 插槽渲染在板块内部下方（复制/导出动作区）', () => {
     render(
       <StyleProvider>

@@ -373,12 +373,14 @@ describe('buildFieldDraft 双端夹具一致性', () => {
 
   it('与 backend 共享夹具逐例一致（标签/份数/截断）', () => {
     const cases = (
-      JSON.parse(readFileSync(fixturePath, 'utf8')) as Array<{ cases: Array<{
-        label: string
-        source_count: number
-        max_length: number | null
-        expected: string
-      }> }>
+      JSON.parse(readFileSync(fixturePath, 'utf8')) as Array<{
+        cases: Array<{
+          label: string
+          source_count: number
+          max_length: number | null
+          expected: string
+        }>
+      }>
     )[0]!.cases
     expect(cases.length).toBeGreaterThanOrEqual(4)
     for (const fixtureCase of cases) {
