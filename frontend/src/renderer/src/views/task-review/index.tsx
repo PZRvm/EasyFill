@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, FileCheck2 } from 'lucide-react'
+import { ArrowLeft, ArrowRight, FileCheck2, ShieldAlert, TriangleAlert } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
 import type { FieldDecision, FillTaskState, SourceReference } from '@shared/contracts/task'
+import type { BackendConnection } from '@shared/contracts/settings'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
@@ -89,6 +90,15 @@ const Wrapper = styled.div`
     color: ${({ theme }) => theme.colors.text.link};
   }
 
+  /* 不可识别区域提示条（FRM-006）：警告色变体，语义是“跳过不写”而非错误 */
+  .task-review__notice--warning {
+    background: ${({ theme }) => theme.colors.surface.warning};
+  }
+
+  .task-review__notice--warning .task-review__notice-mark {
+    color: ${({ theme }) => theme.colors.text.warning};
+  }
+
   .task-review__notice-title {
     font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
@@ -143,6 +153,90 @@ const Wrapper = styled.div`
     outline: none;
     box-shadow: ${({ theme }) => theme.shadows.focus};
   }
+
+  /* 覆盖确认门禁提示（FRM-005）：与既有提交阻断项同形态的危险色提示 */
+  .task-review__overwrite-gate {
+    display: grid;
+    gap: ${({ theme }) => theme.spacing.sm};
+    padding: ${({ theme }) => theme.spacing.lg};
+    color: ${({ theme }) => theme.colors.text.danger};
+    border: 1px solid ${({ theme }) => theme.colors.border.danger};
+    border-radius: ${({ theme }) => theme.radii.md};
+    background: ${({ theme }) => theme.colors.surface.danger};
+  }
+
+  .task-review__overwrite-gate-item {
+    display: flex;
+    align-items: center;
+    gap: ${({ theme }) => theme.spacing.sm};
+    margin: 0;
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+  }
+
+  /* 将覆盖已有值清单（旧值 → 新值对照） */
+  .task-review__overwrite {
+    padding: ${({ theme }) => theme.spacing.lg};
+    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    border-radius: ${({ theme }) => theme.radii.md};
+    background: ${({ theme }) => theme.colors.surface.raised};
+  }
+
+  .task-review__overwrite-title,
+  .task-review__overwrite-label,
+  .task-review__overwrite-old,
+  .task-review__overwrite-new {
+    margin: 0;
+  }
+
+  .task-review__overwrite-title {
+    margin-bottom: ${({ theme }) => theme.spacing.sm};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-review__overwrite-table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+  }
+
+  .task-review__overwrite-table th,
+  .task-review__overwrite-table td {
+    padding: ${({ theme }) => theme.spacing.md};
+    text-align: left;
+    border-top: 1px solid ${({ theme }) => theme.colors.border.subtle};
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+  }
+
+  .task-review__overwrite-table th {
+    color: ${({ theme }) => theme.colors.text.secondary};
+    background: ${({ theme }) => theme.colors.surface.default};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-review__overwrite-label {
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-review__overwrite-old {
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    text-decoration: line-through;
+  }
+
+  .task-review__overwrite-new {
+    color: ${({ theme }) => theme.colors.text.warning};
+    font-size: ${({ theme }) => theme.typography.sizeSm};
+    font-weight: ${({ theme }) => theme.typography.weightMedium};
+  }
+
+  .task-review__overwrite-arrow {
+    width: 34px;
+    color: ${({ theme }) => theme.colors.text.secondary};
+  }
 `
 
 function getReviewBlocker(field: FieldDecision): string | null {
@@ -179,6 +273,12 @@ export function TaskReviewView(): React.JSX.Element {
   const [sourceTitle, setSourceTitle] = useState('字段来源')
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false)
   const [optionalEmptyConfirmed, setOptionalEmptyConfirmed] = useState(false)
+  // 已有值覆盖确认勾选【FRM-005】：组件本地 state 不持久化，每次进入页面重置为未勾选，
+  // 覆盖已有值必须在每次确认时重新显式表达（数据原则「显式确认」）。
+  const [overwriteConfirmed, setOverwriteConfirmed] = useState(false)
+  // 输出预告条文案模式感知【阶段 7】：经 preload settings API 读取 backendConnection，
+  // real 模式提示将生成新文件，mock 模式保留 Mock 说明。
+  const [backendConnection, setBackendConnection] = useState<BackendConnection>('mock')
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<EasyFillError | null>(null)
@@ -208,6 +308,23 @@ export function TaskReviewView(): React.JSX.Element {
     }
   }, [handleApiError, reloadKey, taskId])
 
+  // 预告条模式感知：与任务加载并发读取应用设置，仅取 backendConnection 一项；
+  // 该条目是信息预告而非阻断项，设置读取失败时静默保持 mock 文案，不打断审核工作台。
+  useEffect(() => {
+    let active = true
+    void easyfillApi.settings
+      .get()
+      .then((settings) => {
+        if (active) setBackendConnection(settings.backendConnection)
+      })
+      .catch(() => {
+        // 读取失败保持默认 mock 文案（安全默认：不宣称真实写入能力）
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
   const blockers = useMemo(() => {
     return (
       task?.decisions.flatMap((field) => {
@@ -220,9 +337,29 @@ export function TaskReviewView(): React.JSX.Element {
     () => task?.decisions.filter((field) => !field.required && !field.finalValue?.trim()) ?? [],
     [task]
   )
+  // 将覆盖已有值清单【FRM-005】：模板已有非空值（existingValue 非空字符串）且最终值非空
+  // 且与旧值不同的字段。确认写入前必须显式勾选页级覆盖确认，否则阻断生成。
+  const overwriteFields = useMemo(() => {
+    if (!task) return []
+    return task.decisions.flatMap((field) => {
+      const schemaField = task.formSchema?.fields.find((item) => item.id === field.fieldId)
+      const existingValue = schemaField?.existingValue
+      if (!existingValue || !field.finalValue?.trim() || existingValue === field.finalValue) {
+        return []
+      }
+      return [{ field, existingValue, newValue: field.finalValue }]
+    })
+  }, [task])
+  // 覆盖确认门禁：存在覆盖字段且未勾选时确认按钮保持禁用
+  const overwriteBlocked = overwriteFields.length > 0 && !overwriteConfirmed
 
   async function confirmTask(): Promise<void> {
-    if (!taskId || blockers.length > 0 || (optionalEmpty.length > 0 && !optionalEmptyConfirmed)) {
+    if (
+      !taskId ||
+      blockers.length > 0 ||
+      overwriteBlocked ||
+      (optionalEmpty.length > 0 && !optionalEmptyConfirmed)
+    ) {
       return
     }
     setSubmitting(true)
@@ -305,6 +442,11 @@ export function TaskReviewView(): React.JSX.Element {
   const sourceRate = task.decisions.length
     ? Math.round((sourcedCount / task.decisions.length) * 100)
     : 100
+  // 不可识别区域【FRM-006】：分析阶段标记为无法安全识别的区域，写入前提示不会触碰
+  const unrecognizedRegions = task.formSchema?.unrecognizedRegions ?? []
+  // 输出文件名沿用既有命名口径：<原名>_已填写.xlsx（vN 版本后缀由写入链路在阶段 7 步骤 6 决定）
+  const baseFileName = task.originalFileName ?? task.targetFile?.fileName ?? '任务结果.xlsx'
+  const outputFileName = baseFileName.replace(/\.xlsx$/i, '_已填写.xlsx')
 
   return (
     <Wrapper>
@@ -336,6 +478,17 @@ export function TaskReviewView(): React.JSX.Element {
 
       {blockers.length > 0 ? <ReviewBlockers blockers={blockers} /> : null}
 
+      {overwriteBlocked ? (
+        // 覆盖确认门禁句（与既有 blocker 提示同形态）：指明需核对清单并勾选确认
+        <aside className="task-review__overwrite-gate" aria-label="覆盖确认门禁">
+          <p className="task-review__overwrite-gate-item">
+            <ShieldAlert size={16} strokeWidth={2} aria-hidden="true" />
+            检测到 {overwriteFields.length} 个字段将覆盖模板已有值，请核对“将覆盖已有值的字段”清单，
+            并勾选“我确认覆盖”后再生成结果。
+          </p>
+        </aside>
+      ) : null}
+
       <ReviewFieldTable
         task={task}
         filter={filter}
@@ -343,19 +496,72 @@ export function TaskReviewView(): React.JSX.Element {
         onOpenSources={openSources}
       />
 
+      {overwriteFields.length > 0 ? (
+        // 旧值 → 新值对照清单：用户勾选确认前可逐字段核对将被覆盖的模板已有值
+        <section className="task-review__overwrite" aria-label="将覆盖已有值的字段">
+          <h2 className="task-review__overwrite-title">
+            将覆盖已有值的字段（{overwriteFields.length} 个）
+          </h2>
+          <table className="task-review__overwrite-table">
+            <thead>
+              <tr>
+                <th>字段</th>
+                <th>旧值（模板已有）</th>
+                <th aria-hidden="true" scope="col" />
+                <th>新值（确认后写入）</th>
+              </tr>
+            </thead>
+            <tbody>
+              {overwriteFields.map(({ field, existingValue, newValue }) => (
+                <tr key={field.fieldId}>
+                  <td>
+                    <p className="task-review__overwrite-label">{field.label}</p>
+                  </td>
+                  <td>
+                    <p className="task-review__overwrite-old">{existingValue}</p>
+                  </td>
+                  <td className="task-review__overwrite-arrow" aria-hidden="true">
+                    <ArrowRight size={14} strokeWidth={2} />
+                  </td>
+                  <td>
+                    <p className="task-review__overwrite-new">{newValue}</p>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
+
+      {unrecognizedRegions.length > 0 ? (
+        // 不可识别区域提示条【FRM-006 / PRD §5.5】：写入前告知这些位置不会被触碰
+        <aside className="task-review__notice task-review__notice--warning" role="status">
+          <span className="task-review__notice-mark" aria-hidden="true">
+            <TriangleAlert size={19} strokeWidth={2} />
+          </span>
+          <div>
+            <p className="task-review__notice-title">
+              检测到 {unrecognizedRegions.length} 处无法安全识别的区域，写入时不会触碰这些位置
+            </p>
+            <p className="task-review__notice-copy">
+              {unrecognizedRegions.map((region) => `${region.sheet}!${region.range}`).join('、')}
+              区域内容保持原样；如需填写这些位置，请先在模板中把它们整理为可识别的字段。
+            </p>
+          </div>
+        </aside>
+      ) : null}
+
       <aside className="task-review__notice">
         <span className="task-review__notice-mark" aria-hidden="true">
           <FileCheck2 size={19} strokeWidth={2} />
         </span>
         <div>
           <p className="task-review__notice-title">输出为新文件，不覆盖原始模板</p>
+          {/* 文案模式感知：real 模式说明将生成新文件；mock 模式保留 Mock 演示说明 */}
           <p className="task-review__notice-copy">
-            预计生成 “
-            {(task.originalFileName ?? task.targetFile?.fileName ?? '任务结果.xlsx').replace(
-              /\.xlsx$/i,
-              '_已填写.xlsx'
-            )}
-            ”，Mock 阶段不会写入真实磁盘。
+            {backendConnection === 'real'
+              ? `确认后将生成 “${outputFileName}”（新文件，原始模板保持不变）。`
+              : `预计生成 “${outputFileName}”，Mock 阶段不会写入真实磁盘。`}
           </p>
         </div>
       </aside>
@@ -380,7 +586,9 @@ export function TaskReviewView(): React.JSX.Element {
         <p className="task-review__footer-copy">
           {blockers.length > 0
             ? `还有 ${blockers.length} 个关键风险，需返回风险页处理。`
-            : '关键风险均已处理，确认选填空值后即可生成新文件。'}
+            : overwriteBlocked
+              ? `还有 ${overwriteFields.length} 个字段将覆盖模板已有值，需勾选覆盖确认后才能生成新文件。`
+              : '关键风险均已处理，确认选填空值后即可生成新文件。'}
         </p>
         <div className="task-review__footer-actions">
           {optionalEmpty.length > 0 ? (
@@ -396,9 +604,27 @@ export function TaskReviewView(): React.JSX.Element {
               </span>
             </label>
           ) : null}
+          {overwriteFields.length > 0 ? (
+            // 覆盖确认勾选（样式与文案参照“选填空值确认”）：未勾选时确认按钮保持禁用
+            <label className="task-review__optional-confirm">
+              <input
+                type="checkbox"
+                checked={overwriteConfirmed}
+                onChange={(event) => setOverwriteConfirmed(event.target.checked)}
+              />
+              <span className="task-review__optional-copy">
+                我确认覆盖 {overwriteFields.map(({ field }) => field.label).join('、')} 等{' '}
+                {overwriteFields.length} 个字段的已有值
+              </span>
+            </label>
+          ) : null}
           <Button
             variant="primary"
-            disabled={blockers.length > 0 || (optionalEmpty.length > 0 && !optionalEmptyConfirmed)}
+            disabled={
+              blockers.length > 0 ||
+              overwriteBlocked ||
+              (optionalEmpty.length > 0 && !optionalEmptyConfirmed)
+            }
             isLoading={submitting}
             loadingLabel="正在生成"
             leadingIcon={<FileCheck2 size={16} strokeWidth={2} aria-hidden="true" />}

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +12,9 @@ const apiMocks = vi.hoisted(() => ({
   tasks: {
     get: vi.fn(),
     confirm: vi.fn()
+  },
+  settings: {
+    get: vi.fn()
   }
 }))
 
@@ -175,6 +178,14 @@ function renderReviewView(): void {
   )
 }
 
+// 应用设置默认夹具：mock 连接模式（预告条保留 Mock 说明；real 分叉用例单独覆写）
+const mockSettings = {
+  flaskBaseUrl: 'http://127.0.0.1:5000',
+  backendConnection: 'mock' as const,
+  localDataPath: '/mock/EasyFill',
+  autoCheckUpdates: false
+}
+
 describe('填写审核 SourceReference 工作台', () => {
   beforeAll(() => {
     HTMLDialogElement.prototype.showModal = function showModal(): void {
@@ -189,6 +200,7 @@ describe('填写审核 SourceReference 工作台', () => {
     vi.clearAllMocks()
     apiMocks.tasks.get.mockResolvedValue(reviewTask)
     apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
+    apiMocks.settings.get.mockResolvedValue(mockSettings)
   })
 
   afterEach(() => cleanup())
@@ -294,5 +306,136 @@ describe('填写审核 SourceReference 工作台', () => {
     expect(screen.queryByText('填写结果页')).not.toBeInTheDocument()
     // 不进红色错误面板（错误面板会渲染"错误码："前缀）
     expect(screen.queryByText(/^错误码：/)).not.toBeInTheDocument()
+  })
+})
+
+// 覆盖确认夹具【FRM-005】：申请人姓名的模板已有值“李明”与最终值不同 → 进入覆盖清单；
+// 备注补齐最终值以排除“选填空值确认”门禁的干扰，聚焦覆盖确认行为本身。
+const overwriteTask: FillTaskState = {
+  ...reviewTask,
+  decisions: reviewTask.decisions.map((field) =>
+    field.fieldId === 'field-note' ? { ...field, finalValue: '无补充' } : field
+  ),
+  formSchema: {
+    ...reviewTask.formSchema!,
+    fields: reviewTask.formSchema!.fields.map((field) =>
+      field.id === 'field-name' ? { ...field, existingValue: '李明' } : field
+    )
+  }
+}
+
+// 不可识别区域夹具【FRM-006】：两处无法安全识别区域 → 审核页渲染 role=status 提示条
+const unrecognizedTask: FillTaskState = {
+  ...reviewTask,
+  formSchema: {
+    ...reviewTask.formSchema!,
+    unrecognizedRegions: [
+      { sheet: '申请表', range: 'A10:B12', reason: '合并区域无法安全解析' },
+      { sheet: '申请表', range: 'E15', reason: '内容形态不支持' }
+    ]
+  }
+}
+
+describe('阶段 7 审核页增强：覆盖确认 / 敏感徽标 / 不可识别提示 / 模式感知预告', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(reviewTask)
+    apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
+    apiMocks.settings.get.mockResolvedValue(mockSettings)
+  })
+
+  afterEach(() => cleanup())
+
+  it('已有值覆盖：渲染旧值→新值对照清单与门禁句，未勾选确认时阻断确认按钮', async () => {
+    apiMocks.tasks.get.mockResolvedValue(overwriteTask)
+    renderReviewView()
+
+    expect(await screen.findByText('将覆盖已有值的字段（1 个）')).toBeInTheDocument()
+    const overwriteSection = screen.getByLabelText('将覆盖已有值的字段')
+    expect(within(overwriteSection).getByText('旧值（模板已有）')).toBeInTheDocument()
+    expect(within(overwriteSection).getByText('新值（确认后写入）')).toBeInTheDocument()
+    expect(within(overwriteSection).getByText('李明')).toBeInTheDocument()
+    expect(within(overwriteSection).getByText('张明远')).toBeInTheDocument()
+    // 门禁句以既有 blocker 提示形态呈现，指明需核对清单并勾选确认
+    expect(screen.getByText(/检测到 1 个字段将覆盖模板已有值/)).toBeInTheDocument()
+    expect(screen.getByText(/需勾选覆盖确认后才能生成新文件/)).toBeInTheDocument()
+    expect(
+      screen.getByRole('checkbox', { name: /我确认覆盖 申请人姓名 等 1 个字段的已有值/ })
+    ).toBeInTheDocument()
+    // 未勾选：确认按钮禁用且不发起确认
+    expect(screen.getByRole('button', { name: '确认并生成结果' })).toBeDisabled()
+    expect(apiMocks.tasks.confirm).not.toHaveBeenCalled()
+  })
+
+  it('已有值覆盖：勾选页级确认后放行确认提交', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.get.mockResolvedValue(overwriteTask)
+    renderReviewView()
+
+    const confirmButton = await screen.findByRole('button', { name: '确认并生成结果' })
+    expect(confirmButton).toBeDisabled()
+    await user.click(
+      screen.getByRole('checkbox', { name: /我确认覆盖 申请人姓名 等 1 个字段的已有值/ })
+    )
+    expect(confirmButton).toBeEnabled()
+    await user.click(confirmButton)
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledWith('task-review')
+    expect(await screen.findByText('填写结果页')).toBeInTheDocument()
+  })
+
+  it('不可识别区域：渲染 role=status 提示条并列出区域位置', async () => {
+    apiMocks.tasks.get.mockResolvedValue(unrecognizedTask)
+    renderReviewView()
+
+    // 先等待加载态结束（LoadingState 亦为 role=status，需以内容定位再回溯提示条）
+    const noticeTitle = await screen.findByText(
+      '检测到 2 处无法安全识别的区域，写入时不会触碰这些位置'
+    )
+    const notice = noticeTitle.closest('aside')
+    expect(notice).not.toBeNull()
+    expect(notice).toHaveAttribute('role', 'status')
+    expect(notice).toHaveTextContent('申请表!A10:B12、申请表!E15')
+  })
+
+  it('无不可识别区域时不渲染提示条', async () => {
+    renderReviewView()
+
+    await screen.findByRole('button', { name: '确认并生成结果' })
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('mock 模式预告条保留 Mock 演示说明', async () => {
+    renderReviewView()
+
+    expect(
+      await screen.findByText(/预计生成 “奖学金申请_已填写\.xlsx”，Mock 阶段不会写入真实磁盘。/)
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/确认后将生成/)).not.toBeInTheDocument()
+  })
+
+  it('real 模式预告条改为新文件生成说明', async () => {
+    apiMocks.settings.get.mockResolvedValue({ ...mockSettings, backendConnection: 'real' })
+    renderReviewView()
+
+    expect(
+      await screen.findByText(
+        /确认后将生成 “奖学金申请_已填写\.xlsx”（新文件，原始模板保持不变）。/
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Mock 阶段不会写入真实磁盘/)).not.toBeInTheDocument()
+  })
+
+  it('敏感字段显示徽标且切换筛选后行仍可见', async () => {
+    const user = userEvent.setup()
+    renderReviewView()
+
+    // reviewTask 中仅“联系电话”命中保守关键词 → 徽标唯一
+    expect(await screen.findAllByText('敏感字段')).toHaveLength(1)
+    // 切到“已确认”筛选：联系电话（Conflict）不匹配筛选，但敏感字段行恒在
+    await user.click(screen.getByRole('button', { name: '已确认' }))
+    expect(screen.getByText('联系电话')).toBeInTheDocument()
+    expect(screen.getByText('敏感字段')).toBeInTheDocument()
+    // 非敏感且不匹配筛选的字段被隐藏（项目简介为 Inferred）
+    expect(screen.queryByText('项目简介')).not.toBeInTheDocument()
   })
 })

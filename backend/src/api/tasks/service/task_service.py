@@ -30,7 +30,16 @@
   status(adapt_inputs) → 载荷组装 → status(generate_output) →
   structured_generate_stream 逐 delta 转发 → done{FieldDraftResultData}，
   finally 清过境暂存；全程零状态迁移、零新增持久化（总线事件即全部痕迹，
-  草稿失败不改任务状态——草稿是建议不是答案，最终经人工确认保存）。
+  草稿失败不改任务状态——草稿是建议不是答案，最终经人工确认保存）；
+- 人工审核提交收口（阶段 7 步骤 3）：resume 是 analyzed|completed 填表
+  任务的确认出口——归属/类型/状态/版本四重守卫 + 对该版本 analyzed 检查点
+  的字段集合复核（field_id 集合完全一致，不信任客户端自述）通过后，落
+  resumed 检查点（``user_input_json`` 列的首个写入方：fields 裸列表 +
+  output 产物事实，不含来源正文/提示词/完整决策快照）并经状态机唯一新增
+  边 analyzed → completed 收口；幂等重发同载荷零写入直接返回同一 200，
+  completed 携新输入再确认 append 新检查点仍 200。Excel 写入在客户端完成
+  （PRD §3.3），本链路不触碰 Provider 与执行服务、无 markdown 产物语义，
+  日志与 request_summary 只落计数与标识、不落字段值。
 """
 
 import base64
@@ -79,6 +88,7 @@ from src.api.tasks.schema.field_draft import (
     FieldDraftResultData,
 )
 from src.api.tasks.schema.generation import GenerationArtifactMeta
+from src.api.tasks.schema.resume import ResumeTriggerData
 from src.api.tasks.schema.task_io import TASK_TYPE_FORM_FILL, TASK_TYPE_GENERATE
 from src.api.tasks.service.generation_execution import (
     GenerationEventBus,
@@ -140,6 +150,20 @@ FIELD_DRAFT_IN_PROGRESS_MESSAGE = "另一字段的草稿正在生成，请等待
 FIELD_DRAFT_STREAM_FINAL_MISSING_MESSAGE = "草稿流式输出缺少有效的终态结果"
 FIELD_DRAFT_OUTPUT_INVALID_MESSAGE = "草稿结果为空或与请求字段不一致"
 
+# 人工审核提交（resume）链路的对外固定脱敏文案（阶段 7 步骤 3；错误码零新增
+# ——全部复用既有 TASK_INVALID_STATE / INVALID_REQUEST / FORBIDDEN /
+# TASK_NOT_FOUND，契约测试断言的稳定值，不含字段值、来源正文与提示词）
+RESUME_FOR_GENERATE_MESSAGE = "确认提交只服务填表任务（task_type=form_fill）"
+RESUME_STATE_MESSAGE = "确认提交要求任务处于分析完成或已确认状态"
+RESUME_VERSION_MISMATCH_MESSAGE = "分析版本与任务当前版本不一致，请刷新后重试"
+RESUME_FIELDS_MISMATCH_MESSAGE = "提交的字段集合与分析决策不一致，请刷新审核数据后重试"
+
+# resume 检查点的 workflow_state 冻结值（阶段 7 步骤 3）：该行是
+# ``workflow_checkpoint.user_input_json`` 列的首个写入方（fields 裸列表 +
+# output 产物事实）。与 graph.py 的 CHECKPOINT_ANALYZED 同口径以字面量 +
+# 注释锚定（graph 只读复用本模块的协议与常量，反向 import 会成环）。
+RESUME_CHECKPOINT_STATE = "resumed"
+
 
 # ============================================================================
 # 状态机：纯函数转移表（阶段 5 步骤 4 冻结子集；阶段 6 步骤 4 扩展填表分支）
@@ -173,11 +197,14 @@ TASK_STATUSES: frozenset[str] = frozenset(
 # - 生成主链：created → files_received → generating → completed/failed（容量复核
 #   已按产品决策移除，2026-09：上传完成即允许直接生成）；
 # - 填表分支（阶段 6 步骤 4）：files_received → analyzing → analyzed|failed，
-#   analyzed 为非终态暂停点（仅允许取消；阶段 7 resume 的出口届时再建边）；
+#   analyzed 为非终态暂停点；阶段 7 步骤 3 建立唯一前进边 analyzed → completed
+#   （经人工审核 resume 收口——写入在客户端完成，服务端只收口），既有取消边
+#   保持不变；
 # - files_received → files_received：允许整批重传（客户端调整材料后重试的
 #   自环边）；
-# - completed 为纯终态（取消/任何前进均拒绝）；failed 仅允许取消（重跑经创建
-#   端点的"指纹变化 → 新 Analysis Version"路径，不走状态机回退）；
+# - completed 为纯终态（取消/任何前进均拒绝；resume 的 completed 再确认是
+#   幂等/追加检查点语义，不经转移表）；failed 仅允许取消（重跑经创建端点的
+#   "指纹变化 → 新 Analysis Version"路径，不走状态机回退）；
 # - cancelled 终态：重复取消幂等成功（不经转移表，由 ensure_cancel_transition 处理）。
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_CREATED: frozenset({STATUS_FILES_RECEIVED, STATUS_CANCELLED}),
@@ -186,7 +213,7 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     ),
     STATUS_GENERATING: frozenset({STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED}),
     STATUS_ANALYZING: frozenset({STATUS_ANALYZED, STATUS_FAILED, STATUS_CANCELLED}),
-    STATUS_ANALYZED: frozenset({STATUS_CANCELLED}),
+    STATUS_ANALYZED: frozenset({STATUS_CANCELLED, STATUS_COMPLETED}),
     STATUS_COMPLETED: frozenset(),
     STATUS_FAILED: frozenset({STATUS_CANCELLED}),
     STATUS_CANCELLED: frozenset(),
@@ -1888,6 +1915,151 @@ class TaskService:
         self._file_store.remove(task_id)
         return {"task_id": task.id, "status": STATUS_CANCELLED}
 
+    # ---- 人工审核提交收口（resume，阶段 7 步骤 3） ---------------------------
+
+    def resume_task(
+        self,
+        user_id: str,
+        task_id: str,
+        *,
+        payload: ResumeTriggerData,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """提交人工审核结果并收口任务：守卫链 → resumed 检查点 → completed。
+
+        守卫链（任一失败零写入，任务保持原状）：
+        - 归属守卫：不存在 404 / 他人任务 403（_owned_task 同口径）；
+        - 类型守卫：仅服务 form_fill（generate → 409）；
+        - 状态守卫：analyzed（首次确认）或 completed（重开审核再确认），其余 409；
+        - 版本守卫：payload.analysis_version 必须等于任务当前 Analysis Version（409）；
+        - 字段集合复核：对该版本最近 analyzed 检查点决策逐 field_id 比对——集合
+          必须完全一致（缺一/多一/决策为空均 400，reason=fields_mismatch），
+          白名单事实源在服务端，不信任客户端自述。
+
+        通过后写 resumed 检查点（``user_input_json`` 列的首个写入方：fields
+        裸列表 + output 产物事实；不含来源正文、提示词与完整决策快照），再经
+        状态机唯一新增边 analyzed → completed 收口。
+
+        幂等与再确认（阶段 7 契约点 2）：
+        - completed 且该版本最近检查点为 resumed 且存储的 user_input_json 与
+          本次载荷等价（fields 按 field_id 排序的规范化形态比对，字段重排视为
+          等价）→ 直接返回同一 200，不写新检查点；
+        - completed 但载荷不同（重开审核改值再确认）→ append 新 resumed 检查点
+          （version = 该（任务，分析版本）既有最大序号 + 1），仍 200。
+
+        本链路不触碰 Provider 与执行服务（Excel 写入在客户端完成，服务端只
+        收口与留痕）：无 markdown 产物语义、不发布任何总线事件，日志与
+        request_summary 只落标识与计数、不落字段值（负向断言约束）。
+        """
+        task = self._owned_task(task_id, user_id)
+        if task.task_type != TASK_TYPE_FORM_FILL:
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                RESUME_FOR_GENERATE_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={"current_status": task.status, "task_type": task.task_type},
+            )
+        if task.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                RESUME_STATE_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "current_status": task.status,
+                    "reason": "resume_requires_analyzed_or_completed",
+                },
+            )
+        if payload.analysis_version != task.analysis_version:
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                RESUME_VERSION_MISMATCH_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "reason": "analysis_version_mismatch",
+                    "current_analysis_version": task.analysis_version,
+                    "payload_analysis_version": payload.analysis_version,
+                },
+            )
+
+        # 字段集合复核：决策事实源是该版本最近 analyzed 检查点（_load_analysis_
+        # result 对快照缺失/损坏如实降级为 None——此时决策集合为空，任何非空
+        # 载荷都判 fields_mismatch；analyzed 行与检查点由工作流先行落库保证，
+        # 该分支只防御漂移，不 500）
+        result = self._load_analysis_result(task)
+        decision_ids = {field.field_id for field in result.fields} if result is not None else set()
+        if {field.field_id for field in payload.fields} != decision_ids:
+            raise EasyFillError(
+                CODE_INVALID_REQUEST,
+                RESUME_FIELDS_MISMATCH_MESSAGE,
+                status_code=400,
+                retryable=False,
+                details={"reason": "fields_mismatch"},
+            )
+
+        # 规范化存储形态：fields 按 field_id 排序（客户端重试时的字段重排视为
+        # 等价载荷），条目只留 field_id/action/final_value/user_modified 四键 +
+        # output 产物事实（审计锚点：文件名 + 内容 Hash）——载荷最小化原则，
+        # 来源正文/提示词/完整决策快照禁入 user_input_json
+        user_input: dict[str, Any] = {
+            "fields": [
+                {
+                    "field_id": field.field_id,
+                    "action": field.action,
+                    "final_value": field.final_value,
+                    "user_modified": field.user_modified,
+                }
+                for field in sorted(payload.fields, key=lambda item: item.field_id)
+            ],
+            "output": {
+                "file_name": payload.output.file_name,
+                "content_hash": payload.output.content_hash,
+            },
+        }
+
+        checkpoints = self._checkpoints.list_by_task_version(task.id, task.analysis_version)
+        # 幂等短路：completed + 该版本最近检查点即本次等价确认 → 同一 200 零写入
+        # （仓储按 version 升序返回，末位即最近检查点）
+        if task.status == STATUS_COMPLETED and checkpoints:
+            latest = checkpoints[-1]
+            if (
+                latest.workflow_state == RESUME_CHECKPOINT_STATE
+                and latest.user_input_json == user_input
+            ):
+                return _resume_accepted_payload(task)
+
+        # 检查点先行落库（version = 既有最大序号 + 1，仓储 save 纯插入语义）：
+        # 并发同 (task, analysis_version, version) 的重复保存由唯一约束拒绝
+        # （IntegrityError 如实上抛，客户端重试即命中上方幂等短路），不做覆盖
+        next_version = max((row.version for row in checkpoints), default=0) + 1
+        self._checkpoints.save(
+            remote_task_id=task.id,
+            analysis_version=task.analysis_version,
+            version=next_version,
+            workflow_state=RESUME_CHECKPOINT_STATE,
+            user_input_json=user_input,
+            # 请求摘要只落标识（request_id），字段值禁入（纯度负向断言约束）
+            request_summary_json={"request_id": request_id},
+        )
+        # 日志只落标识与计数：任务/版本/字段数/检查点序号，不落任何字段值
+        _logger.info(
+            "resume 收口完成：task=%s analysis_version=%s fields=%d checkpoint_version=%d",
+            task.id,
+            task.analysis_version,
+            len(payload.fields),
+            next_version,
+        )
+
+        # 状态收口：首次确认经状态机唯一新增边 analyzed → completed（显式过
+        # 转移表守卫，防转移表未来变更悄悄放过非法方向）；completed 再确认
+        # 已是终态，幂等/追加语义不经转移表（终态封闭，不重复写状态行）
+        if task.status == STATUS_ANALYZED:
+            ensure_transition(task.status, STATUS_COMPLETED)
+            self._tasks.update_status(task.id, status=STATUS_COMPLETED, error_code=None)
+        return _resume_accepted_payload(task)
+
     # ---- 内部工具 -----------------------------------------------------------
 
     def _load_analysis_result(self, task: RemoteTask) -> AnalysisResultData | None:
@@ -2042,6 +2214,20 @@ def _field_draft_accepted_payload(
         "field_id": field_id,
         "request_id": request_id,
         "stream_path": f"/api/tasks/{task.id}/events",
+    }
+
+
+def _resume_accepted_payload(task: RemoteTask) -> dict[str, Any]:
+    """POST /api/tasks/{id}/resume 成功载荷（ResumeAcceptedData 同构，200）。
+
+    status 固定为 completed（收口语义）；analysis_version 取任务行当前值
+    （守卫已保证与本次载荷一致）。首次确认、幂等重发与 completed 再确认
+    共用本构造，保证重复 resume 返回的 200 完全一致。
+    """
+    return {
+        "task_id": task.id,
+        "status": STATUS_COMPLETED,
+        "analysis_version": task.analysis_version,
     }
 
 

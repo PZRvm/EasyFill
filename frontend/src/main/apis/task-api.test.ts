@@ -6,6 +6,7 @@ import { createEasyFillError } from '@shared/errors'
 import {
   createTaskApi,
   mapRemoteTaskError,
+  type ResumeTaskRequest,
   type TriggerAnalysisRequest,
   type TriggerFieldDraftRequest
 } from './task-api'
@@ -1033,5 +1034,156 @@ describe('task-api field-draft 失败信封错误码映射（既有行覆盖确�
     }
     const outputInvalid = createEasyFillError('PROVIDER_INVALID_OUTPUT', '模型输出未过校验', true)
     expect(mapRemoteTaskError(outputInvalid)).toEqual(outputInvalid)
+  })
+})
+
+// ===== 阶段 7 人工审核收口（resumeTask 200 同步受理） ==========================
+// 断言口径：请求体 snake_case 冻结键形（fields 最小字段集——不上送 sources/prompt/
+// label 等展示事实、final_value 缺省整体省略、output 产物事实上送）、200 载荷经
+// 冻结 schema 映射为 camelCase、409/400 失败信封直传（登记口径见 task-api 注释区）。
+// 既有用例零改动（仅追加）。
+
+describe('task-api resumeTask（阶段 7 人工审核确认 200 收口）', () => {
+  /** 覆盖四值动作枚举的标准上送输入（无终值/带终值/人工修改/留空各一）。 */
+  const RESUME_REQUEST: ResumeTaskRequest = {
+    analysisVersion: 3,
+    fields: [
+      { fieldId: 'f-name', action: 'accept', userModified: false },
+      {
+        fieldId: 'f-phone',
+        action: 'select_candidate',
+        finalValue: '13800000000',
+        userModified: false
+      },
+      {
+        fieldId: 'f-mail',
+        action: 'manual_input',
+        finalValue: 'zhang@example.com',
+        userModified: true
+      },
+      { fieldId: 'f-remark', action: 'keep_empty', userModified: false }
+    ],
+    output: { fileName: '申请表_已填写.xlsx', contentHash: HASH_64 }
+  }
+
+  it('POST /api/tasks/{id}/resume，请求体按 snake_case 冻结键形组装（fields 最小字段集 + output 事实），200 载荷映射为 camelCase', async () => {
+    const { client, request } = stubClient([
+      { task_id: 'remote-uuid-1', status: 'completed', analysis_version: 3 }
+    ])
+    const api = createTaskApi({ client })
+
+    const accepted = await api.resumeTask('task-1', RESUME_REQUEST)
+
+    const [path, init] = request.mock.calls[0] as unknown as [
+      string,
+      { method?: string; body?: string }
+    ]
+    expect(path).toBe('/api/tasks/task-1/resume')
+    expect(init.method).toBe('POST')
+    const body = JSON.parse(init.body as string) as Record<string, unknown>
+    // 冻结请求体：analysis_version 顶层复核键 + fields 最小字段集（final_value 缺省
+    // 整体省略，keep_empty 不发空串）+ output 产物事实（文件名 + 内容指纹）。
+    expect(body).toEqual({
+      analysis_version: 3,
+      fields: [
+        { field_id: 'f-name', action: 'accept', user_modified: false },
+        {
+          field_id: 'f-phone',
+          action: 'select_candidate',
+          final_value: '13800000000',
+          user_modified: false
+        },
+        {
+          field_id: 'f-mail',
+          action: 'manual_input',
+          final_value: 'zhang@example.com',
+          user_modified: true
+        },
+        { field_id: 'f-remark', action: 'keep_empty', user_modified: false }
+      ],
+      output: { file_name: '申请表_已填写.xlsx', content_hash: HASH_64 }
+    })
+    // 载荷最小化负向断言：不上送展示事实与来源/提示词（服务端从 analyzed 检查点自取）。
+    expect(body).not.toHaveProperty('prompt')
+    for (const field of body.fields as Record<string, unknown>[]) {
+      expect(field).not.toHaveProperty('sources')
+      expect(field).not.toHaveProperty('prompt')
+      expect(field).not.toHaveProperty('label')
+      expect(field).not.toHaveProperty('candidates')
+    }
+    // 200 收口载荷：status 冻结字面量 completed，三键映射为 camelCase。
+    expect(accepted).toEqual({
+      taskId: 'remote-uuid-1',
+      status: 'completed',
+      analysisVersion: 3
+    })
+  })
+
+  it('200 载荷违背冻结契约（status 非 completed / 缺 analysis_version）：Zod 校验拒绝，不产出半映射结果', async () => {
+    const wrongStatus = { task_id: 'remote-uuid-1', status: 'generating', analysis_version: 3 }
+    const missingVersion = { task_id: 'remote-uuid-1', status: 'completed' }
+    for (const payload of [wrongStatus, missingVersion]) {
+      const { client } = stubClient([payload])
+      await expect(
+        createTaskApi({ client }).resumeTask('task-1', RESUME_REQUEST)
+      ).rejects.toBeInstanceOf(Error)
+    }
+  })
+
+  it('失败信封：409 TASK_INVALID_STATE（版本不一致）原样穿透，服务端 message 与 details 保留（页面直接展示）', async () => {
+    const request = vi.fn().mockRejectedValue(
+      createEasyFillError('TASK_INVALID_STATE', '分析版本不一致，请重新进入审核', false, {
+        current_version: 2
+      })
+    )
+    await expect(
+      createTaskApi({ client: { request } as unknown as BackendClient }).resumeTask(
+        'task-1',
+        RESUME_REQUEST
+      )
+    ).rejects.toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      retryable: false,
+      message: '分析版本不一致，请重新进入审核',
+      details: { current_version: 2 }
+    })
+  })
+
+  it('失败信封：400 INVALID_REQUEST（fields_mismatch）原样穿透（直传口径，无映射行）', async () => {
+    const request = vi.fn().mockRejectedValue(
+      createEasyFillError('INVALID_REQUEST', '上送字段与分析检查点不一致', false, {
+        reason: 'fields_mismatch'
+      })
+    )
+    await expect(
+      createTaskApi({ client: { request } as unknown as BackendClient }).resumeTask(
+        'task-1',
+        RESUME_REQUEST
+      )
+    ).rejects.toMatchObject({
+      code: 'INVALID_REQUEST',
+      retryable: false,
+      message: '上送字段与分析检查点不一致',
+      details: { reason: 'fields_mismatch' }
+    })
+  })
+
+  it('任务 ID 含路径注入字符：在发起请求前即被拒绝（与既有方法同一守卫）', async () => {
+    const { client, request } = stubClient()
+    await expect(
+      createTaskApi({ client }).resumeTask('../resume', RESUME_REQUEST)
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT', retryable: false })
+    expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('task-api 阶段 7 resume 失败信封错误码映射（直传口径确认）', () => {
+  it('409 TASK_INVALID_STATE / 400 INVALID_REQUEST（fields_mismatch）：未命中映射表，原码与 details 直传', () => {
+    const stateError = createEasyFillError('TASK_INVALID_STATE', '任务状态不允许恢复', false)
+    expect(mapRemoteTaskError(stateError)).toEqual(stateError)
+    const mismatch = createEasyFillError('INVALID_REQUEST', '字段集合不一致', false, {
+      reason: 'fields_mismatch'
+    })
+    expect(mapRemoteTaskError(mismatch)).toEqual(mismatch)
   })
 })

@@ -1,4 +1,4 @@
-"""tasks 模块路由层：任务创建、文件上传、生成/分析触发、SSE 事件流、状态与取消。
+"""tasks 模块路由层：任务创建、文件上传、生成/分析触发、人工审核提交收口、SSE 事件流、状态与取消。
 
 分层约束（backend-structure §4）：router 只做路由、载荷/鉴权守卫与请求态
 解析（数据库 DSN、Provider 快照、request_id、GenerationRunner/
@@ -25,6 +25,7 @@ from src.api.auth.service import session_factory_for
 from src.api.tasks.schema.analysis import AnalysisAcceptedData, AnalyzeTriggerData
 from src.api.tasks.schema.field_draft import FieldDraftAcceptedData, FieldDraftRequest
 from src.api.tasks.schema.generation import GenerateTriggerData, GenerationAcceptedData
+from src.api.tasks.schema.resume import ResumeAcceptedData, ResumeTriggerData
 from src.api.tasks.schema.task_io import (
     FilesUploadedData,
     TaskCancelledData,
@@ -275,6 +276,27 @@ def cancel_task(task_id: str):
     """取消任务：任意状态可取消（completed → 409；cancelled 幂等）。"""
     payload = _build_task_service().cancel_task(g.user_id, task_id)
     TaskCancelledData.model_validate(payload)
+    return _json_ok(payload)
+
+
+@tasks_blueprint.post("/tasks/<task_id>/resume")
+@require_auth
+def resume_task(task_id: str):
+    """提交人工审核结果并收口任务（阶段 7 步骤 3）：analyzed|completed → completed。
+
+    请求体经 ResumeTriggerData 复核（extra=forbid、DEC-005 上限、field_id
+    唯一）；归属（404/403）/类型/状态/版本守卫与字段集合复核在 service 层
+    执行——版本与字段集合一律对该版本 analyzed 检查点复核，不信任客户端
+    自述。请求体携带字段最终值，pydantic 校验失败沿用固定脱敏文案
+    （INVALID_TASK_REQUEST_MESSAGE），不回显任何提交值。成功 200 +
+    ResumeAcceptedData；幂等口径：重复相同 resume → 同一 200 零写入，
+    completed 携新输入再确认 → append 新 resumed 检查点仍 200。
+    """
+    data = _parse_json_body(ResumeTriggerData)
+    payload = _build_task_service().resume_task(
+        g.user_id, task_id, payload=data, request_id=g.request_id
+    )
+    ResumeAcceptedData.model_validate(payload)
     return _json_ok(payload)
 
 

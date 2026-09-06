@@ -1,8 +1,9 @@
-import { Files, PencilLine } from 'lucide-react'
+import { EyeOff, Files, PencilLine } from 'lucide-react'
 import styled from 'styled-components'
 import type { FieldDecision, FillTaskState, SourceReference } from '@shared/contracts/task'
 import { EmptyState } from '../../../components/EmptyState/EmptyState'
 import { StatusBadge } from '../../../components/StatusBadge/StatusBadge'
+import { isSensitiveField } from '../sensitive-fields'
 import { getDecisionSources } from '../source-references'
 
 export type ReviewFilter = 'all' | 'confirmed' | 'inferred' | 'conflict' | 'missing' | 'overwrite'
@@ -117,6 +118,21 @@ const Wrapper = styled.div`
     color: ${({ theme }) => theme.colors.text.danger};
   }
 
+  /* 敏感字段徽标【PRD §5.7】：仅提示不打码不阻断，保守关键词命中即展示 */
+  .task-review__sensitive {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 ${({ theme }) => theme.spacing.xs};
+    color: ${({ theme }) => theme.colors.text.warning};
+    border: 1px solid ${({ theme }) => theme.colors.text.warning};
+    border-radius: ${({ theme }) => theme.radii.sm};
+    background: ${({ theme }) => theme.colors.statusSurface.inferred};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+    line-height: ${({ theme }) => theme.typography.lineHeightDefault};
+    white-space: nowrap;
+  }
+
   .task-review__target-cell {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
@@ -210,7 +226,11 @@ export function ReviewFieldTable({
   onFilterChange,
   onOpenSources
 }: ReviewFieldTableProps): React.JSX.Element {
-  const filteredFields = task.decisions.filter((field) => matchesFilter(task, field, filter))
+  // 敏感字段恒显（PRD §5.7「始终可见」）：命中保守关键词的字段不参与任何筛选隐藏，
+  // 即使不匹配当前筛选也保留行，保证用户在任何筛选视图下都能看到敏感字段徽标。
+  const filteredFields = task.decisions.filter(
+    (field) => isSensitiveField(field.label) || matchesFilter(task, field, filter)
+  )
 
   return (
     <Wrapper as="section" aria-label="字段审核表">
@@ -264,6 +284,12 @@ export function ReviewFieldTable({
                       {field.required ? (
                         <span className="task-review__required" aria-label="必填">
                           *
+                        </span>
+                      ) : null}
+                      {isSensitiveField(field.label) ? (
+                        <span className="task-review__sensitive">
+                          <EyeOff size={12} strokeWidth={2} aria-hidden="true" />
+                          敏感字段
                         </span>
                       ) : null}
                     </div>

@@ -1,0 +1,335 @@
+"""resumed 检查点纯度单元测试（阶段 7 步骤 3：user_input_json 首个写入方）。
+
+不依赖 Flask 应用上下文：service 依赖显式注入（每用例独立 MySQL schema 的
+会话工厂），analyzed 前置经仓储直接落种子行（任务行 + 该版本 analyzed 决策
+检查点），对 TaskService.resume_task 做黑盒驱动后从真实落库视角断言：
+
+- 形状与版本：resumed 检查点 version = 该（任务，分析版本）既有最大序号 +1，
+  user_input_json 只含 fields 裸列表 + output 事实两键；
+- 纯度（负向断言，对齐分析检查点测试口径）：user_input_json / 日志 /
+  request_summary / remote_task 全列都不含字段值、来源正文、提示词与
+  markdown 产物语义；
+- 幂等与再确认：同载荷重发零写入；改值再确认 append 新行（version+1）；
+  字段重排视为等价载荷（规范化比对）。
+"""
+
+import json
+import logging
+from collections.abc import Iterator
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from src.api.tasks.schema.resume import ResumeTriggerData
+from src.api.tasks.service.task_service import RESUME_CHECKPOINT_STATE, TaskService
+from src.persistence.db import create_database_engine, create_session_factory
+from src.persistence.models import ModelBase, RemoteTask
+from src.persistence.repositories import (
+    RemoteTaskRepository,
+    UserAccountRepository,
+    WorkflowCheckpointRepository,
+)
+
+# 固定测试输入（非任何真实数据）
+CLIENT_TASK_ID = "client-task-resume-0001"
+FILE_SET_HASH = "9" * 64
+REQUEST_ID = "req-resume-0001"
+
+# 种子决策快照（合法 AnalysisFieldDecision 裸列表形态：fields 列表直落 JSON 列）
+SEED_CHECKPOINT_VERSION = 3
+SEED_DECISIONS = [
+    {
+        "field_id": "field_name",
+        "label": "姓名",
+        "required": True,
+        "status": "Confirmed",
+        "proposed_value": "模型建议值",
+        "user_modified": False,
+        "requires_review": False,
+    },
+    {
+        "field_id": "field_phone",
+        "label": "联系电话",
+        "required": True,
+        "status": "Missing",
+        "user_modified": False,
+        "requires_review": True,
+    },
+]
+
+# resume 载荷夹具（用户改写值作为纯度扫描的哨兵字符串）
+FINAL_VALUE_NAME = "李四（用户改写哨兵值）"
+OUTPUT_FILE_NAME = "汇总表_已填写.xlsx"
+OUTPUT_CONTENT_HASH = "12" * 32
+# 纯度负向断言的禁入哨兵：来源正文 / 提示词 / markdown 语义
+SOURCE_TEXT_SENTINEL = "来源材料正文哨兵"
+PROMPT_SENTINEL = "任务提示词哨兵"
+MARKDOWN_SENTINEL = "# 生成结果"
+
+# 纯度扫描面：user_input_json 条目允许的键（载荷最小化白名单）
+_ALLOWED_FIELD_KEYS = {"field_id", "action", "final_value", "user_modified"}
+
+
+@pytest.fixture
+def session_factory(mysql_schema: str) -> Iterator[sessionmaker[Session]]:
+    """每用例独立 MySQL schema（create_all 建全部 MVP 表），用例结束释放连接池。"""
+    engine = create_database_engine(mysql_schema)
+    ModelBase.metadata.create_all(engine)
+    factory = create_session_factory(engine)
+    yield factory
+    engine.dispose()
+
+
+@pytest.fixture
+def service(session_factory: sessionmaker[Session]) -> TaskService:
+    """被测服务：resume 不触碰执行服务/Provider，仅需会话工厂。"""
+    return TaskService(session_factory)
+
+
+@pytest.fixture
+def analyzed_seed(session_factory: sessionmaker[Session]) -> tuple[str, str]:
+    """analyzed 前置种子：用户 + form_fill 任务行（status=analyzed）+ 该版本
+    analyzed 决策检查点（version=3，用于验证 resumed 行按 max+1 递增）。
+
+    返回 (user_id, task_id)。
+    """
+    user_id = (
+        UserAccountRepository(session_factory)
+        .create(login_name="resume-alice", password_hash="hashed")
+        .id
+    )
+    tasks = RemoteTaskRepository(session_factory)
+    task = tasks.create(
+        user_id=user_id,
+        client_task_id=CLIENT_TASK_ID,
+        provider_id="mock",
+        model_id="mock-model",
+        adapter_version="adapter-v1",
+        capability_version="capability-v1",
+        file_set_hash=FILE_SET_HASH,
+        task_type="form_fill",
+        prompt_hash=None,
+    )
+    tasks.update_status(task.id, status="analyzed")
+    WorkflowCheckpointRepository(session_factory).save(
+        remote_task_id=task.id,
+        analysis_version=task.analysis_version,
+        version=SEED_CHECKPOINT_VERSION,
+        workflow_state="analyzed",
+        field_decisions_json=list(SEED_DECISIONS),
+    )
+    return user_id, task.id
+
+
+def _payload(fields: list[dict] | None = None, **overrides) -> ResumeTriggerData:
+    """组装合法 resume 载荷（field_id 集合与种子决策完全一致）。"""
+    if fields is None:
+        fields = [
+            {
+                "field_id": "field_name",
+                "action": "manual_input",
+                "final_value": FINAL_VALUE_NAME,
+                "user_modified": True,
+            },
+            {"field_id": "field_phone", "action": "keep_empty", "user_modified": False},
+        ]
+    body = {
+        "analysis_version": 1,
+        "fields": fields,
+        "output": {"file_name": OUTPUT_FILE_NAME, "content_hash": OUTPUT_CONTENT_HASH},
+    }
+    body.update(overrides)
+    return ResumeTriggerData.model_validate(body)
+
+
+def _resume(service: TaskService, user_id: str, task_id: str, payload: ResumeTriggerData):
+    return service.resume_task(user_id, task_id, payload=payload, request_id=REQUEST_ID)
+
+
+def _checkpoints(factory: sessionmaker[Session], task_id: str):
+    return WorkflowCheckpointRepository(factory).list_by_task_version(task_id, 1)
+
+
+def _row_views(rows) -> list[tuple]:
+    """检查点行的可比较视图（ORM 对象无值相等，按载荷列取元组）。"""
+    return [
+        (
+            row.version,
+            row.workflow_state,
+            row.field_decisions_json,
+            row.user_input_json,
+            row.provider_binding_json,
+            row.request_summary_json,
+        )
+        for row in rows
+    ]
+
+
+def _dump_remote_tasks(factory: sessionmaker[Session]) -> str:
+    """remote_task 全部行的全列序列化（负向断言的扫描面）。"""
+    with factory() as session:
+        rows = session.scalars(select(RemoteTask)).all()
+        payload = [
+            {column: getattr(row, column) for column in row.__table__.columns.keys()}
+            for row in rows
+        ]
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+class TestResumedCheckpointShape:
+    def test_shape_version_and_task_row_effects(self, service, session_factory, analyzed_seed):
+        """resumed 检查点形状与任务收口：version=max+1、user_input_json 白名单键、
+        任务行 completed 且 error_code 清空、返回 ResumeAcceptedData 同构载荷。"""
+        user_id, task_id = analyzed_seed
+        result = _resume(service, user_id, task_id, _payload())
+
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+
+        rows = _checkpoints(session_factory, task_id)
+        assert [row.workflow_state for row in rows] == ["analyzed", "resumed"]
+        resumed = rows[-1]
+        # version 按该（任务，分析版本）既有最大序号 +1（种子 3 → resumed 4）
+        assert resumed.version == SEED_CHECKPOINT_VERSION + 1
+        assert resumed.analysis_version == 1
+        # resumed 行不复制决策快照/Binding（只留用户输入事实）
+        assert resumed.field_decisions_json is None
+        assert resumed.provider_binding_json is None
+
+        with session_factory() as session:
+            task = session.get(RemoteTask, task_id)
+            assert task.status == "completed"
+            assert task.error_code is None
+
+    def test_user_input_json_purity(self, service, session_factory, analyzed_seed):
+        """user_input_json 内容纯度：只含 fields 裸列表 + output 事实，条目键
+        白名单受限；来源正文/提示词/决策快照键/markdown 语义一律禁入。"""
+        user_id, task_id = analyzed_seed
+        _resume(service, user_id, task_id, _payload())
+
+        resumed = _checkpoints(session_factory, task_id)[-1]
+        user_input = resumed.user_input_json
+        assert set(user_input.keys()) == {"fields", "output"}
+
+        fields = user_input["fields"]
+        assert len(fields) == 2
+        # fields 按 field_id 排序的规范化形态（幂等比对口径）
+        assert [field["field_id"] for field in fields] == ["field_name", "field_phone"]
+        for field in fields:
+            assert set(field.keys()) <= _ALLOWED_FIELD_KEYS
+        assert fields[0]["final_value"] == FINAL_VALUE_NAME
+        assert fields[1]["final_value"] is None  # keep_empty 的空值如实为 null
+
+        assert user_input["output"] == {
+            "file_name": OUTPUT_FILE_NAME,
+            "content_hash": OUTPUT_CONTENT_HASH,
+        }
+
+        # 负向断言：载荷最小化——决策快照键/来源正文/提示词/markdown 禁入
+        dump = json.dumps(user_input, ensure_ascii=False)
+        for forbidden in (
+            SOURCE_TEXT_SENTINEL,
+            PROMPT_SENTINEL,
+            MARKDOWN_SENTINEL,
+            "proposed_value",
+            "candidates",
+            "requires_review",
+            "label",
+            "sources",
+            "markdown",
+        ):
+            assert forbidden not in dump
+
+
+class TestResumedCheckpointObservability:
+    def test_request_summary_and_log_purity(self, service, session_factory, analyzed_seed, caplog):
+        """request_summary 与日志不落字段值：摘要只含 request_id，日志行只含
+        标识与计数（字段数以数字出现，值不出现）。"""
+        user_id, task_id = analyzed_seed
+        with caplog.at_level(logging.INFO, logger="src.api.tasks.service.task_service"):
+            _resume(service, user_id, task_id, _payload())
+
+        resumed = _checkpoints(session_factory, task_id)[-1]
+        # 请求摘要白名单：只落 request_id，不落字段值/输出事实之外的任何内容
+        assert set(resumed.request_summary_json.keys()) == {"request_id"}
+        assert resumed.request_summary_json["request_id"] == REQUEST_ID
+
+        # 收口日志存在且只含标识与计数（回归防线：未来有人在日志里加字段值即失败）
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("resume 收口完成" in message for message in messages)
+        for message in messages:
+            assert FINAL_VALUE_NAME not in message
+            assert OUTPUT_FILE_NAME not in message
+            assert SOURCE_TEXT_SENTINEL not in message
+            assert PROMPT_SENTINEL not in message
+
+        # remote_task 全列扫描：字段值与哨兵不入任务行
+        tasks_dump = _dump_remote_tasks(session_factory)
+        for sentinel in (
+            FINAL_VALUE_NAME,
+            SOURCE_TEXT_SENTINEL,
+            PROMPT_SENTINEL,
+            MARKDOWN_SENTINEL,
+        ):
+            assert sentinel not in tasks_dump
+
+
+class TestResumedCheckpointIdempotency:
+    def test_repeat_same_payload_writes_no_new_row(self, service, session_factory, analyzed_seed):
+        """幂等：completed + 最近 resumed 检查点与载荷等价 → 同一返回零写入。"""
+        user_id, task_id = analyzed_seed
+        first = _resume(service, user_id, task_id, _payload())
+        rows_after_first = _checkpoints(session_factory, task_id)
+        assert len(rows_after_first) == 2
+
+        second = _resume(service, user_id, task_id, _payload())
+        assert second == first
+        assert _row_views(_checkpoints(session_factory, task_id)) == _row_views(rows_after_first)
+
+    def test_reconfirm_with_new_input_appends_row(self, service, session_factory, analyzed_seed):
+        """再确认：completed 携新输入（改值 + 新输出事实）→ append 新 resumed
+        行（version 再 +1），任务保持 completed。"""
+        user_id, task_id = analyzed_seed
+        assert _resume(service, user_id, task_id, _payload())["status"] == "completed"
+
+        reconfirm = _payload(
+            fields=[
+                {
+                    "field_id": "field_name",
+                    "action": "manual_input",
+                    "final_value": "重开审核后的新值",
+                    "user_modified": True,
+                },
+                {"field_id": "field_phone", "action": "keep_empty", "user_modified": False},
+            ],
+            output={"file_name": "汇总表_已填写_v2.xlsx", "content_hash": "34" * 32},
+        )
+        result = _resume(service, user_id, task_id, reconfirm)
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+
+        rows = _checkpoints(session_factory, task_id)
+        resumed = [row for row in rows if row.workflow_state == RESUME_CHECKPOINT_STATE]
+        assert len(resumed) == 2
+        assert resumed[0].version == SEED_CHECKPOINT_VERSION + 1
+        assert resumed[1].version == SEED_CHECKPOINT_VERSION + 2
+        assert resumed[1].user_input_json["output"]["file_name"] == "汇总表_已填写_v2.xlsx"
+
+    def test_reordered_fields_treated_equivalent(self, service, session_factory, analyzed_seed):
+        """等价口径：字段顺序重排的同载荷 resume 视为等价 → 幂等零写入。"""
+        user_id, task_id = analyzed_seed
+        _resume(service, user_id, task_id, _payload())
+        rows_after_first = _checkpoints(session_factory, task_id)
+
+        reordered = _payload(
+            fields=[
+                {"field_id": "field_phone", "action": "keep_empty", "user_modified": False},
+                {
+                    "field_id": "field_name",
+                    "action": "manual_input",
+                    "final_value": FINAL_VALUE_NAME,
+                    "user_modified": True,
+                },
+            ]
+        )
+        _resume(service, user_id, task_id, reordered)
+        assert _row_views(_checkpoints(session_factory, task_id)) == _row_views(rows_after_first)

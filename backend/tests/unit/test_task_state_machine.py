@@ -20,12 +20,13 @@ MAIN_CHAIN = (
     (svc.STATUS_GENERATING, svc.STATUS_FAILED),
 )
 
-# 填表分支（阶段 6 步骤 4）：files_received → analyzing → analyzed/failed，
-# analyzed 为非终态暂停点（阶段 7 resume 届时再建前进边）
+# 填表分支（阶段 6 步骤 4 + 阶段 7 步骤 3）：files_received → analyzing →
+# analyzed/failed，analyzed 经 resume 收口 completed（阶段 7 唯一新增前进边）
 FORM_FILL_CHAIN = (
     (svc.STATUS_FILES_RECEIVED, svc.STATUS_ANALYZING),
     (svc.STATUS_ANALYZING, svc.STATUS_ANALYZED),
     (svc.STATUS_ANALYZING, svc.STATUS_FAILED),
+    (svc.STATUS_ANALYZED, svc.STATUS_COMPLETED),
 )
 
 # 显式允许的旁路迁移：各操作态可取消 + 材料调整重传（自环）
@@ -60,7 +61,7 @@ class TestTransitionTableFrozen:
             svc.STATUS_ANALYZING: frozenset(
                 {svc.STATUS_ANALYZED, svc.STATUS_FAILED, svc.STATUS_CANCELLED}
             ),
-            svc.STATUS_ANALYZED: frozenset({svc.STATUS_CANCELLED}),
+            svc.STATUS_ANALYZED: frozenset({svc.STATUS_COMPLETED, svc.STATUS_CANCELLED}),
             svc.STATUS_COMPLETED: frozenset(),
             svc.STATUS_FAILED: frozenset({svc.STATUS_CANCELLED}),
             svc.STATUS_CANCELLED: frozenset(),
@@ -149,10 +150,13 @@ class TestCancelSemantics:
         assert svc.ensure_cancel_transition(current) == svc.STATUS_CANCELLED
 
     def test_analyzed_is_non_terminal_pause_point(self):
-        # analyzed 是非终态暂停点：仅允许取消，无任何前进边（阶段 7 resume
-        # 的出口届时再建边）；analyzing 重复受理（自环）同样非法——幂等语义
+        # analyzed 是非终态暂停点：唯一前进边是 resume 收口 completed（阶段 7
+        # 步骤 3 落地），取消照旧；analyzing 重复受理（自环）非法——幂等语义
         # 由 trigger 层的"执行器在跑"判定处理，不经状态机
-        assert svc.ALLOWED_TRANSITIONS[svc.STATUS_ANALYZED] == frozenset({svc.STATUS_CANCELLED})
+        assert svc.ALLOWED_TRANSITIONS[svc.STATUS_ANALYZED] == frozenset(
+            {svc.STATUS_COMPLETED, svc.STATUS_CANCELLED}
+        )
+        assert svc.can_transition(svc.STATUS_ANALYZED, svc.STATUS_COMPLETED) is True
         assert svc.can_transition(svc.STATUS_ANALYZED, svc.STATUS_ANALYZING) is False
         assert svc.can_transition(svc.STATUS_ANALYZING, svc.STATUS_ANALYZING) is False
 

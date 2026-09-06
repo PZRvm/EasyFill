@@ -13,8 +13,17 @@ import type {
   AnalysisSourceLocation,
   AnalysisSourceReference
 } from '@shared/contracts/generation-stream'
-import { fieldDecisionSchema, formSchemaSchema } from '@shared/contracts/task'
-import type { FieldDecision, SourceLocation, SourceReference } from '@shared/contracts/task'
+import {
+  fieldDecisionSchema,
+  formSchemaSchema,
+  resumeAcceptedDataSchema
+} from '@shared/contracts/task'
+import type {
+  FieldDecision,
+  ReviewDecisionInput,
+  SourceLocation,
+  SourceReference
+} from '@shared/contracts/task'
 import type { BackendClient } from '../services/backend-client/client'
 
 // 任务域客户端封装【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
@@ -42,6 +51,11 @@ import type { BackendClient } from '../services/backend-client/client'
 // 202 受理，multipart 重传来源材料 + 声明约束表单域），草稿正文经 streamPath
 // 指向的既有 events SSE 流以 delta/done 推送——订阅由 easyfill-service 的草稿泵
 // 经 BackendClient.openEventStream 完成（与 generate/analyze 同一分工）。
+//
+// 阶段 7 人工审核收口（2026-09-06）：新增 resumeTask（POST /resume，200 同步收口）：
+// 上送审核后字段终值的最小字段集与输出产物事实（文件名 + 内容指纹），服务端对
+// analyzed 检查点复核字段集合后置 completed。写入器与确认编排接线在
+// easyfill-service（步骤 6），本层只负责传输组装与 200 载荷契约映射。
 
 /** 远端任务类型（对齐 remote_task.task_type：填表 / 生成）。 */
 export type RemoteTaskType = 'form_fill' | 'generate'
@@ -183,6 +197,40 @@ export interface RemoteFieldDraftAccepted {
   streamPath: string
 }
 
+/** resume 上送的单字段终值事实（客户端字段名；发送时映射为服务端 snake_case 最小字段集）。 */
+export interface ResumeFieldSubmission {
+  fieldId: string
+  /** 审核动作四值枚举（由 reviewDecisionInputSchema 的 action 同源推导，双处不漂移）。 */
+  action: ReviewDecisionInput['action']
+  /** 字段终值（keep_empty 等无终值动作缺省；长度上限由 submitReview 侧契约收口）。 */
+  finalValue?: string
+  /** 用户是否人工修改过该字段（与 submitReview 落库的 user_modified 同口径回传）。 */
+  userModified: boolean
+}
+
+/** 输出产物事实（审计锚点）：客户端已写入的输出文件名与内容指纹，服务端只留痕不重写。 */
+export interface ResumeOutputFact {
+  fileName: string
+  contentHash: string
+}
+
+/** resume 请求体（taskId 走路径参数不入 body；多余键由服务端 extra=forbid 拒绝）。 */
+export interface ResumeTaskRequest {
+  /** 必须等于任务当前 analysis_version（不一致 409 TASK_INVALID_STATE）。 */
+  analysisVersion: number
+  /** 字段集合须与该版本 analyzed 检查点决策一致（不一致 400 INVALID_REQUEST）。 */
+  fields: ResumeFieldSubmission[]
+  output: ResumeOutputFact
+}
+
+/** POST /api/tasks/{id}/resume 成功载荷（映射后；幂等重发与 completed 再确认同形状）。 */
+export interface RemoteResumeAccepted {
+  taskId: string
+  /** 服务端冻结字面量 'completed'（resume 即远程任务收口终点）。 */
+  status: 'completed'
+  analysisVersion: number
+}
+
 /** 任务域 API 对外形状。 */
 export interface TaskApi {
   /** POST /api/tasks：创建远程任务并固定 Provider Binding。 */
@@ -209,6 +257,12 @@ export interface TaskApi {
    * delta/done 推送（订阅由服务层草稿泵完成，本方法不自带订阅出口）。
    */
   triggerFieldDraft(request: TriggerFieldDraftRequest): Promise<RemoteFieldDraftAccepted>
+  /**
+   * POST /api/tasks/{id}/resume（阶段 7 人工审核确认）：上送字段终值最小字段集与
+   * 输出产物事实，服务端对 analyzed 检查点复核后收口为 completed；200 同步载荷经
+   * 冻结 schema 解析（409/400 失败信封按错误映射注释区登记的直传口径穿透）。
+   */
+  resumeTask(taskId: string, request: ResumeTaskRequest): Promise<RemoteResumeAccepted>
   /** GET /api/tasks/{id}：查询远端任务状态（脱敏视图，绑定四元组随载荷返回）。 */
   getTaskStatus(taskId: string): Promise<RemoteTaskStatus>
   /** POST /api/tasks/{id}/cancel：取消远端调用并触发临时文件清理。 */
@@ -325,6 +379,16 @@ const taskCancelledDataSchema = z
 //   服务端复用同一码族）：命中既有行归一 TASK_FILE_READ_FAILED；
 // - PROVIDER_TIMEOUT / PROVIDER_INVALID_OUTPUT：直传原码（草稿执行段错误经
 //   SSE error 事件推送，不走本触发响应）。
+//
+// 阶段 7 人工审核 resume 受理层错误码处理口径（2026-09-06，task-api 侧登记处）：
+// 零新增映射行——resume 的两枚失败码均属 shared/errors.ts 已登记的直传名单，且
+// 服务端 message 已带可读原因，审核页确认失败时直接展示该 message 即满足语义：
+// - 409 TASK_INVALID_STATE（状态非 analyzed|completed / analysis_version 不一致 /
+//   generate 任务 resume）：直传原码，retryable 如实随服务端信封；
+// - 400 INVALID_REQUEST（details.reason=fields_mismatch，上送字段集合与该版本
+//   analyzed 检查点不一致）：直传原码——该失败意味着客户端决策快照与服务端漂移
+//   （如分析已重跑出新版本），映射成客户端既有码不会更友好，消费路径是页面按
+//   服务端 message 提示后引导重新拉取决策再确认。
 const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: boolean }>> = {
   // 文件级适配/读取失败（服务端 FILE_* / 容量无法精算）→ 客户端来源读取失败
   FILE_UNSUPPORTED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
@@ -599,6 +663,38 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
         fieldId: parsed.field_id,
         requestId: parsed.request_id,
         streamPath: parsed.stream_path
+      }
+    },
+
+    async resumeTask(taskId: string, request: ResumeTaskRequest): Promise<RemoteResumeAccepted> {
+      // 请求体冻结口径（backend resume.py，extra=forbid）：fields 只上送最小字段集
+      // （field_id/action/final_value?/user_modified）——label/candidates/sources 等
+      // 展示事实服务端可从 analyzed 检查点自取，上送即扩大自述漂移面；final_value
+      // 缺省时键整体省略（keep_empty 无终值，不发空字符串）；output 为客户端已写入
+      // 的产物事实（文件名 + 内容指纹，审计锚点），服务端不复核重写。
+      const data = await client.request<unknown>(taskPath(taskId, '/resume'), {
+        method: 'POST',
+        body: JSON.stringify({
+          analysis_version: request.analysisVersion,
+          fields: request.fields.map((field) => ({
+            field_id: field.fieldId,
+            action: field.action,
+            ...(field.finalValue !== undefined ? { final_value: field.finalValue } : {}),
+            user_modified: field.userModified
+          })),
+          output: {
+            file_name: request.output.fileName,
+            content_hash: request.output.contentHash
+          }
+        })
+      })
+      // 200 同步收口载荷：复用 shared 契约冻结 schema（不重复定义），坏载荷整体抛出，
+      // 不产出半映射结果；status 冻结字面量 'completed' 直传映射。
+      const parsed = resumeAcceptedDataSchema.parse(data)
+      return {
+        taskId: parsed.task_id,
+        status: parsed.status,
+        analysisVersion: parsed.analysis_version
       }
     },
 
