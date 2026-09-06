@@ -1,5 +1,9 @@
 import type { Session, LoginInput, RegisterInput } from './contracts/auth'
-import type { GenerationStreamEvent, GenerationWatchSnapshot } from './contracts/generation-stream'
+import type {
+  FieldDraftStreamEvent,
+  GenerationStreamEvent,
+  GenerationWatchSnapshot
+} from './contracts/generation-stream'
 import type {
   LibraryConflict,
   LibraryEntry,
@@ -13,6 +17,8 @@ import type { StartupCheckResult } from './contracts/startup'
 import type { SystemDiagnostics } from './contracts/system'
 import type {
   CreateTaskDraftInput,
+  FieldDraftTriggerAck,
+  FieldDraftWatchSnapshot,
   FillTaskState,
   ReviewInput,
   TaskArtifactContent,
@@ -78,6 +84,18 @@ export interface EasyFillAPI {
     // 任务状态后即时通知，负载 {taskId, status} 刻意最小化——Renderer 收到后重取
     // tasks:get 快照（状态口径单一），返回解绑函数，页面 unmount 必须调用防泄漏。
     onTaskStateChanged(listener: (payload: { taskId: string; status: string }) => void): () => void
+    // 风险字段 AI 草稿批次（2026-09-06）：风险处理页"信息缺失"字段的 AI 草稿流式
+    // 生成。generateFieldDraft 触发 202 受理并返回回执 {fieldId, requestId?,
+    // streamPath?}（mock 链路无远端字段）；watchFieldDraft 返回运行中草稿会话
+    // 快照 {taskId, fieldId, status, draftText, startedAt}（无会话为 null，终态
+    // 保留可读）；onFieldDraftStream 为 Main→Renderer 单向推送（负载 {taskId,
+    // fieldId, event} 已过冻结契约校验），返回解绑函数，页面 unmount 必须调用
+    // 防泄漏。草稿是建议不是答案：终值仍需人工 submitReview 才成为决策。
+    generateFieldDraft(taskId: string, fieldId: string): Promise<FieldDraftTriggerAck>
+    watchFieldDraft(taskId: string): Promise<FieldDraftWatchSnapshot | null>
+    onFieldDraftStream(
+      listener: (payload: { taskId: string; fieldId: string; event: FieldDraftStreamEvent }) => void
+    ): () => void
   }
   library: {
     // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。

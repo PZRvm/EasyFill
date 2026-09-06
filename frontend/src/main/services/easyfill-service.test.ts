@@ -6,8 +6,16 @@ import { loginInputSchema, type LoginInput } from '@shared/contracts/auth'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
-import { fillTaskStateSchema, reviewInputSchema, taskFileSchema } from '@shared/contracts/task'
-import type { GenerationStreamEvent } from '@shared/contracts/generation-stream'
+import {
+  fillTaskStateSchema,
+  reviewInputSchema,
+  taskFileSchema,
+  type FillTaskState
+} from '@shared/contracts/task'
+import type {
+  GenerationStreamEvent,
+  FieldDraftStreamEvent
+} from '@shared/contracts/generation-stream'
 import { isEasyFillError, type EasyFillError } from '@shared/errors'
 import { closeDatabase, openDatabase } from '../database'
 import { createTask } from '../database/repositories/task-repository'
@@ -19,7 +27,7 @@ import {
 } from '../database/repositories/library-repository'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
-import { buildGenerationMarkdown, type MockScenario } from './analysis-mock-engine'
+import { buildFieldDraft, buildGenerationMarkdown, type MockScenario } from './analysis-mock-engine'
 
 // EasyFillService 集成测试：真实 SQLite + 真实文件副本（全部落在临时目录，
 // 绝不触碰真实 userData），对话框注入桩以覆盖取消与选中两条路径。
@@ -1548,6 +1556,172 @@ describe('EasyFillService 生成流（mock 对等推送与 StreamSession）', ()
     // 观察窗口远超未中止情况下的完成时间：泵被中止 → 任务停留 analyzing。
     await new Promise((resolve) => setTimeout(resolve, 400))
     expect(service.getTask(draft.taskId).status).toBe('analyzing')
+  })
+})
+
+// ===== 风险字段 AI 草稿批次·步骤 4：mock 草稿泵与本地守卫 =====
+describe('EasyFillService 字段草稿流（mock 对等泵与本地守卫）', () => {
+  /**
+   * 驱动填表链路至 awaiting_user_input 并返回 Missing 决策字段与 Form Schema 字段
+   * （mock 决策夹具的"紧急联系人"恒为 Missing——风险处理页「AI生成」的目标形态）。
+   */
+  async function driveToRiskReview(service: EasyFillService): Promise<{
+    taskId: string
+    fieldId: string
+    field: NonNullable<FillTaskState['formSchema']>['fields'][number]
+  }> {
+    const taskId = await driveToReview(service)
+    const task = service.getTask(taskId)
+    const missing = task.decisions.find((decision) => decision.status === 'Missing')
+    if (!missing) throw new Error('夹具异常：mock 决策应含 Missing 字段')
+    const field = task.formSchema?.fields.find((item) => item.id === missing.fieldId)
+    if (!field) throw new Error('夹具异常：Form Schema 应含 Missing 决策字段')
+    return { taskId, fieldId: missing.fieldId, field }
+  }
+
+  it('mock 泵确定性：事件序 meta→status×2→delta×N→done，12 字符分段拼接与终值一致，快照终态保留且任务状态零变化', async () => {
+    const ws = await setup()
+    const service = ws.reopen(
+      scriptedDialogs({ open: [[ws.targetPath], [ws.profilePath, ws.resumePath]] })
+    )
+    const { taskId, fieldId, field } = await driveToRiskReview(service)
+    const before = service.getTask(taskId)
+
+    const pushes: Array<{ taskId: string; fieldId: string; event: FieldDraftStreamEvent }> = []
+    const unsubscribe = service.onFieldDraftStreamEvent((pushTaskId, pushFieldId, event) => {
+      pushes.push({ taskId: pushTaskId, fieldId: pushFieldId, event })
+    })
+    const ack = await service.generateFieldDraft(taskId, fieldId)
+    // mock 回执无远端字段（本地泵，无 202 受理与 SSE 流）。
+    expect(ack).toEqual({ fieldId })
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'done') {
+          throw new Error('mock 草稿泵尚未到达 done 终态')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    unsubscribe()
+
+    // 事件序对齐服务端冻结契约：meta → status×2（仅 adapt_inputs/generate_output
+    // 两节点——进度不撒谎，无 verify_files/validate）→ delta×N → done。
+    const expectedDraft = buildFieldDraft(before.sourceFiles ?? [], field)
+    const deltaCount = Math.ceil(expectedDraft.length / 12)
+    expect(pushes.map((item) => item.event.event)).toEqual([
+      'meta',
+      'status',
+      'status',
+      ...Array.from({ length: deltaCount }, () => 'delta'),
+      'done'
+    ])
+    const statuses = pushes
+      .map((item) => item.event)
+      .filter(
+        (event): event is Extract<FieldDraftStreamEvent, { event: 'status' }> =>
+          event.event === 'status'
+      )
+    expect(statuses.map((event) => event.data.phase)).toEqual(['adapt_inputs', 'generate_output'])
+    // 12 字符分段（与 backend mock 的 FIELD_DRAFT_CHUNK_SIZE 同口径）：
+    // 段拼接与终值逐字符一致（诚实性：增量即草稿原文，不加工）。
+    const deltas = pushes
+      .map((item) => item.event)
+      .filter(
+        (event): event is Extract<FieldDraftStreamEvent, { event: 'delta' }> =>
+          event.event === 'delta'
+      )
+    for (const delta of deltas) {
+      expect(delta.data.text.length).toBeLessThanOrEqual(12)
+    }
+    expect(deltas.map((delta) => delta.data.text).join('')).toBe(expectedDraft)
+
+    // 夹具口径：含字段标签与来源份数、明示 Mock 演示草稿（请人工核对）。
+    expect(expectedDraft).toBe(
+      `依据2份来源材料整理的「${field.label}」草稿（Mock 演示草稿，非真实模型归纳，请人工核对修改后保存）。`
+    )
+    // 快照终态保留可读（draftText 为 done 权威终值）+ 任务状态零变化。
+    expect(service.watchFieldDraft(taskId)).toMatchObject({
+      taskId,
+      fieldId,
+      status: 'done',
+      draftText: expectedDraft
+    })
+    expect(service.getTask(taskId)).toEqual(before)
+    // 清理入口（页面离场）：会话移除，watch 快照此后为 null。
+    service.disposeFieldDraftStream(taskId)
+    expect(service.watchFieldDraft(taskId)).toBeNull()
+  })
+
+  it('buildFieldDraft 尊重 max_length 截断（与 backend build_field_draft_text 同口径）', () => {
+    // 纯函数只消费来源数量（"依据 N 份来源材料"文案），以最小形状桩通过类型断言构造。
+    const sources = [{}, {}] as unknown as Parameters<typeof buildFieldDraft>[0]
+    // 超上限截断到 max_length 内；截断到空时兜底"草稿"（防契约 min_length 违例）。
+    const full = buildFieldDraft(sources, { id: 'f1', label: '个人简介' })
+    expect(full.length).toBeGreaterThan(10)
+    expect(buildFieldDraft(sources, { id: 'f1', label: '个人简介', maxLength: 10 })).toHaveLength(
+      10
+    )
+    expect(buildFieldDraft(sources, { id: 'f1', label: '个人简介', maxLength: 1 })).toBe(
+      full.slice(0, 1)
+    )
+    // 字段缺失（formSchema 兜底路径）：按 fieldId 回退标签，不抛错。
+    expect(buildFieldDraft(sources, undefined)).toContain('依据2份来源材料整理的「目标字段」草稿')
+  })
+
+  it('在跑会话二次触发本地拒绝（与后端仲裁双保险）；终态后可再次触发（会话覆盖重开）', async () => {
+    // 间隔 60ms：约 50 字符草稿 → 5 段 delta，泵总时长 ≥ 400ms，为并发窗口留出
+    // 确定性观察期（首个事件立即发，begin 在触发同步路径内完成）。
+    const ws = await setup({ mockStreamIntervalMs: 60 })
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.targetPath], [ws.profilePath]] }))
+    const { taskId, fieldId } = await driveToRiskReview(service)
+
+    await service.generateFieldDraft(taskId, fieldId)
+    expect(service.watchFieldDraft(taskId)).toMatchObject({ status: 'streaming' })
+    // 第一次在跑：第二次触发被本地拒绝（TASK_INVALID_STATE + 仲裁 reason）。
+    const second = await tryCallAsync(() => service.generateFieldDraft(taskId, fieldId))
+    expectError(second)
+    expect(second).toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      details: { reason: 'field_draft_in_progress' }
+    })
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'done') {
+          throw new Error('第一次草稿尚未到达终态')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    // 终态后再次触发可受理：会话覆盖重开（全新累积，旧快照作废）。
+    const again = await service.generateFieldDraft(taskId, fieldId)
+    expect(again).toEqual({ fieldId })
+    expect(service.watchFieldDraft(taskId)).toMatchObject({ status: 'streaming' })
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'done') {
+          throw new Error('第二次草稿尚未到达终态')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+  })
+
+  it('本地守卫：非风险处理态拒绝（TASK_STATE_MISMATCH）、字段未命中拒绝（TASK_FIELD_NOT_FOUND）', async () => {
+    const ws = await setup()
+    const service = ws.reopen(scriptedDialogs({ open: [[ws.targetPath], [ws.profilePath]] }))
+    const taskId = await driveFiles(service)
+    // draft 态（文件就绪未分析）：状态守卫拒绝。
+    const stateThrown = await tryCallAsync(() =>
+      service.generateFieldDraft(taskId, 'field-v3-phone')
+    )
+    expectError(stateThrown)
+    expect(stateThrown).toMatchObject({ code: 'TASK_STATE_MISMATCH' })
+    // 分析后字段未命中：字段守卫拒绝。
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    const notFound = await tryCallAsync(() => service.generateFieldDraft(taskId, 'field-unknown'))
+    expectError(notFound)
+    expect(notFound).toMatchObject({ code: 'TASK_FIELD_NOT_FOUND' })
   })
 })
 

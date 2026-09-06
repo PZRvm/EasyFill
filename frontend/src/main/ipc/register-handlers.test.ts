@@ -85,11 +85,13 @@ describe('Main IPC 严格边界', () => {
 
   it('全部固定 Channel 与 Handler 一一对应，且清理函数移除全部注册', () => {
     const cleanup = registerIpcHandlers(services)
-    // generationStream / stateChanged 是 Main→Renderer 单向推送通道（无 invoke
-    // handler，经 service 事件出口桥接 webContents.send），不计入 handler 注册集。
+    // generationStream / stateChanged / fieldDraftStream 是 Main→Renderer 单向推送
+    // 通道（无 invoke handler，经 service 事件出口桥接 webContents.send），不计入
+    // handler 注册集。
     const pushChannels: Set<string> = new Set([
       IPC_CHANNELS.tasks.generationStream,
-      IPC_CHANNELS.tasks.stateChanged
+      IPC_CHANNELS.tasks.stateChanged,
+      IPC_CHANNELS.tasks.fieldDraftStream
     ])
     const invokeChannels = Object.values(IPC_CHANNELS)
       .flatMap((domain) => Object.values(domain))
@@ -102,10 +104,17 @@ describe('Main IPC 严格边界', () => {
   })
 
   it('生成流推送桥把 service 事件出口转发到所有窗口，watch-generation 返回快照', async () => {
-    // 桩服务：只实现本用例触达的两个出口（注册阶段其余 handler 惰性不调用）。
+    // 桩服务：只实现本用例触达的出口（注册阶段其余 handler 惰性不调用）。
     let bridgeListener:
       ((taskId: string, event: { event: string; id: number; data: unknown }) => void) | undefined
     let stateListener: ((taskId: string, status: string) => void) | undefined
+    let fieldDraftListener:
+      | ((
+          taskId: string,
+          fieldId: string,
+          event: { event: string; id: number; data: unknown }
+        ) => void)
+      | undefined
     const stubCore = {
       onGenerationStreamEvent: (listener: typeof bridgeListener) => {
         bridgeListener = listener
@@ -117,6 +126,13 @@ describe('Main IPC 严格边界', () => {
         stateListener = listener
         return () => {
           stateListener = undefined
+        }
+      },
+      // 草稿流推送桥【风险字段 AI 草稿批次】：service 出口带 fieldId（负载三元组）。
+      onFieldDraftStreamEvent: (listener: typeof fieldDraftListener) => {
+        fieldDraftListener = listener
+        return () => {
+          fieldDraftListener = undefined
         }
       },
       watchGeneration: (taskId: string) => ({
@@ -160,11 +176,26 @@ describe('Main IPC 严格边界', () => {
       status: 'awaiting_user_input'
     })
 
+    // 草稿流推送桥【风险字段 AI 草稿批次】：service 出口 → 两个窗口各收到一次
+    // { taskId, fieldId, event }（负载三元组，event 为契约校验产物原样转发）。
+    fieldDraftListener?.('task-stream-1', 'field-1', {
+      event: 'delta',
+      id: 2,
+      data: { seq: 2, text: '草稿增量' }
+    })
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(6)
+    expect(electronMocks.windowSend).toHaveBeenLastCalledWith(IPC_CHANNELS.tasks.fieldDraftStream, {
+      taskId: 'task-stream-1',
+      fieldId: 'field-1',
+      event: { event: 'delta', id: 2, data: { seq: 2, text: '草稿增量' } }
+    })
+
     // 清理解绑推送桥：后续 service 事件不再触达窗口
     cleanup()
     bridgeListener?.('task-stream-1', { event: 'done', id: 4, data: {} })
     stateListener?.('task-stream-1', 'failed')
-    expect(electronMocks.windowSend).toHaveBeenCalledTimes(4)
+    fieldDraftListener?.('task-stream-1', 'field-1', { event: 'done', id: 5, data: {} })
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(6)
   })
 
   it('输入 Schema 拒绝任意路径和额外字段，且校验失败不执行 Service', async () => {

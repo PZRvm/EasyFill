@@ -254,6 +254,57 @@ export function buildGenerationMarkdown(
     : markdown
 }
 
+// ===== 字段草稿确定性夹具（风险字段 AI 草稿批次·步骤 4）=====
+
+/**
+ * 草稿流式分段的段长（UTF-16 码元口径）：与 backend/src/agent/providers/mock.py
+ * 的 FIELD_DRAFT_CHUNK_SIZE 同值同义——段拼接与终值逐字符一致（诚实性：增量
+ * 即草稿原文，不加工）。
+ */
+export const FIELD_DRAFT_CHUNK_SIZE = 12
+
+/** 草稿构建输入：Form Schema 字段的最小消费形状（formSchema 缺失时按缺省事实构建）。 */
+export interface FieldDraftFieldFacts {
+  id: string
+  label: string
+  maxLength?: number
+}
+
+/**
+ * 构建字段草稿的确定性演示文本（风险字段 AI 草稿批次）。
+ *
+ * 口径与 backend/src/agent/providers/mock.py 的 build_field_draft_text 逐字符
+ * 对齐：草稿文本必须含字段标签与来源份数、明示"Mock 演示草稿"性质（不冒充真实
+ * 模型归纳），并尊重字段长度约束——maxLength 有效时确定性截断到上限内（截断后
+ * 非空由兜底字面量保证）。同输入必同输出：不读时钟、不掺随机数。
+ */
+export function buildFieldDraft(
+  sources: readonly TaskFile[],
+  field: FieldDraftFieldFacts | undefined
+): string {
+  const label = field?.label ?? field?.id ?? '目标字段'
+  const text = `依据${sources.length}份来源材料整理的「${label}」草稿（Mock 演示草稿，非真实模型归纳，请人工核对修改后保存）。`
+  const maxLength = field?.maxLength
+  const truncated =
+    typeof maxLength === 'number' && maxLength > 0 && text.length > maxLength
+      ? text.slice(0, maxLength)
+      : text
+  return truncated || '草稿'
+}
+
+/**
+ * 把草稿文本按段长切块（跳过空块），供 mock 草稿泵逐 delta 输出：
+ * 切块拼接结果与原文逐字符一致（与 backend mock 的 range 切法同口径）。
+ */
+export function chunkFieldDraftText(text: string, size = FIELD_DRAFT_CHUNK_SIZE): string[] {
+  const chunkSize = size > 0 ? size : FIELD_DRAFT_CHUNK_SIZE
+  const chunks: string[] = []
+  for (let start = 0; start < text.length; start += chunkSize) {
+    chunks.push(text.slice(start, start + chunkSize))
+  }
+  return chunks
+}
+
 // ===== 错误 retryable 语义表 =====
 
 /**

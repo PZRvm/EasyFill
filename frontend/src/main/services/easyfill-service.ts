@@ -11,6 +11,8 @@ import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
   CreateTaskDraftInput,
+  FieldDraftTriggerAck,
+  FieldDraftWatchSnapshot,
   FillTaskState,
   ReviewInput,
   TaskArtifactContent,
@@ -21,6 +23,7 @@ import type {
 import {
   addSourceFilesFromLibraryInputSchema,
   createTaskDraftInputSchema,
+  generateFieldDraftInputSchema,
   taskListQuerySchema,
   taskStatusesForFilter,
   updateTaskNameInputSchema,
@@ -79,8 +82,10 @@ import {
   applyFileCollectionChanged,
   applyPromptChanged,
   buildDecisions,
+  buildFieldDraft,
   buildFormSchema,
   buildGenerationMarkdown,
+  chunkFieldDraftText,
   completedAnalysisSteps,
   completedGenerationSteps,
   computeFileSetHash,
@@ -108,6 +113,11 @@ import {
   type GenerationStreamListener,
   type RawGenerationStreamEvent
 } from './generation-stream-session'
+import {
+  FieldDraftStreamSessions,
+  type FieldDraftStreamListener,
+  type RawFieldDraftStreamEvent
+} from './field-draft-stream-session'
 
 /**
  * 任务状态变更监听器（进程内，register-handlers 桥接为 tasks:state-changed 推送）：
@@ -540,6 +550,14 @@ export class EasyFillService {
    */
   private readonly analysisAborters = new Map<string, AbortController>()
   /**
+   * 字段草稿流式会话登记表【风险字段 AI 草稿批次·步骤 4】：每任务一条内存会话
+   * （fieldId/status/draftText），实时增量不写 SQLite（草稿是建议不是答案）；
+   * 订阅出口由主会话在 register-handlers 桥接为 tasks:field-draft-stream 推送。
+   */
+  private readonly fieldDraftStreams = new FieldDraftStreamSessions()
+  /** 每任务草稿泵的中止控制器（real SSE 订阅与 mock 泵共用；close 统一清理）。 */
+  private readonly fieldDraftAborters = new Map<string, AbortController>()
+  /**
    * 任务状态变更监听器【用户实测反馈 2026-09-06】：后台执行体（分析泵）改变任务
    * 状态后通知 Renderer 即时刷新——分析无生成流那样的逐事件推送面板，此前 Renderer
    * 只能靠轮询（30s 预算 < 真实百炼分析时长），完成后停在进度页不自动跳转。
@@ -595,6 +613,10 @@ export class EasyFillService {
     this.generationAborters.clear()
     for (const controller of this.analysisAborters.values()) controller.abort()
     this.analysisAborters.clear()
+    // 草稿泵同为可能跨越 close 的后台任务：统一中止订阅（abort 后泵体不再推送，
+    // 会话随进程消亡——草稿是纯内存态，重启后不可恢复属既定口径）。
+    for (const controller of this.fieldDraftAborters.values()) controller.abort()
+    this.fieldDraftAborters.clear()
     closeDatabase(this.db)
   }
 
@@ -2648,6 +2670,330 @@ export class EasyFillService {
       }
     }
     this.failAnalysisIfActive(taskId, error)
+  }
+
+  // ===== 字段草稿流编排【风险字段 AI 草稿批次·步骤 4】=====
+  // 形态镜像生成流泵（runGenerationPump / consumeRemoteGenerationStream），差异：
+  // - 事件契约用 fieldDraftStreamEventSchema（会话登记表内校验）；
+  // - 草稿是纯辅助动作：done/error/cancelled 只收束会话与订阅，全程不改
+  //   FillTaskState、不落库——终值仍需人工 submitReview 才成为决策；
+  // - 重连预算耗尽不做恢复对账（草稿无服务端可查状态），按可重试失败收束。
+
+  /**
+   * 触发风险字段的 AI 草稿流式生成【风险字段 AI 草稿批次·步骤 4】。
+   *
+   * 本地守卫（与后端仲裁双保险）：
+   * - 仅 awaiting_user_input（风险处理页所在态）可触发，且 fieldId 必须命中
+   *   检查点决策（与服务端"字段存在于检查点"守卫同口径）；
+   * - 同任务已有在跑草稿会话时本地直接拒绝（TASK_INVALID_STATE +
+   *   details.reason=field_draft_in_progress，与服务端 409 仲裁同码同义）。
+   *
+   * 分支：
+   * - real：本地 formSchema 推导声明约束（缺失时约束缺省）→ task_file 副本
+   *   （path_ref → store.resolve）重读全部来源字节 → triggerFieldDraft
+   *   （multipart，材料过境即弃）→ fire-and-forget 草稿泵；返回触发回执；
+   * - mock：本地确定性泵（buildFieldDraft 夹具 + mockStreamIntervalMs 节奏），
+   *   回执无远端字段。
+   * 触发失败（real 受理前）：错误经 mapRemoteTaskError 归一后原样抛出，不登记
+   * 会话、不推送任何事件（草稿无任务级副作用，失败如实直达、可重试）。
+   */
+  async generateFieldDraft(taskId: string, fieldId: string): Promise<FieldDraftTriggerAck> {
+    this.assertSession()
+    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过冻结输入契约。
+    const { taskId: id, fieldId: targetFieldId } = generateFieldDraftInputSchema.parse({
+      taskId,
+      fieldId
+    })
+    const current = this.loadTaskState(id)
+    // 类型分叉防御：生成任务没有字段决策（无风险处理页），语义化拒绝。
+    if (current.taskType === 'generate') {
+      throw taskError('TASK_TYPE_MISMATCH', '生成任务没有字段决策，不能生成字段草稿', false)
+    }
+    if (current.status !== 'awaiting_user_input') {
+      throw taskError('TASK_STATE_MISMATCH', '只有风险处理中的任务可以生成字段草稿', false)
+    }
+    if (!current.decisions.some((decision) => decision.fieldId === targetFieldId)) {
+      throw taskError('TASK_FIELD_NOT_FOUND', '未找到要生成草稿的字段', false)
+    }
+    if (this.fieldDraftStreams.isActive(id)) {
+      throw taskError('TASK_INVALID_STATE', '该任务已有字段草稿正在生成，请等待完成后再试', false, {
+        reason: 'field_draft_in_progress'
+      })
+    }
+    // 声明约束来自本地 Form Schema（客户端才有的字段约束事实；label/required
+    // 由服务端从 analyzed 检查点取，不上送防自述漂移）——formSchema 缺失时约束
+    // 整体缺省（防御性兜底：awaiting_user_input 任务正常必有 formSchema）。
+    const field = current.formSchema?.fields.find((item) => item.id === targetFieldId)
+    const declaration = {
+      fieldId: targetFieldId,
+      ...(field?.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
+      ...(field ? { dataType: field.dataType } : {}),
+      ...(field ? { generative: field.generative } : {})
+    }
+    const now = nowIso()
+
+    if (!this.isRealBackend) {
+      // mock 对等链路：本地确定性泵（无远端流与回执远端字段），事件序与 real
+      // 完全一致（meta→status×2→delta×N→done），共用会话登记表与推送出口。
+      const draftText = buildFieldDraft(
+        current.sourceFiles ?? [],
+        field ? { id: field.id, label: field.label, maxLength: field.maxLength } : undefined
+      )
+      this.fieldDraftStreams.begin(id, targetFieldId, now)
+      this.runFieldDraftPump(id, (controller) =>
+        this.pumpMockFieldDraftStream(
+          id,
+          targetFieldId,
+          draftText,
+          current.analysisVersion ?? 1,
+          controller
+        )
+      )
+      return { fieldId: targetFieldId }
+    }
+
+    // real 分支：远程登记是 multipart 触发的前置（与 analyze 同口径）。
+    const remoteTaskId = getTaskById(this.db, id).remoteTaskId
+    if (!remoteTaskId) {
+      throw taskError(
+        'TASK_STATE_MISMATCH',
+        '任务尚未在真实后端登记，请重新准备文件后再生成草稿',
+        false
+      )
+    }
+    const sourceFiles = current.sourceFiles ?? []
+    if (sourceFiles.length === 0) {
+      // 服务端守卫矩阵对空批次整体拒绝，本地前置对齐（正常链路 prepare 门禁
+      // 已保证来源 ≥1，此处为防御性兜底）。
+      throw taskError('TASK_FILES_NOT_READY', '任务没有来源材料，无法生成字段草稿', false)
+    }
+    // analyzed 后服务端零材料留存：从 task_file 副本重读全部来源文件字节一次性
+    // 过境（请求结束即弃，计划 §2.3）；绝对路径只在 Main 内解析，Renderer 零路径。
+    const uploads = sourceFiles.map((file) => {
+      const pathRef = getTaskFilePathRef(this.db, id, file.id)
+      if (!pathRef) {
+        throw taskError('TASK_FILES_NOT_READY', `找不到来源文件副本：${file.fileName}`, false)
+      }
+      return {
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        absolutePath: this.store.resolve(pathRef)
+      }
+    })
+    let accepted
+    try {
+      accepted = await createTaskApi({ client: this.backendClient() }).triggerFieldDraft({
+        taskId: remoteTaskId,
+        files: uploads,
+        request: declaration
+      })
+    } catch (error) {
+      // 受理失败：不登记会话、不推送；错误归一后原样抛出（草稿无任务级副作用）。
+      throw mapRemoteTaskError(error)
+    }
+    // 受理成功：登记会话 + fire-and-forget 草稿泵（202 语义，触发即回执）。
+    this.fieldDraftStreams.begin(id, targetFieldId, now)
+    this.runFieldDraftPump(id, (controller) =>
+      this.consumeRemoteFieldDraftStream(
+        id,
+        targetFieldId,
+        accepted.requestId,
+        accepted.streamPath,
+        controller
+      )
+    )
+    return {
+      fieldId: targetFieldId,
+      requestId: accepted.requestId,
+      streamPath: accepted.streamPath
+    }
+  }
+
+  /** tasks:watch-field-draft 服务侧实现：返回草稿会话快照（无会话为 null；终态保留可读）。 */
+  watchFieldDraft(taskId: string): FieldDraftWatchSnapshot | null {
+    this.assertSession()
+    return this.fieldDraftStreams.snapshot(taskId)
+  }
+
+  /**
+   * 草稿事件进程内订阅出口：主会话在 register-handlers 桥接为
+   * tasks:field-draft-stream 单向推送（负载 {taskId, fieldId, event}，event 为
+   * 契约校验产物，snake_case 原样）。service 不直接触碰 Renderer（进程边界）。
+   * 返回解绑函数。
+   */
+  onFieldDraftStreamEvent(listener: FieldDraftStreamListener): () => void {
+    return this.fieldDraftStreams.subscribe(listener)
+  }
+
+  /** 清理入口（页面离场时主会话调用）：中止在跑泵并移除会话（快照此后为 null）。 */
+  disposeFieldDraftStream(taskId: string): void {
+    this.fieldDraftAborters.get(taskId)?.abort()
+    this.fieldDraftAborters.delete(taskId)
+    this.fieldDraftStreams.clear(taskId)
+  }
+
+  /**
+   * 草稿泵后台执行包装：登记每任务中止控制器，fire-and-forget 运行泵体——
+   * generateFieldDraft 触发路径不等待草稿完成（202 语义）。泵体任何异常按
+   * error 口径收束会话（不落库：草稿无任务级副作用），不允许未处理拒绝。
+   */
+  private runFieldDraftPump(
+    taskId: string,
+    pump: (controller: AbortController) => Promise<void>
+  ): void {
+    const controller = new AbortController()
+    this.fieldDraftAborters.set(taskId, controller)
+    void (async () => {
+      try {
+        await pump(controller)
+      } catch (error) {
+        console.error(`[EasyFillService] 草稿流后台执行异常：${taskId}`, error)
+        this.fieldDraftStreams.fail(taskId, {
+          code: 'GENERATION_INTERRUPTED',
+          message: '草稿流后台执行异常，已停止接收（可重试）',
+          retryable: true
+        })
+      } finally {
+        if (this.fieldDraftAborters.get(taskId) === controller) {
+          this.fieldDraftAborters.delete(taskId)
+        }
+      }
+    })()
+  }
+
+  /**
+   * real 模式草稿 SSE 消费循环：每个事件先经会话登记表契约校验（坏事件丢弃
+   * 记日志，不崩流）；终态事件（done/error/cancelled）识别后主动 abort 订阅。
+   *
+   * request_id 防错接防御（计划 §10 风险项）：首条 meta 的 request_id 必须与
+   * 202 回执一致——第二次草稿触发会替换服务端任务总线，旧订阅断线重连后可能
+   * 接到新总线的事件流；不一致即判错收束（GENERATION_INTERRUPTED 口径，可
+   * 重试），防止把别的字段/别的请求的草稿增量写进本会话。
+   *
+   * 重连预算耗尽（传输层致命失败）：不做恢复对账（草稿无服务端可查状态——与
+   * 生成/分析流的恢复通道差异是有意的：草稿是纯辅助动作，如实失败可重试，
+   * 不伪造续传），按 error 口径收束会话。
+   */
+  private async consumeRemoteFieldDraftStream(
+    taskId: string,
+    fieldId: string,
+    requestId: string,
+    streamPath: string,
+    controller: AbortController
+  ): Promise<void> {
+    let metaSeen = false
+    try {
+      await this.backendClient().openEventStream(streamPath, {
+        signal: controller.signal,
+        onEvent: (sse) => {
+          const applied = this.fieldDraftStreams.apply(taskId, {
+            event: sse.event,
+            id: sse.id,
+            data: sse.data
+          })
+          if (!applied) return
+          if (applied.event === 'meta') {
+            if (metaSeen) return
+            metaSeen = true
+            if (applied.data.request_id !== requestId) {
+              // 错接流防御位：立即收束订阅并按 error 口径收束会话（合成事件经
+              // fail 出口广播，Renderer 与其他 error 同形态呈现）。
+              console.warn(
+                `[EasyFillService] 草稿流 request_id 与回执不一致（任务 ${taskId} 字段 ${fieldId}），已判错收束`
+              )
+              controller.abort()
+              this.fieldDraftStreams.fail(taskId, {
+                code: 'GENERATION_INTERRUPTED',
+                message: '草稿流与受理回执不一致，已停止接收（可重试）',
+                retryable: true
+              })
+            }
+            return
+          }
+          if (
+            applied.event === 'done' ||
+            applied.event === 'error' ||
+            applied.event === 'cancelled'
+          ) {
+            // 终态收束：会话已在 apply 内封口，主动 abort 结束订阅（未到终态的
+            // 断开才由传输层自动重连续传）。
+            controller.abort()
+          }
+        }
+      })
+    } catch (error) {
+      // 重连预算耗尽等致命传输失败：会话按可重试失败收束（不做对账，见方法注释）。
+      console.error(`[EasyFillService] 草稿流订阅致命失败：${taskId}`, error)
+      this.fieldDraftStreams.fail(taskId, {
+        code: 'GENERATION_INTERRUPTED',
+        message: '草稿流连接中断，已停止接收（可重试）',
+        retryable: true
+      })
+    }
+  }
+
+  /**
+   * mock 模式草稿泵：与 real 共用会话登记表、推送出口与终态封口路径。事件序
+   * 对齐服务端冻结契约（草稿工作流只发布 adapt_inputs/generate_output 两个
+   * 节点——进度不撒谎，无 verify_files/validate）：meta → status×2 →
+   * delta×N（确定性草稿文本按 12 字符切段，拼接与终值逐字符一致）→ done
+   * （result.draft_text 为权威终值）。事件间隔走 mockStreamIntervalMs（生产
+   * 默认 30ms 演示节奏，单测注入 0 消除等待），事件先过契约校验再入会。
+   */
+  private async pumpMockFieldDraftStream(
+    taskId: string,
+    fieldId: string,
+    draftText: string,
+    analysisVersion: number,
+    controller: AbortController
+  ): Promise<void> {
+    // seq 即事件 id（单调递增），delta 载荷内的 seq 与事件 id 同值（对齐服务端口径）。
+    let seq = 0
+    let first = true
+    const event = (type: string, data: (seq: number) => unknown): RawFieldDraftStreamEvent => {
+      seq += 1
+      return { event: type, id: seq, data: data(seq) }
+    }
+    const emit = async (raw: RawFieldDraftStreamEvent): Promise<boolean> => {
+      // 间隔只作用于事件之间（首个事件立即推送）；abort 后立即停止泵。
+      if (controller.signal.aborted) return false
+      if (!first) await sleepCancellable(this.mockStreamIntervalMs, controller.signal)
+      first = false
+      if (controller.signal.aborted) return false
+      this.fieldDraftStreams.apply(taskId, raw)
+      return true
+    }
+    const binding = defaultProviderBinding()
+    if (
+      !(await emit(
+        event('meta', () => ({
+          request_id: `mock-${taskId}-${fieldId}`,
+          task_id: taskId,
+          analysis_version: analysisVersion,
+          provider: { provider_id: binding.providerId, model_id: binding.modelId },
+          replayed: false
+        }))
+      ))
+    ) {
+      return
+    }
+    for (const phase of ['adapt_inputs', 'generate_output'] as const) {
+      if (!(await emit(event('status', () => ({ phase, started_at: nowIso() }))))) {
+        return
+      }
+    }
+    for (const chunk of chunkFieldDraftText(draftText)) {
+      if (!(await emit(event('delta', (current) => ({ seq: current, text: chunk }))))) {
+        return
+      }
+    }
+    // done 载荷与 backend FieldDraftResultData 同构（终态权威文本）；终态封口
+    // 在 apply 内完成，无落库动作（草稿不写 SQLite）。
+    await emit(
+      event('done', () => ({
+        result: { task_id: taskId, field_id: fieldId, draft_text: draftText }
+      }))
+    )
   }
 
   async exportTask(taskId: string, artifactId: string): Promise<string> {

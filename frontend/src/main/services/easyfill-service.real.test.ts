@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LoginInput } from '@shared/contracts/auth'
+import type { FieldDraftStreamEvent } from '@shared/contracts/generation-stream'
+import { fieldDraftStreamPushSchema } from '@shared/contracts/task'
 import { closeDatabase, openDatabase } from '../database'
 import { getTaskById } from '../database/repositories/task-repository'
 import type { SafeStorageAdapter } from './backend-client/credential-store'
@@ -187,6 +189,25 @@ class StubBackend {
   eventsGate: Promise<void> | null = null
   /** /events 已返回响应的次数（等待泵体收束的观察点）。 */
   eventsResponded = 0
+  // ---- 字段草稿链路开关【风险字段 AI 草稿批次·步骤 4】 ----
+  /** 触发失败（POST /field-draft 回失败信封，generateFieldDraft 拒绝路径）。 */
+  fieldDraftError: {
+    code: string
+    message: string
+    status: number
+    retryable: boolean
+    details?: Record<string, string>
+  } | null = null
+  /** 草稿流 meta 的 request_id：缺省与 202 回执一致；错配防御用例注入异值。 */
+  fieldDraftStreamRequestId: string | null = null
+  /** 草稿流 done 的终态权威文本（delta 段由桩按 12 字符切分）。 */
+  fieldDraftText = '服务端草稿正文：依据来源材料整理的演示文本，供流式回填断言使用。'
+  /** 当前 /events 事件流形状（POST /field-draft 受理后切换为草稿流）。 */
+  private streamKind: 'generation' | 'analysis' | 'field-draft' = 'generation'
+  /** 202 回执的 request_id（草稿流构造与回执保持一致，供错配用例对照）。 */
+  private readonly fieldDraftRequestId = 'req-field-draft-1'
+  /** 最近一次 field-draft 触发的 field_id（事件流 done 载荷对齐）。 */
+  private fieldDraftFieldId = ''
   /** holdDone 模式挂起的流控制器与待补发的终态块。 */
   private streamController: ReadableStreamDefaultController<Uint8Array> | null = null
   private streamPending: string | null = null
@@ -216,6 +237,7 @@ class StubBackend {
       }
       const taskType = body.task_type ?? 'generate'
       this.createdTaskType = taskType
+      this.streamKind = taskType === 'form_fill' ? 'analysis' : 'generation'
       const fingerprint = `${body.client_task_id}|${body.file_set_hash}|${body.prompt ?? ''}`
       const idempotent = this.seenFingerprints.has(fingerprint)
       this.seenFingerprints.add(fingerprint)
@@ -296,6 +318,28 @@ class StubBackend {
         analysis_version: 1
       })
     }
+    if (url.pathname === '/api/tasks/remote-task-1/field-draft' && method === 'POST') {
+      if (this.fieldDraftError) {
+        return this.error(
+          this.fieldDraftError,
+          this.fieldDraftError.status,
+          this.fieldDraftError.details,
+          this.fieldDraftError.retryable
+        )
+      }
+      // 从 multipart request 表单域解析 field_id（202 回执与事件流 done 载荷对齐）
+      const form = (init?.body as FormData | null) ?? null
+      const requestValue = form !== null ? String(form.get('request')) : '{}'
+      this.fieldDraftFieldId =
+        (JSON.parse(requestValue) as { field_id?: string }).field_id ?? 'field-unknown'
+      this.streamKind = 'field-draft'
+      return this.json({
+        task_id: 'remote-task-1',
+        field_id: this.fieldDraftFieldId,
+        request_id: this.fieldDraftRequestId,
+        stream_path: '/api/tasks/remote-task-1/events'
+      })
+    }
     if (url.pathname === '/api/tasks/remote-task-1/events' && method === 'GET') {
       // 请求门先于致命分支：取消优先用例可在请求挂起期间切换 eventsFatal，
       // 制造"取消发生在致命失败到达前"的确定性时序。
@@ -310,8 +354,14 @@ class StubBackend {
     return this.error({ code: 'NOT_FOUND', message: `桩未覆盖：${method} ${url.pathname}` }, 404)
   }
 
-  /** 组装 SSE 流响应：按最近创建的任务类型分派（生成流含 delta；填表流无 delta、done 携带决策）。 */
+  /**
+   * 组装 SSE 流响应：按当前流形状分派（生成流/填表流含 delta 差异；草稿流为
+   * field-draft 受理后的专属形状，不做终态挂起）。
+   */
   private eventStreamResponse(init?: RequestInit): Response {
+    if (this.streamKind === 'field-draft') {
+      return this.streamResponse(this.fieldDraftStreamBlocks(), false, init)
+    }
     return this.createdTaskType === 'form_fill'
       ? this.streamResponse(this.analysisStreamBlocks(), this.analysisHoldDone, init)
       : this.streamResponse(this.generationStreamBlocks(), this.holdDone, init)
@@ -427,6 +477,40 @@ class StubBackend {
       default:
         return { pre: head, terminal: doneBlock }
     }
+  }
+
+  /**
+   * 草稿流事件块【风险字段 AI 草稿批次·步骤 4】：meta → status×2（adapt_inputs/
+   * generate_output，服务端冻结的两节点）→ delta×N（终值按 12 字符切段，与
+   * backend mock 同口径）→ done（result 为 FieldDraftResultData）。
+   */
+  private fieldDraftStreamBlocks(): { pre: string[]; terminal: string } {
+    const block = this.sseBlockFactory()
+    const head = [
+      block('meta', () => ({
+        request_id: this.fieldDraftStreamRequestId ?? this.fieldDraftRequestId,
+        task_id: 'remote-task-1',
+        analysis_version: 1,
+        provider: { provider_id: 'mock', model_id: 'easyfill-direct-mock-v1' },
+        replayed: false
+      })),
+      ...(['adapt_inputs', 'generate_output'] as const).map((phase) =>
+        block('status', () => ({ phase, started_at: '2026-09-06T11:00:00+08:00' }))
+      )
+    ]
+    const deltaBlocks: string[] = []
+    for (let start = 0; start < this.fieldDraftText.length; start += 12) {
+      const chunk = this.fieldDraftText.slice(start, start + 12)
+      deltaBlocks.push(block('delta', (current) => ({ seq: current, text: chunk })))
+    }
+    const doneBlock = block('done', () => ({
+      result: {
+        task_id: 'remote-task-1',
+        field_id: this.fieldDraftFieldId,
+        draft_text: this.fieldDraftText
+      }
+    }))
+    return { pre: [...head, ...deltaBlocks], terminal: doneBlock }
   }
 
   /** 流响应组装：事件 id 单调递增；hold=true 时终态挂起等待 finishStream() 补发。 */
@@ -1500,5 +1584,206 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     expect(after.decisions[0]).toMatchObject({ finalValue: '人工核定的值' })
     // real 模式不登记任何输出产物（写入属阶段 7）
     expect(after.artifacts ?? []).toHaveLength(0)
+  })
+})
+
+// ===== 风险字段 AI 草稿批次·步骤 4：real 模式草稿触发、草稿泵与推送 =====
+describe('real 模式：字段草稿流（field-draft）', () => {
+  /**
+   * 驱动填表链路至 awaiting_user_input 并返回首个 golden 字段（Inferred 决策，
+   * requiresReview=true）——草稿触发的目标字段（服务端守卫为"字段存在于检查点"）。
+   */
+  async function driveToRiskReview(): Promise<{
+    service: EasyFillService
+    backend: StubBackend
+    taskId: string
+    fieldId: string
+  }> {
+    const workspace = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    workspace.backend.analysisFields = [
+      inferredServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)
+    ]
+    await workspace.service.prepareTaskFiles(workspace.taskId)
+    await workspace.service.analyzeTask(workspace.taskId)
+    await waitForTaskStatus(workspace.service, workspace.taskId, 'awaiting_user_input')
+    return {
+      service: workspace.service,
+      backend: workspace.backend,
+      taskId: workspace.taskId,
+      fieldId: golden.fields[0]!.id
+    }
+  }
+
+  it('触发：multipart 重传来源副本与声明约束；泵收束 done、推送负载过契约、快照终态保留且任务状态零变化', async () => {
+    const { service, backend, taskId, fieldId } = await driveToRiskReview()
+    const before = service.getTask(taskId)
+    const field = before.formSchema?.fields.find((item) => item.id === fieldId)
+
+    const pushes: Array<{ taskId: string; fieldId: string; event: FieldDraftStreamEvent }> = []
+    const unsubscribe = service.onFieldDraftStreamEvent((pushTaskId, pushFieldId, event) => {
+      pushes.push({ taskId: pushTaskId, fieldId: pushFieldId, event })
+    })
+    const ack = await service.generateFieldDraft(taskId, fieldId)
+    // 回执：fieldId + 远端绑定字段（requestId 供泵绑定流防错接、streamPath 直交订阅）
+    expect(ack).toEqual({
+      fieldId,
+      requestId: 'req-field-draft-1',
+      streamPath: '/api/tasks/remote-task-1/events'
+    })
+
+    // multipart 载荷：files = 全部来源副本重传（不含目标表），request 域为冻结
+    // 声明约束 JSON（可选约束按本地 Form Schema 事实上送，缺省键整体省略）。
+    const triggerCall = backend.callsWith('POST', '/api/tasks/remote-task-1/field-draft')[0]
+    const form = triggerCall?.body as FormData
+    expect(form).toBeInstanceOf(FormData)
+    const uploaded = form.getAll('files') as File[]
+    expect(uploaded.map((file) => file.name)).toEqual(['来源.txt'])
+    await expect(uploaded[0]!.text()).resolves.toBe('来源材料正文：实习与成绩要点……')
+    const requestJson = JSON.parse(String(form.get('request'))) as Record<string, unknown>
+    expect(requestJson['field_id']).toBe(fieldId)
+    if (field?.maxLength !== undefined) {
+      expect(requestJson['max_length']).toBe(field.maxLength)
+    } else {
+      expect('max_length' in requestJson).toBe(false)
+    }
+
+    // 泵收束：草稿流订阅建立 → done 终态（快照 status='done'，draftText 为权威终值）
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'done') {
+          throw new Error('草稿会话尚未到达 done 终态')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    expect(service.watchFieldDraft(taskId)).toMatchObject({
+      taskId,
+      fieldId,
+      status: 'done',
+      draftText: backend.fieldDraftText
+    })
+
+    // 推送事件序对齐冻结契约：meta → status×2 → delta×N（12 字符/段）→ done；
+    // 事件全部归属本任务与目标字段，每条负载过 fieldDraftStreamPushSchema。
+    const deltaCount = Math.ceil(backend.fieldDraftText.length / 12)
+    expect(pushes.map((item) => item.event.event)).toEqual([
+      'meta',
+      'status',
+      'status',
+      ...Array.from({ length: deltaCount }, () => 'delta'),
+      'done'
+    ])
+    expect(pushes.every((item) => item.taskId === taskId && item.fieldId === fieldId)).toBe(true)
+    for (const push of pushes) {
+      expect(() => fieldDraftStreamPushSchema.parse(push)).not.toThrow()
+    }
+    unsubscribe()
+
+    // 任务状态零变化：草稿是纯辅助动作，不落库、不改聚合快照（逐字段全等）。
+    expect(service.getTask(taskId)).toEqual(before)
+    // 终态保留：done 后快照仍可读（页面 reload 恢复显示），dispose 清理后为 null。
+    expect(service.watchFieldDraft(taskId)).toMatchObject({ status: 'done' })
+    service.disposeFieldDraftStream(taskId)
+    expect(service.watchFieldDraft(taskId)).toBeNull()
+  })
+
+  it('request_id 防错接防御：首条 meta 与回执不一致即判错收束（合成 error 推送、后续事件不再入会）', async () => {
+    const { service, backend, taskId, fieldId } = await driveToRiskReview()
+    const before = service.getTask(taskId)
+    // 模拟"重连跨总线替换错流"：流内 meta 的 request_id 与 202 回执不同源。
+    backend.fieldDraftStreamRequestId = 'req-other-bus'
+
+    const kinds: string[] = []
+    const unsubscribe = service.onFieldDraftStreamEvent((_pushTaskId, _pushFieldId, event) => {
+      kinds.push(event.event)
+    })
+    const ack = await service.generateFieldDraft(taskId, fieldId)
+    expect(ack.requestId).toBe('req-field-draft-1')
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'error') {
+          throw new Error('草稿会话尚未判错收束')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+    unsubscribe()
+
+    // 事件序：meta（已入会广播）→ 本地合成 error；判错后订阅收束，流内其余
+    // status/delta/done 事件不再进入会话（错接的增量绝不能写进本会话）。
+    expect(kinds).toEqual(['meta', 'error'])
+    expect(service.watchFieldDraft(taskId)).toMatchObject({ status: 'error', draftText: '' })
+    // 任务状态零变化（判错收束同样不产生任务级副作用）。
+    expect(service.getTask(taskId)).toEqual(before)
+  })
+
+  it('本地守卫：非风险处理态拒绝（TASK_STATE_MISMATCH）、字段未命中拒绝、在跑会话二次触发本地拒绝（与后端仲裁双保险）', async () => {
+    const workspace = await setupFormFillWorkspace()
+    const { service, backend, taskId } = workspace
+    const golden = await goldenFormSchema()
+
+    // draft 态（文件就绪未分析）：状态守卫拒绝，不发起远程触发。
+    await service.prepareTaskFiles(taskId)
+    await expect(service.generateFieldDraft(taskId, golden.fields[0]!.id)).rejects.toMatchObject({
+      code: 'TASK_STATE_MISMATCH'
+    })
+    expect(backend.callsWith('POST', '/api/tasks/remote-task-1/field-draft')).toHaveLength(0)
+
+    // 推进至 awaiting_user_input：字段未命中守卫（fieldId 不在检查点决策中）。
+    backend.analysisFields = [inferredServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)]
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_user_input')
+    await expect(
+      service.generateFieldDraft(taskId, 'field-not-in-checkpoint')
+    ).rejects.toMatchObject({ code: 'TASK_FIELD_NOT_FOUND' })
+
+    // 在跑会话并发守卫：/events 请求被门挂起（202 已受理、会话已登记、无终态），
+    // 第二次触发被本地拒绝（同码同义于服务端 409 仲裁）。
+    let releaseEvents: () => void = () => undefined
+    backend.eventsGate = new Promise<void>((resolve) => {
+      releaseEvents = resolve
+    })
+    const first = await service.generateFieldDraft(taskId, golden.fields[0]!.id)
+    expect(first.requestId).toBe('req-field-draft-1')
+    await expect(service.generateFieldDraft(taskId, golden.fields[0]!.id)).rejects.toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      details: { reason: 'field_draft_in_progress' }
+    })
+
+    // 收尾：放行事件流并等待终态（保证后台泵收束后再清理工作区）。
+    releaseEvents()
+    await vi.waitFor(
+      () => {
+        if (service.watchFieldDraft(taskId)?.status !== 'done') {
+          throw new Error('草稿会话尚未到达 done 终态')
+        }
+      },
+      { timeout: 2_000, interval: 10 }
+    )
+  })
+
+  it('触发失败（POST /field-draft 409 异字段仲裁）：拒绝抛错且不登记会话、不建立新订阅、任务状态零变化', async () => {
+    const { service, backend, taskId, fieldId } = await driveToRiskReview()
+    const before = service.getTask(taskId)
+    backend.fieldDraftError = {
+      code: 'TASK_INVALID_STATE',
+      message: '已有其他字段草稿正在生成',
+      status: 409,
+      retryable: false,
+      details: { reason: 'field_draft_in_progress' }
+    }
+    const eventsCallsBefore = backend.callsWith('GET', '/api/tasks/remote-task-1/events').length
+    await expect(service.generateFieldDraft(taskId, fieldId)).rejects.toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      retryable: false
+    })
+    // 受理失败：无会话、无推送出口事件、不新增 SSE 订阅（分析泵既有订阅不重复）。
+    expect(service.watchFieldDraft(taskId)).toBeNull()
+    expect(backend.callsWith('GET', '/api/tasks/remote-task-1/events')).toHaveLength(
+      eventsCallsBefore
+    )
+    // 任务状态零变化（触发失败不产生任务级副作用，可安全重试）。
+    expect(service.getTask(taskId)).toEqual(before)
   })
 })

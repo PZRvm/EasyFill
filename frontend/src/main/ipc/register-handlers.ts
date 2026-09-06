@@ -17,7 +17,11 @@ import { generationWatchSnapshotSchema } from '@shared/contracts/generation-stre
 import {
   addSourceFilesFromLibraryInputSchema,
   createTaskDraftInputSchema,
+  fieldDraftStreamPushSchema,
+  fieldDraftTriggerAckSchema,
+  fieldDraftWatchSnapshotSchema,
   fillTaskStateSchema,
+  generateFieldDraftInputSchema,
   submitReviewInputSchema,
   taskArtifactContentSchema,
   taskArtifactIdInputSchema,
@@ -252,6 +256,23 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     generationWatchSnapshotSchema.nullable(),
     ({ taskId }) => service.watchGeneration(taskId)
   )
+  // 风险字段 AI 草稿批次（2026-09-06）：字段草稿触发（Renderer invoke）——返回
+  // 202 受理回执 {fieldId, requestId?, streamPath?}（mock 链路无远端字段）；
+  // 输入/输出过冻结 zod，草稿流事件经 tasks:field-draft-stream 单向推送。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.generateFieldDraft,
+    generateFieldDraftInputSchema,
+    fieldDraftTriggerAckSchema,
+    ({ taskId, fieldId }) => service.generateFieldDraft(taskId, fieldId)
+  )
+  // 字段草稿订阅 invoke（镜像 watchGeneration）：返回运行中草稿会话快照
+  // （无会话为 null；终态保留可读，页面 reload 凭快照恢复显示）。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.watchFieldDraft,
+    taskIdInputSchema,
+    fieldDraftWatchSnapshotSchema.nullable(),
+    ({ taskId }) => service.watchFieldDraft(taskId)
+  )
   // 生成流推送桥（Main→Renderer 单向）：service 的进程内事件出口 → 所有窗口。
   // 负载 { taskId, event }，event 为 SSE 事件 DTO 的契约校验产物；该 Channel
   // 不注册 invoke handler，Renderer 只能经 preload 的 onGenerationStream 消费
@@ -259,6 +280,19 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   const unsubscribeGenerationStream = service.onGenerationStreamEvent((taskId, event) => {
     for (const window of BrowserWindow.getAllWindows()) {
       window.webContents.send(IPC_CHANNELS.tasks.generationStream, { taskId, event })
+    }
+  })
+
+  // 字段草稿流推送桥（Main→Renderer 单向）【风险字段 AI 草稿批次】：service 的
+  // 进程内事件出口 → 所有窗口。负载 {taskId, fieldId, event} 过
+  // fieldDraftStreamPushSchema 校验后转发（event 本体已在 service 会话登记表内
+  // 过 fieldDraftStreamEventSchema，此处对包装整体再校验一道是契约出口的统一
+  // 口径）；该 Channel 不注册 invoke handler，Renderer 只能经 preload 的
+  // onFieldDraftStream 消费（多窗口各自由 preload 过滤）。
+  const unsubscribeFieldDraftStream = service.onFieldDraftStreamEvent((taskId, fieldId, event) => {
+    const payload = fieldDraftStreamPushSchema.parse({ taskId, fieldId, event })
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send(IPC_CHANNELS.tasks.fieldDraftStream, payload)
     }
   })
 
@@ -324,6 +358,7 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   return () => {
     // 推送桥与 invoke handler 同生命周期：热重载/退出时一并解绑。
     unsubscribeGenerationStream()
+    unsubscribeFieldDraftStream()
     unsubscribeTaskStateChanged()
     for (const domain of Object.values(IPC_CHANNELS)) {
       for (const channel of Object.values(domain)) ipcMain.removeHandler(channel)

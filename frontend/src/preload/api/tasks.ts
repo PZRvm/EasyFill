@@ -1,6 +1,8 @@
 import { ipcRenderer } from 'electron'
 import type {
   CreateTaskDraftInput,
+  FieldDraftTriggerAck,
+  FieldDraftWatchSnapshot,
   FillTaskState,
   ReviewInput,
   TaskArtifactContent,
@@ -9,6 +11,7 @@ import type {
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import type {
+  FieldDraftStreamEvent,
   GenerationStreamEvent,
   GenerationWatchSnapshot
 } from '@shared/contracts/generation-stream'
@@ -30,6 +33,7 @@ export interface GenerationStreamPayload {
 // generationStreamEventSchema）；此处是 sandbox Preload 的轻量手写守卫——
 // sandbox 环境禁止第三方依赖（见 scripts/verify-preload-bundle.mjs），与
 // invokeEasyFill 的 isIpcResult 同一模式，只校验结构不展开字段级规则。
+// 事件类型集合为六事件冻结语法，生成流与字段草稿流共用（同一 SSE 端点复用）。
 const GENERATION_STREAM_EVENT_TYPES: ReadonlySet<string> = new Set([
   'meta',
   'status',
@@ -43,6 +47,39 @@ function isGenerationStreamPayload(value: unknown): value is GenerationStreamPay
   if (typeof value !== 'object' || value === null) return false
   const payload = value as { taskId?: unknown; event?: unknown }
   if (typeof payload.taskId !== 'string' || payload.taskId.length === 0) return false
+  const event = payload.event
+  if (typeof event !== 'object' || event === null) return false
+  const record = event as { event?: unknown; id?: unknown; data?: unknown }
+  return (
+    typeof record.event === 'string' &&
+    GENERATION_STREAM_EVENT_TYPES.has(record.event) &&
+    typeof record.id === 'number' &&
+    typeof record.data === 'object' &&
+    record.data !== null
+  )
+}
+
+/**
+ * tasks:field-draft-stream 推送负载【风险字段 AI 草稿批次】：taskId/fieldId 为
+ * 本地口径（camelCase 包装），event 为 SSE 事件 DTO 的契约校验产物（内部
+ * snake_case 原样，Renderer 消费方按此取值）。
+ */
+export interface FieldDraftStreamPayload {
+  taskId: string
+  fieldId: string
+  event: FieldDraftStreamEvent
+}
+
+/**
+ * 草稿推送的结构守卫（与 isGenerationStreamPayload 同款轻量手写校验）：sandbox
+ * Preload 禁止第三方依赖，完整 zod 校验在 Main 侧（事件进入会话登记表前统一过
+ * fieldDraftStreamEventSchema + 桥接处过 fieldDraftStreamPushSchema）。
+ */
+function isFieldDraftStreamPayload(value: unknown): value is FieldDraftStreamPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const payload = value as { taskId?: unknown; fieldId?: unknown; event?: unknown }
+  if (typeof payload.taskId !== 'string' || payload.taskId.length === 0) return false
+  if (typeof payload.fieldId !== 'string' || payload.fieldId.length === 0) return false
   const event = payload.event
   if (typeof event !== 'object' || event === null) return false
   const record = event as { event?: unknown; id?: unknown; data?: unknown }
@@ -127,6 +164,31 @@ export const tasksApi = Object.freeze({
     ipcRenderer.on(IPC_CHANNELS.tasks.generationStream, handlePush)
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.tasks.generationStream, handlePush)
+    }
+  },
+  // 风险字段 AI 草稿批次（2026-09-06）：触发字段草稿（Renderer invoke）——Main
+  // 完成守卫、multipart 重传与 202 受理后返回触发回执 {fieldId, requestId?,
+  // streamPath?}（mock 链路无远端字段）；流式正文经 onFieldDraftStream 推送。
+  generateFieldDraft: (taskId: string, fieldId: string): Promise<FieldDraftTriggerAck> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.generateFieldDraft, { taskId, fieldId }),
+  // 字段草稿订阅 invoke（镜像 watchGeneration）：返回运行中草稿会话快照（含已
+  // 累积 draftText；无会话为 null，终态保留可读），页面 reload 凭快照恢复显示。
+  watchFieldDraft: (taskId: string): Promise<FieldDraftWatchSnapshot | null> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.watchFieldDraft, { taskId }),
+  // Main→Renderer 单向推送订阅（镜像 onGenerationStream）：负载 {taskId, fieldId,
+  // event} 已在 Main 侧过 fieldDraftStreamPushSchema 校验，此处再做 sandbox 边界
+  // 的轻量结构守卫；返回解绑函数，页面 unmount 必须调用防止监听泄漏。
+  onFieldDraftStream: (listener: (payload: FieldDraftStreamPayload) => void): (() => void) => {
+    const handlePush = (_event: unknown, payload: unknown): void => {
+      if (!isFieldDraftStreamPayload(payload)) {
+        console.warn('[EasyFill Preload] 收到未通过结构校验的草稿流推送，已丢弃')
+        return
+      }
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.tasks.fieldDraftStream, handlePush)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.tasks.fieldDraftStream, handlePush)
     }
   },
   // 任务状态变更推送【用户实测反馈 2026-09-06】：Main 侧后台执行体（分析泵）改变

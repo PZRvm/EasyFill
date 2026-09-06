@@ -33,7 +33,7 @@ describe('类型化 Preload API', () => {
     electronMocks.removeListener.mockReset()
   })
 
-  it('39 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('42 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -90,6 +90,12 @@ describe('类型化 Preload API', () => {
     // 任务状态变更推送【用户实测反馈 2026-09-06】：同款推送订阅模式并立即解绑。
     const unsubscribeTaskStateChanged = tasksApi.onTaskStateChanged(() => undefined)
     unsubscribeTaskStateChanged()
+    // 风险字段 AI 草稿批次（2026-09-06）：generateFieldDraft/watchFieldDraft 走
+    // invoke 信封；onFieldDraftStream 为推送订阅（不产生 invoke 调用）并立即解绑。
+    await tasksApi.generateFieldDraft('task-1', 'field-1')
+    await tasksApi.watchFieldDraft('task-1')
+    const unsubscribeFieldDraftStream = tasksApi.onFieldDraftStream(() => undefined)
+    unsubscribeFieldDraftStream()
     await libraryApi.addFiles()
     await libraryApi.list()
     await libraryApi.get('library-entry-1')
@@ -100,12 +106,13 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 channel 表 22→23、公开方法 39→40（SSE 批次 22/39 + stateChanged 推送）：
-    // watchGeneration（invoke）+ onGenerationStream（推送订阅）落地，channel 唯一无重复。
-    expect(taskChannels).toHaveLength(23)
+    // tasks 域 channel 表 23→26、公开方法 40→42（SSE 批次 22/39 + stateChanged 推送；
+    // 草稿批次 +generateFieldDraft/watchFieldDraft 两 invoke 与 fieldDraftStream 推送）：
+    // channel 唯一无重复，新增方法全部绑定固定 Channel。
+    expect(taskChannels).toHaveLength(26)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     // 推送订阅绑定固定 Channel；解绑必须复用同一 handler 引用（removeListener 语义）。
-    expect(electronMocks.on).toHaveBeenCalledTimes(2)
+    expect(electronMocks.on).toHaveBeenCalledTimes(3)
     expect(electronMocks.on).toHaveBeenNthCalledWith(
       1,
       IPC_CHANNELS.tasks.generationStream,
@@ -116,9 +123,15 @@ describe('类型化 Preload API', () => {
       IPC_CHANNELS.tasks.stateChanged,
       expect.any(Function)
     )
+    expect(electronMocks.on).toHaveBeenNthCalledWith(
+      3,
+      IPC_CHANNELS.tasks.fieldDraftStream,
+      expect.any(Function)
+    )
     const pushHandler = electronMocks.on.mock.calls[0][1]
     const statePushHandler = electronMocks.on.mock.calls[1][1]
-    expect(electronMocks.removeListener).toHaveBeenCalledTimes(2)
+    const fieldDraftPushHandler = electronMocks.on.mock.calls[2][1]
+    expect(electronMocks.removeListener).toHaveBeenCalledTimes(3)
     expect(electronMocks.removeListener).toHaveBeenNthCalledWith(
       1,
       IPC_CHANNELS.tasks.generationStream,
@@ -128,6 +141,11 @@ describe('类型化 Preload API', () => {
       2,
       IPC_CHANNELS.tasks.stateChanged,
       statePushHandler
+    )
+    expect(electronMocks.removeListener).toHaveBeenNthCalledWith(
+      3,
+      IPC_CHANNELS.tasks.fieldDraftStream,
+      fieldDraftPushHandler
     )
     expect(electronMocks.invoke.mock.calls).toEqual([
       [IPC_CHANNELS.system.checkStartup, undefined],
@@ -164,6 +182,8 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.readArtifactContent, { taskId: 'task-1', artifactId: 'artifact-1' }],
       [IPC_CHANNELS.tasks.delete, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.watchGeneration, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.generateFieldDraft, { taskId: 'task-1', fieldId: 'field-1' }],
+      [IPC_CHANNELS.tasks.watchFieldDraft, { taskId: 'task-1' }],
       [IPC_CHANNELS.library.addFiles, undefined],
       [IPC_CHANNELS.library.list, undefined],
       [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],
