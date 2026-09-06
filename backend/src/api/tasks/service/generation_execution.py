@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.tasks.schema.analysis import AnalysisResultData
+from src.api.tasks.schema.field_draft import FieldDraftResultData
 from src.api.tasks.schema.generation import (
     GenerationResultData,
     GenerationStreamCancelled,
@@ -91,17 +92,19 @@ _EVENT_MODELS: dict[str, type[BaseModel]] = {
 
 
 class _StreamDonePayload(BaseModel):
-    """done 事件载荷的联合校验【阶段 6 步骤 8】：生成与填表二选一。
+    """done 事件载荷的联合校验【阶段 6 步骤 8 / 草稿批次步骤 2】：生成/填表/字段草稿三选一。
 
     - 生成流：result = GenerationResultData（markdown + artifact_meta 形状）；
-    - 填表流：result = AnalysisResultData（fields 形状，不发布 delta）。
-    两者结构互斥（必填键不重叠），Pydantic 联合按先 Generation 后 Analysis
-    的顺序尝试；extra=forbid 防止发布方夹带未冻结键。
+    - 填表流：result = AnalysisResultData（fields 形状，不发布 delta）；
+    - 字段草稿流【风险字段 AI 草稿批次】：result = FieldDraftResultData
+      （task_id + field_id + draft_text 形状，meta→status×2→delta×N→done）。
+    三者结构互斥（必填键不重叠），Pydantic 联合按先 Generation 后 Analysis
+    再 FieldDraft 的顺序尝试；extra=forbid 防止发布方夹带未冻结键。
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    result: GenerationResultData | AnalysisResultData
+    result: GenerationResultData | AnalysisResultData | FieldDraftResultData
 
 
 _EVENT_MODELS["done"] = _StreamDonePayload

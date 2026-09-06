@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEasyFillError } from '@shared/errors'
-import { createTaskApi, mapRemoteTaskError, type TriggerAnalysisRequest } from './task-api'
+import {
+  createTaskApi,
+  mapRemoteTaskError,
+  type TriggerAnalysisRequest,
+  type TriggerFieldDraftRequest
+} from './task-api'
 import type { BackendClient } from '../services/backend-client/client'
 
 // task-api 单元测试【阶段 5 步骤 9 传输封装 / 步骤 10 契约对表与映射层】：
@@ -840,5 +845,193 @@ describe('task-api 阶段 6 analyze 错误码映射', () => {
   it('FORM_SCHEMA_INVALID 不入映射表：原码直传（客户端本地构建产物缺陷，语义清晰）', () => {
     const error = createEasyFillError('FORM_SCHEMA_INVALID', '表单结构非法', false)
     expect(mapRemoteTaskError(error)).toEqual(error)
+  })
+})
+
+// ===== 风险字段 AI 草稿（triggerFieldDraft 202 受理） ============================
+// 断言口径：multipart 双域形状（files 多文件部件 + request 表单域＝冻结 JSON 串、
+// 可选约束缺省整体省略）、202 受理载荷经冻结 schema 映射为 camelCase 回执（幂等
+// 重复触发回执一致）、违背冻结契约拒绝、失败信封穿透与错误码既有行覆盖、
+// 任务 ID 注入守卫。既有用例零改动（仅追加）。
+
+describe('task-api triggerFieldDraft（风险字段 AI 草稿 202 受理）', () => {
+  /** 全量声明约束的触发输入工厂（files 由用例注入真实临时文件）。 */
+  const buildInput = (files: TriggerFieldDraftRequest['files']): TriggerFieldDraftRequest => ({
+    taskId: 'task-1',
+    files,
+    request: {
+      fieldId: 'f-remark',
+      maxLength: 300,
+      dataType: 'string',
+      generative: true
+    }
+  })
+
+  /** 与后端 FieldDraftAcceptedData 冻结形状一致的 202 受理载荷（同字段幂等口径）。 */
+  const acceptedPayload = {
+    task_id: 'remote-uuid-1',
+    field_id: 'f-remark',
+    request_id: 'req-uuid-1',
+    stream_path: '/api/tasks/remote-uuid-1/events'
+  }
+
+  it('POST /api/tasks/{id}/field-draft，multipart 携带 files 部件 + request JSON 串，202 载荷映射为 camelCase 回执，幂等重复触发回执一致', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'easyfill-task-api-draft-'))
+    tempDirs.push(dir)
+    const firstPath = join(dir, '个人简历.docx')
+    const secondPath = join(dir, '成绩单.pdf')
+    await writeFile(firstPath, 'resume-bytes', 'utf8')
+    await writeFile(secondPath, 'transcript-bytes', 'utf8')
+    const files: TriggerFieldDraftRequest['files'] = [
+      {
+        fileName: '个人简历.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        absolutePath: firstPath
+      },
+      { fileName: '成绩单.pdf', mimeType: 'application/pdf', absolutePath: secondPath }
+    ]
+
+    // 同字段在跑时服务端幂等返回同一载荷：桩按调用次序回放两份相同响应。
+    const { client, request } = stubClient([acceptedPayload, acceptedPayload])
+    const api = createTaskApi({ client })
+
+    const accepted = await api.triggerFieldDraft(buildInput(files))
+
+    const [path, init] = request.mock.calls[0] as unknown as [string, RequestInit]
+    expect(path).toBe('/api/tasks/task-1/field-draft')
+    expect(init.method).toBe('POST')
+    // multipart 双域断言：files 为多文件部件（真实字节 + 展示文件名），request 为
+    // 冻结 JSON 串（snake_case 键、可选约束全就位，键序与实现组装一致）。
+    expect(init.body).toBeInstanceOf(FormData)
+    const form = init.body as FormData
+    const entries = form.getAll('files') as File[]
+    expect(entries).toHaveLength(2)
+    expect(entries.map((file) => file.name)).toEqual(['个人简历.docx', '成绩单.pdf'])
+    expect(entries.map((file) => file.type)).toEqual([
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/pdf'
+    ])
+    await expect(entries[0].text()).resolves.toBe('resume-bytes')
+    await expect(entries[1].text()).resolves.toBe('transcript-bytes')
+    expect(form.get('request')).toBe(
+      JSON.stringify({
+        field_id: 'f-remark',
+        max_length: 300,
+        data_type: 'string',
+        generative: true
+      })
+    )
+    // 202 回执映射：受理载荷不含正文，camelCase 三键即触发侧全部事实
+    // （requestId 供草稿泵绑定流防错接，streamPath 直交 openEventStream）。
+    expect(accepted).toEqual({
+      fieldId: 'f-remark',
+      requestId: 'req-uuid-1',
+      streamPath: '/api/tasks/remote-uuid-1/events'
+    })
+
+    // 幂等重复触发：服务端同载荷 → 客户端回执逐键一致（不做二次加工）。
+    await expect(api.triggerFieldDraft(buildInput(files))).resolves.toEqual(accepted)
+  })
+
+  it('可选约束缺省时 request 域仅携带 field_id（服务端 extra=forbid，多余键不得上送）', async () => {
+    const { client, request } = stubClient([acceptedPayload])
+    await createTaskApi({ client }).triggerFieldDraft({
+      taskId: 'task-1',
+      files: [],
+      request: { fieldId: 'f-remark' }
+    })
+
+    const init = request.mock.calls[0]?.[1] as RequestInit
+    const form = init.body as FormData
+    expect(form.getAll('files')).toHaveLength(0)
+    // 最小形态锁定：max_length/data_type/generative 缺省时键整体省略。
+    expect(form.get('request')).toBe(JSON.stringify({ field_id: 'f-remark' }))
+  })
+
+  it('202 载荷违背冻结契约（缺 stream_path / 缺 request_id / 多余 status 键）：Zod 校验拒绝，不产出半映射回执', async () => {
+    const missingPath = {
+      task_id: 'remote-uuid-1',
+      field_id: 'f-remark',
+      request_id: 'req-uuid-1'
+    }
+    const missingRequestId = {
+      task_id: 'remote-uuid-1',
+      field_id: 'f-remark',
+      stream_path: '/api/tasks/remote-uuid-1/events'
+    }
+    // field-draft 受理载荷无 status 字段（与 generate/analyze 受理不同型），多余键按 strict 拒绝。
+    const extraKey = { ...acceptedPayload, status: 'generating' }
+    for (const payload of [missingPath, missingRequestId, extraKey]) {
+      const { client } = stubClient([payload])
+      await expect(
+        createTaskApi({ client }).triggerFieldDraft({
+          taskId: 'task-1',
+          files: [],
+          request: { fieldId: 'f-remark' }
+        })
+      ).rejects.toBeInstanceOf(Error)
+    }
+  })
+
+  it('失败信封：客户端抛出的 409 仲裁错误原样穿透（码归一在服务层 mapRemoteTaskError）', async () => {
+    const request = vi.fn().mockRejectedValue(
+      createEasyFillError('TASK_INVALID_STATE', '另一字段草稿生成中，请稍后重试', false, {
+        reason: 'field_draft_in_progress'
+      })
+    )
+    await expect(
+      createTaskApi({ client: { request } as unknown as BackendClient }).triggerFieldDraft({
+        taskId: 'task-1',
+        files: [],
+        request: { fieldId: 'f-remark' }
+      })
+    ).rejects.toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      retryable: false,
+      details: { reason: 'field_draft_in_progress' }
+    })
+  })
+
+  it('任务 ID 含路径注入字符：在发起请求前即被拒绝（与既有方法同一守卫）', async () => {
+    const { client, request } = stubClient()
+    await expect(
+      createTaskApi({ client }).triggerFieldDraft({
+        taskId: '../field-draft',
+        files: [],
+        request: { fieldId: 'f-remark' }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT', retryable: false })
+    expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('task-api field-draft 失败信封错误码映射（既有行覆盖确认）', () => {
+  it('409 TASK_INVALID_STATE（field_draft_in_progress）：原码与 details 直传（异字段并发仲裁口径）', () => {
+    const error = createEasyFillError('TASK_INVALID_STATE', '另一字段草稿生成中', false, {
+      reason: 'field_draft_in_progress'
+    })
+    expect(mapRemoteTaskError(error)).toEqual(error)
+  })
+
+  it('FILE_UNSUPPORTED（file_count_exceeded）：命中既有行归一来源读取失败族，服务端文案保留', () => {
+    const mapped = mapRemoteTaskError(
+      createEasyFillError('FILE_UNSUPPORTED', '来源文件数量超出单次请求上限', false, {
+        reason: 'file_count_exceeded',
+        max_files: 8,
+        file_count: 9
+      })
+    )
+    expect(mapped).toMatchObject({ code: 'TASK_FILE_READ_FAILED', retryable: true })
+    expect(mapped.message).toBe('来源文件数量超出单次请求上限')
+    expect(mapped.details).toEqual({ reason: 'file_count_exceeded', max_files: 8, file_count: 9 })
+  })
+
+  it('PROVIDER_TIMEOUT / PROVIDER_INVALID_OUTPUT：直传原码（草稿执行段错误经 SSE error 事件推送）', () => {
+    for (const retryable of [true, false]) {
+      const error = createEasyFillError('PROVIDER_TIMEOUT', '模型调用超时', retryable)
+      expect(mapRemoteTaskError(error)).toEqual(error)
+    }
+    const outputInvalid = createEasyFillError('PROVIDER_INVALID_OUTPUT', '模型输出未过校验', true)
+    expect(mapRemoteTaskError(outputInvalid)).toEqual(outputInvalid)
   })
 })

@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LibraryEntry, LibraryQuery } from '@shared/contracts/library'
 import { DEFAULT_PAGE_SIZE } from '@shared/contracts/pagination'
+import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { FillTaskState, TaskFile } from '@shared/contracts/task'
 import { StyleProvider } from '../../app/providers/StyleProvider'
 
@@ -37,8 +38,18 @@ const sessionStub = vi.hoisted(() => ({
 vi.mock('../../app/providers/session-context', () => ({
   useSession: () => sessionStub
 }))
+// AppShell 上下文桩（对齐 sessionStub 的 hoisted 手法）：默认无 Provider，
+// 保持既有用例口径；来源上限说明用例按需覆写 appShellStub.provider，
+// 覆盖 maxFilesPerRequest 有无两个分支（用后必须复位，防止跨用例泄漏）。
+const appShellStub = vi.hoisted(() => ({
+  provider: null as ProviderDescriptor | null
+}))
 vi.mock('../../app/app-shell-context', () => ({
-  useAppShellContext: () => ({ provider: null, startup: null, aiTaskAvailable: true })
+  useAppShellContext: () => ({
+    provider: appShellStub.provider,
+    startup: null,
+    aiTaskAvailable: true
+  })
 }))
 
 import { TaskCreateView } from './index'
@@ -1069,5 +1080,85 @@ describe('资料库回链与删除韧性（来源行三态）', () => {
         'task-resume-source-missing'
       )
     )
+  })
+})
+
+// ===== 来源材料文件数上限说明与页头容量文案退役【步骤 6，2026-09】=====
+// 上限说明动态取 provider.capabilities.maxFilesPerRequest：能力存在渲染确切
+// 数字，缺失兜底中性口径；页头"容量不通过"的失实门禁承诺已退役，不再出现。
+describe('来源材料文件数上限说明与容量文案退役', () => {
+  // Mock Provider 描述符（脱敏形态，对齐 providerDescriptorSchema 契约）：
+  // 能力声明 maxFilesPerRequest = 8，视图只消费这一个能力位，其余给合法值。
+  const providerWithFileLimit: ProviderDescriptor = {
+    providerId: 'mock',
+    displayName: 'Mock Provider',
+    adapterVersion: '1.0.0',
+    modelId: 'easyfill-direct-mock-v1',
+    capabilities: {
+      structuredOutput: true,
+      textInput: true,
+      imageInput: true,
+      maxFilesPerRequest: 8,
+      authModes: ['api_key']
+    },
+    health: 'healthy',
+    authStatus: 'valid'
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    // 共享桩复位：本组默认无 Provider（兜底分支），单用例内再覆写为带能力描述符。
+    appShellStub.provider = null
+    apiMocks.tasks.createDraft.mockResolvedValue(createTask())
+    apiMocks.tasks.get.mockResolvedValue(createTask())
+    apiMocks.library.list.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: DEFAULT_PAGE_SIZE
+    })
+  })
+
+  afterEach(() => {
+    appShellStub.provider = null
+    cleanup()
+  })
+
+  it('能力存在时说明渲染确切数字：maxFilesPerRequest=8 → 最多 8 个文件', () => {
+    appShellStub.provider = providerWithFileLimit
+    renderView()
+
+    // 数字来自当前 Provider 能力值，且与既有格式说明合为一条自然文案。
+    expect(
+      screen.getByText(
+        /整批上传（目标表 \+ 来源材料合计）最多 8 个文件，超出将被当前 Provider 拒绝/
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/支持 PDF、Word、Excel、TXT、Markdown 与图片，可一次选择多份/)
+    ).toBeInTheDocument()
+  })
+
+  it('能力缺失时兜底中性口径，不渲染任何具体数字', () => {
+    renderView()
+
+    expect(screen.getByText(/文件数量上限以当前 Provider 为准/)).toBeInTheDocument()
+    expect(screen.queryByText(/最多 \d+ 个文件/)).not.toBeInTheDocument()
+  })
+
+  it('页头退役"容量不通过"失实口径：填表与生成分支均为整批发送事实口径', async () => {
+    const user = userEvent.setup()
+    renderView()
+
+    // 填表分支：失实门禁承诺不再出现，页头改为如实说明点击开始后的发送行为。
+    expect(screen.queryByText(/容量不通过/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText(/点击开始后目标表与全部来源材料将整批发送给当前 Provider/)
+    ).toBeInTheDocument()
+
+    // 生成分支同理对齐其语义（无目标表），旧容量文案同样不再出现。
+    await user.click(screen.getByRole('radio', { name: /生成任务/ }))
+    expect(screen.queryByText(/容量不通过/)).not.toBeInTheDocument()
+    expect(screen.getByText(/点击开始后全部来源材料将整批发送给当前 Provider/)).toBeInTheDocument()
   })
 })

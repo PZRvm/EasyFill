@@ -4,6 +4,7 @@ import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from 
 import {
   analysisAcceptedDataSchema,
   analysisResultDataSchema,
+  fieldDraftAcceptedDataSchema,
   generationAcceptedDataSchema
 } from '@shared/contracts/generation-stream'
 import type {
@@ -36,6 +37,11 @@ import type { BackendClient } from '../services/backend-client/client'
 // 阶段 6 填表接入（2026-09-06）：新增 triggerAnalysis（POST /analyze 202 受理，
 // 客户端构建的 Form Schema 以 snake_case 声明整体提交）与 GET 状态可选
 // analysis_result 恢复通道（决策载荷映射为既有 FieldDecision 消费形状）。
+//
+// 风险字段 AI 草稿批次（2026-09-06）：新增 triggerFieldDraft（POST /field-draft
+// 202 受理，multipart 重传来源材料 + 声明约束表单域），草稿正文经 streamPath
+// 指向的既有 events SSE 流以 delta/done 推送——订阅由 easyfill-service 的草稿泵
+// 经 BackendClient.openEventStream 完成（与 generate/analyze 同一分工）。
 
 /** 远端任务类型（对齐 remote_task.task_type：填表 / 生成）。 */
 export type RemoteTaskType = 'form_fill' | 'generate'
@@ -141,6 +147,42 @@ export interface RemoteAnalysisResult {
   fields: FieldDecision[]
 }
 
+/**
+ * 字段草稿声明约束（multipart request 表单域 JSON 的客户端形状；对应后端
+ * FieldDraftRequest，extra=forbid）。只携带"客户端本地 Form Schema 才有的约束"，
+ * label/required 等展示事实由服务端从 analyzed 检查点取，不上送防自述漂移。
+ */
+export interface FieldDraftDeclaration {
+  /** 目标字段 ID（与 Form Schema 字段 ID 同口径，≤64 字符）。 */
+  fieldId: string
+  /** 长度约束（缺省不约束；来自客户端 Form Schema 的 max_length）。 */
+  maxLength?: number
+  /** 数据类型（缺省不约束；可解析性口径同 FormFieldData）。 */
+  dataType?: 'string' | 'number' | 'date' | 'boolean'
+  /** 是否生成性字段（缺省不约束；影响服务端提示口径）。 */
+  generative?: boolean
+}
+
+/** 触发字段草稿输入（客户端字段名；request 域发送时映射为服务端 snake_case）。 */
+export interface TriggerFieldDraftRequest {
+  taskId: string
+  /** 来源材料受控副本（analyzed 后服务端零留存，草稿材料需一次性重传过境）。 */
+  files: TaskFileUploadEntry[]
+  /** 声明约束（multipart request 表单域，序列化为冻结 JSON 串）。 */
+  request: FieldDraftDeclaration
+}
+
+/**
+ * POST /api/tasks/{id}/field-draft 202 受理载荷（映射后；风险字段 AI 草稿批次）。
+ * 形状与 shared 契约的 fieldDraftTriggerAckSchema 兼容（real 链路两远端字段必有）：
+ * requestId 供草稿泵绑定流防错接（首条 meta 比对），streamPath 直交 openEventStream。
+ */
+export interface RemoteFieldDraftAccepted {
+  fieldId: string
+  requestId: string
+  streamPath: string
+}
+
 /** 任务域 API 对外形状。 */
 export interface TaskApi {
   /** POST /api/tasks：创建远程任务并固定 Provider Binding。 */
@@ -161,6 +203,12 @@ export interface TaskApi {
    * 202 受理即返回；决策正文经 streamPath 指向的 SSE 事件流以 done 事件推送。
    */
   triggerAnalysis(request: TriggerAnalysisRequest): Promise<RemoteAnalysisAccepted>
+  /**
+   * POST /api/tasks/{id}/field-draft（风险字段 AI 草稿批次）：multipart 重传来源
+   * 材料 + 声明约束，202 受理即返回；草稿正文经 streamPath 指向的 SSE 事件流以
+   * delta/done 推送（订阅由服务层草稿泵完成，本方法不自带订阅出口）。
+   */
+  triggerFieldDraft(request: TriggerFieldDraftRequest): Promise<RemoteFieldDraftAccepted>
   /** GET /api/tasks/{id}：查询远端任务状态（脱敏视图，绑定四元组随载荷返回）。 */
   getTaskStatus(taskId: string): Promise<RemoteTaskStatus>
   /** POST /api/tasks/{id}/cancel：取消远端调用并触发临时文件清理。 */
@@ -268,6 +316,15 @@ const taskCancelledDataSchema = z
 //   GENERATION_OUTPUT_INVALID 是阶段 5 生成语境产物，阶段 6 起分析失败也走该码，
 //   显示生成码会误导；服务端码自明（模型输出未过校验），retryable 随服务端信封
 //   （校验器违规 502 retryable=true，同输入可重试）。
+//
+// 风险字段 AI 草稿批次（2026-09-06，field-draft 受理层错误码处理口径登记）：
+// 零新增行，既有表已全覆盖——
+// - 409 TASK_INVALID_STATE（details.reason=field_draft_in_progress，异字段并发
+//   仲裁）：按既有口径直传原码（语义一致，服务端 retryable=false 如实保留）；
+// - FILE_UNSUPPORTED / FILE_UNREADABLE（含 file_count_exceeded / 超总量 reason，
+//   服务端复用同一码族）：命中既有行归一 TASK_FILE_READ_FAILED；
+// - PROVIDER_TIMEOUT / PROVIDER_INVALID_OUTPUT：直传原码（草稿执行段错误经
+//   SSE error 事件推送，不走本触发响应）。
 const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: boolean }>> = {
   // 文件级适配/读取失败（服务端 FILE_* / 容量无法精算）→ 客户端来源读取失败
   FILE_UNSUPPORTED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
@@ -496,6 +553,52 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
         status: parsed.status,
         streamPath: parsed.stream_path,
         analysisVersion: parsed.analysis_version
+      }
+    },
+
+    async triggerFieldDraft(request: TriggerFieldDraftRequest): Promise<RemoteFieldDraftAccepted> {
+      // multipart 组装沿用 uploadTaskFiles 范式：files 多文件部件由 Main 读取受控
+      // 副本字节流（Content-Type 交由 fetch 生成随机 boundary）；request 表单域为
+      // 冻结 JSON 串——可选约束缺省时键整体省略（与 analyze 请求体口径一致），
+      // 服务端 extra=forbid 会拒绝多余键，杜绝半约束脏提交。
+      const form = new FormData()
+      for (const file of request.files) {
+        const bytes = await readFile(file.absolutePath)
+        form.append(
+          'files',
+          new Blob([new Uint8Array(bytes)], { type: file.mimeType }),
+          file.fileName
+        )
+      }
+      form.append(
+        'request',
+        JSON.stringify({
+          field_id: request.request.fieldId,
+          ...(request.request.maxLength !== undefined
+            ? { max_length: request.request.maxLength }
+            : {}),
+          ...(request.request.dataType !== undefined
+            ? { data_type: request.request.dataType }
+            : {}),
+          ...(request.request.generative !== undefined
+            ? { generative: request.request.generative }
+            : {})
+        })
+      )
+      // 202 受理与 generate/analyze 同口径：BackendClient.request 对 2xx 成功信封
+      // 无特殊化（response.ok 覆盖 202、不进重试），失败信封照常归一为 EasyFillError
+      // 交由服务层 mapRemoteTaskError 查表；草稿正文不在本响应内（SSE 流推送）。
+      const data = await client.request<unknown>(taskPath(request.taskId, '/field-draft'), {
+        method: 'POST',
+        body: form
+      })
+      // 202 受理载荷复用 generation-stream 已导出的冻结 schema（不重复定义）；
+      // 幂等重复触发（同字段在跑）由服务端返回同一载荷，本层不做区分。
+      const parsed = fieldDraftAcceptedDataSchema.parse(data)
+      return {
+        fieldId: parsed.field_id,
+        requestId: parsed.request_id,
+        streamPath: parsed.stream_path
       }
     },
 

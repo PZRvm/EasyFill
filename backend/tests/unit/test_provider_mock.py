@@ -29,6 +29,7 @@ from src.agent.providers.base import (
 )
 from src.agent.providers.mock import (
     AI_TIMEOUT_FILE_MARKER,
+    FIELD_DRAFT_CHUNK_SIZE,
     GENERATION_MARKDOWN_MAX_LENGTH,
     INVALID_OUTPUT_FILE_MARKER,
     MOCK_ADAPTER_VERSION,
@@ -42,6 +43,7 @@ from src.agent.providers.mock import (
     build_generation_markdown,
 )
 from src.api.tasks.schema.analysis import AnalysisModelOutput
+from src.api.tasks.schema.field_draft import FIELD_DRAFT_MAX_TEXT_LENGTH, FieldDraftResultData
 from src.errors import (
     CODE_PROVIDER_INVALID_OUTPUT,
     CODE_PROVIDER_TIMEOUT,
@@ -820,3 +822,109 @@ class TestAnalysisFixtureFieldConstraints:
         )
         inferred = next(field for field in fixture.fields if field.field_id == "f3")
         assert len(inferred.proposed_value or "") <= 10
+
+
+# ---- 字段草稿流式分支（风险字段 AI 草稿批次步骤 2） ----------------------------
+
+
+def _draft_payload(*, max_length: int | None = None) -> dict:
+    """构造草稿执行段组装口径的载荷：field 事实/约束 + sources 清单。
+
+    与 task_service._build_field_draft_payload 的键形一致（Mock 只读不改）；
+    来源正文不参与草稿夹具构建（确定性只依赖字段标签与来源份数）。
+    """
+    field_decl: dict = {
+        "field_id": "field_intro",
+        "label": "个人简介",
+        "required": True,
+    }
+    if max_length is not None:
+        field_decl["max_length"] = max_length
+    return {
+        "task_id": "task-draft-1",
+        "analysis_version": 1,
+        "field": field_decl,
+        "sources": [
+            {"file_name": "奖学金申请材料.txt", "content": "材料正文一"},
+            {"file_name": "竞赛获奖证书.pdf", "content": "材料正文二"},
+        ],
+    }
+
+
+def _collect_draft_stream(payload: dict) -> list:
+    """收集 field_draft 流式事件（失败注入在流首抛出时直接冒泡）。"""
+    return list(
+        MockProvider().structured_generate_stream(
+            operation="field_draft", payload=payload, response_schema=FieldDraftResultData
+        )
+    )
+
+
+class TestFieldDraftStream:
+    """字段草稿流式分支：确定性草稿 + 12 字符分段 + maxLength 尊重 + 演示口径。"""
+
+    def test_draft_text_contains_label_source_count_and_demo_marker(self):
+        """草稿文本含字段标签与来源份数，且明示"演示草稿"口径。"""
+        events = _collect_draft_stream(_draft_payload())
+        final = events[-1]
+        assert isinstance(final, StreamFinal)
+        assert isinstance(final.result, FieldDraftResultData)
+        assert final.result.task_id == "task-draft-1"
+        assert final.result.field_id == "field_intro"
+        text = final.result.draft_text
+        assert "个人简介" in text
+        assert "2份" in text
+        assert "演示" in text
+
+    def test_chunks_are_twelve_chars_and_join_equals_final(self):
+        """切块口径：每段 ≤12 字符、全长段真实存在，段拼接与 final 逐字符一致。"""
+        events = _collect_draft_stream(_draft_payload())
+        deltas = [event for event in events if isinstance(event, StreamDelta)]
+        finals = [event for event in events if isinstance(event, StreamFinal)]
+        assert len(finals) == 1
+        assert events[-1] is finals[0]
+        assert len(deltas) >= 2
+        assert all(len(delta.text) <= FIELD_DRAFT_CHUNK_SIZE for delta in deltas)
+        # 全长段存在：切块粒度真实生效（非"整段单发"退化）
+        assert any(len(delta.text) == FIELD_DRAFT_CHUNK_SIZE for delta in deltas)
+        assert "".join(delta.text for delta in deltas) == finals[0].result.draft_text
+
+    def test_max_length_respected(self):
+        """字段长度约束尊重：max_length=20 时草稿截断到 20 字符内且非空。"""
+        events = _collect_draft_stream(_draft_payload(max_length=20))
+        final = events[-1]
+        assert isinstance(final, StreamFinal)
+        text = final.result.draft_text
+        assert 1 <= len(text) <= 20
+        # 截断后段拼接仍逐字符一致
+        deltas = [event for event in events if isinstance(event, StreamDelta)]
+        assert "".join(delta.text for delta in deltas) == text
+
+    def test_same_payload_deterministic(self):
+        """确定性契约：同载荷两次执行的事件序列与最终草稿逐字一致。"""
+        payload = _draft_payload()
+        first = _collect_draft_stream(payload)
+        second = _collect_draft_stream(dict(payload))
+        assert [type(event) for event in first] == [type(event) for event in second]
+        assert [e.text for e in first if isinstance(e, StreamDelta)] == [
+            e.text for e in second if isinstance(e, StreamDelta)
+        ]
+        assert first[-1].result.draft_text == second[-1].result.draft_text
+
+    def test_draft_text_within_contract_upper_bound(self):
+        """无约束时草稿文本落在冻结契约上限内（draft_text ≤ 2000）。"""
+        events = _collect_draft_stream(_draft_payload())
+        assert len(events[-1].result.draft_text) <= FIELD_DRAFT_MAX_TEXT_LENGTH
+
+    def test_failure_marker_raises_before_any_delta(self):
+        """失败注入与其余分支同源：来源名标记在流首生效，零 delta 收到。"""
+        payload = _draft_payload()
+        payload["sources"] = [{"file_name": f"材料{AI_TIMEOUT_FILE_MARKER}.txt", "content": "x"}]
+        collected: list = []
+        with pytest.raises(EasyFillError) as excinfo:
+            for event in MockProvider().structured_generate_stream(
+                operation="field_draft", payload=payload, response_schema=FieldDraftResultData
+            ):
+                collected.append(event)
+        assert excinfo.value.code == CODE_PROVIDER_TIMEOUT
+        assert collected == []

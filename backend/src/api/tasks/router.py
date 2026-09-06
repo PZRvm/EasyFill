@@ -23,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 from src.api.auth import require_auth
 from src.api.auth.service import session_factory_for
 from src.api.tasks.schema.analysis import AnalysisAcceptedData, AnalyzeTriggerData
+from src.api.tasks.schema.field_draft import FieldDraftAcceptedData, FieldDraftRequest
 from src.api.tasks.schema.generation import GenerateTriggerData, GenerationAcceptedData
 from src.api.tasks.schema.task_io import (
     FilesUploadedData,
@@ -50,6 +51,9 @@ from src.schemas.responses import build_success_envelope
 
 # 请求体非法的固定脱敏文案（不回显任何提交值）
 INVALID_TASK_REQUEST_MESSAGE = "请求参数无效：任务参数不符合要求"
+
+# field-draft 的 request 表单域缺失的固定文案（请求形状问题，亦不回显提交值）
+FIELD_DRAFT_REQUEST_REQUIRED_MESSAGE = "请求参数无效：必须携带 request 表单域"
 
 # 挂 /api 前缀：路由注册为 /tasks...，最终 URL 与 spec §4.10 冻结口径一致
 tasks_blueprint = Blueprint("tasks", __name__, url_prefix="/api")
@@ -112,6 +116,34 @@ def _extract_multipart_uploads() -> list[tuple[str, str, bytes]]:
         mime_type = storage.mimetype or ""
         uploads.append((storage.filename or "", mime_type, storage.read()))
     return uploads
+
+
+def _parse_field_draft_request() -> FieldDraftRequest:
+    """解析 field-draft 的 multipart ``request`` 表单域（FieldDraftRequest JSON 串）。
+
+    - 域缺失 → 400（请求形状问题）；非法 JSON / 非 JSON 对象 / 形状不符 →
+      400 INVALID_REQUEST（固定脱敏文案，不回显提交值——与 JSON 请求体同
+      纪律，multipart 域同样可能携带用户可控文本）。
+    """
+    raw = request.form.get("request")
+    if raw is None:
+        raise EasyFillError(
+            CODE_INVALID_REQUEST, FIELD_DRAFT_REQUEST_REQUIRED_MESSAGE, status_code=400
+        )
+    try:
+        parsed = json.loads(raw)
+    except ValueError as error:
+        raise EasyFillError(
+            CODE_INVALID_REQUEST, INVALID_TASK_REQUEST_MESSAGE, status_code=400
+        ) from error
+    if not isinstance(parsed, dict):
+        raise EasyFillError(CODE_INVALID_REQUEST, INVALID_TASK_REQUEST_MESSAGE, status_code=400)
+    try:
+        return FieldDraftRequest.model_validate(parsed)
+    except ValidationError as error:
+        raise EasyFillError(
+            CODE_INVALID_REQUEST, INVALID_TASK_REQUEST_MESSAGE, status_code=400
+        ) from error
 
 
 def _json_ok(payload: Any, *, status: int = 200) -> tuple[Any, int]:
@@ -199,6 +231,32 @@ def trigger_task_analysis(task_id: str):
         output_schema_version=data.output_schema_version,
     )
     AnalysisAcceptedData.model_validate(payload)
+    return _json_ok(payload, status=202)
+
+
+@tasks_blueprint.post("/tasks/<task_id>/field-draft")
+@require_auth
+def trigger_task_field_draft(task_id: str):
+    """触发字段草稿生成（202 受理 + SSE 流式，风险字段 AI 草稿批次步骤 2）。
+
+    multipart 双域：``files``（来源材料副本——analyzed 后服务端零留存，材料
+    过境即弃）+ ``request``（FieldDraftRequest 的 JSON 串，域缺失 → 400、
+    非法 JSON / 形状不符 → 400 固定脱敏文案，不回显提交值）。仅 form_fill +
+    analyzed 任务；同字段在跑幂等 202、异字段在跑 409（仲裁 reason=
+    field_draft_in_progress）。受理载荷为 FieldDraftAcceptedData（stream_path
+    指向既有 SSE 事件流端点），草稿增量与最终文本改由 delta/done 事件携带，
+    任务状态零迁移（analyzed 恒保持）。
+    """
+    data = _parse_field_draft_request()
+    payload = _build_task_service().field_draft(
+        g.user_id,
+        task_id,
+        request=data,
+        uploads=_extract_multipart_uploads(),
+        runtime=_provider_runtime(),
+        request_id=g.request_id,
+    )
+    FieldDraftAcceptedData.model_validate(payload)
     return _json_ok(payload, status=202)
 
 

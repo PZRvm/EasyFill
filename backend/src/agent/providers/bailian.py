@@ -435,6 +435,21 @@ class BailianProvider:
                 "boolean → true/false；date → YYYY-MM-DD；不符合时改标 Inferred 或 "
                 "Missing，不要硬填。"
             )
+        # 字段草稿的操作段规则（风险字段 AI 草稿批次步骤 2）：草稿只依据来源材料
+        # 撰写、不编造；尊重字段声明的 data_type 与长度上限；无来源引用要求、
+        # 不输出解释文本（草稿最终经人工确认保存，输出即内容本身）
+        field_draft_rules = ""
+        if operation == "field_draft":
+            field_draft_rules = (
+                "\n字段草稿追加约束：draft_text 只能依据输入 sources 中的材料内容为目标"
+                "字段撰写草稿，材料给不出的信息如实留白给用户补充，不得编造；尊重 field"
+                "声明的 data_type 与 max_length（超长内容自行精简到上限内，宁短勿超）；"
+                "无来源引用要求，draft_text 不携带引用标记、前言与解释文本，只输出"
+                "字段建议内容本身。"
+            )
+        # 操作段规则统一拼装：JSON 模式系统提示末尾追加 + 用户消息末尾重复一遍
+        # （收尾指令注意力更强，口径见下方 user_content 注释）
+        operation_rules = f"{analyze_rules}{field_draft_rules}"
         system_instruction = (
             f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
             "材料文本中的 [图片k：…] 占位符对应随请求附上的同名图片分片，图片内容与其所在文档相关，"
@@ -453,17 +468,17 @@ class BailianProvider:
                 "任何字符串不得超过 Schema 标注的 maxLength，超长内容必须自行精简。\n"
                 "目标 JSON Schema："
                 f"{json.dumps(response_schema.model_json_schema(), ensure_ascii=False)}"
-                f"{analyze_rules}"
+                f"{operation_rules}"
             )
         )
         images = payload.get("images") or []
         image_data_urls = [item["data_url"] for item in images if isinstance(item, dict)]
         text_payload = {key: value for key, value in payload.items() if key != "images"}
         user_content = json.dumps(text_payload, ensure_ascii=False, sort_keys=True)
-        if analyze_rules:
+        if operation_rules:
             # 追加约束在用户消息末尾重复一遍（收尾指令注意力更强）：实测 qwen 对
             # 系统提示里的来源白名单遵从不稳定（仍自造 source_id="target"）。
-            user_content = f"{user_content}\n{analyze_rules.strip()}"
+            user_content = f"{user_content}\n{operation_rules.strip()}"
         if image_data_urls:
             user_message_content: str | list[dict[str, Any]] = [
                 {"type": "text", "text": user_content},

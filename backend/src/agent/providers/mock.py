@@ -15,6 +15,11 @@
   来源引用回填声明 ``sources`` 的真实 source_id/file_name，location 按来源
   扩展名给五类形态（形态表见 ``_location_for_source_file`` 注释）；流式对
   分析分支退化为单块 final（填表流禁发 delta）；
+- 字段草稿分支（风险字段 AI 草稿批次 2026-09-06）：operation="field_draft"
+  时按载荷 ``field``（field_id/label/max_length）与来源份数产出确定性演示
+  草稿（明示演示口径、尊重 max_length 截断），按约 12 字符/段切 delta 逐段
+  yield、末块 yield final（段拼接与 final.draft_text 逐字符一致）；失败
+  注入与其余分支同源；
 - 失败注入与前端引擎同源：构造参数 failure 或来源文件名标记（"模拟AI超时" /
   "模拟结构化异常"）触发 ``PROVIDER_TIMEOUT`` / ``PROVIDER_INVALID_OUTPUT``，
   供工作流与集成测试复现失败路径（两个分支共用同一注入口径）；
@@ -75,6 +80,10 @@ MOCK_SUPPORTED_MIME_TYPES = (
 # 生成 Markdown 的确定性长度上限（对齐前端 GENERATION_MARKDOWN_MAX_LENGTH）：
 # 既约束绕过契约的超长输入，也让"输出为空或超长"校验有确定性合格线
 GENERATION_MARKDOWN_MAX_LENGTH = 20_000
+
+# 字段草稿流式的切块粒度（风险字段 AI 草稿批次冻结：约 12 字符/段）——只影响
+# delta 分段节奏，不改变产物内容（段拼接 == final.draft_text 逐字符一致）
+FIELD_DRAFT_CHUNK_SIZE = 12
 
 # 失败注入模式：none=正常；timeout=抛 PROVIDER_TIMEOUT；invalid_output=抛
 # PROVIDER_INVALID_OUTPUT（构造参数级注入，供测试直接控制）
@@ -156,6 +165,23 @@ def build_generation_markdown(source_file_names: Sequence[str], prompt: str, ver
     if len(markdown) > GENERATION_MARKDOWN_MAX_LENGTH:
         return markdown[:GENERATION_MARKDOWN_MAX_LENGTH]
     return markdown
+
+
+def build_field_draft_text(field_label: str, source_count: int, max_length: int | None) -> str:
+    """构建字段草稿的确定性演示文本（风险字段 AI 草稿批次步骤 2）。
+
+    口径（计划 §5 步骤 2 冻结）：草稿文本必须含字段标签与来源份数、明示
+    "演示草稿"性质（不冒充真实模型归纳），并尊重字段长度约束——max_length
+    有效时确定性截断到上限内（截断后非空由调用方 Schema 的 min_length 兜底，
+    此处再防一层空串）。同输入必同输出：不读时钟、不掺随机数。
+    """
+    text = (
+        f"依据{source_count}份来源材料整理的「{field_label}」草稿"
+        "（Mock 演示草稿，非真实模型归纳，请人工核对修改后保存）。"
+    )
+    if isinstance(max_length, int) and max_length > 0 and len(text) > max_length:
+        text = text[:max_length]
+    return text or "草稿"
 
 
 def _extract_source_file_names(payload: Mapping[str, Any]) -> list[str]:
@@ -577,6 +603,47 @@ class MockProvider:
                 retryable=False,
             ) from error
 
+    @staticmethod
+    def _validated_field_draft_model(
+        payload: Mapping[str, Any],
+        response_schema: type[BaseModel],
+    ) -> BaseModel:
+        """字段草稿分支的确定性草稿构建 + response_schema 校验（流式专用）。
+
+        载荷口径（task_service 草稿执行段组装）：field.field_id/label/max_length
+        + sources 清单——草稿文本由 ``build_field_draft_text`` 按字段事实与来源
+        份数确定性构建（不消费来源正文，图片分片按协议忽略）；候选值只含
+        task_id/field_id/draft_text 三键，schema 声明了无法确定性提供的必填
+        字段时校验失败，归一口径与其余分支完全一致（固定脱敏文案、不可重试）。
+        """
+        field_decl = payload.get("field")
+        if not isinstance(field_decl, Mapping):
+            field_decl = {}
+        draft_text = build_field_draft_text(
+            field_label=str(field_decl.get("label") or field_decl.get("field_id") or "目标字段"),
+            source_count=len(payload.get("sources") or []),
+            max_length=field_decl.get("max_length"),
+        )
+        candidate_pool: dict[str, Any] = {
+            "task_id": payload.get("task_id"),
+            "field_id": field_decl.get("field_id"),
+            "draft_text": draft_text,
+        }
+        candidate = {
+            field_name: value
+            for field_name, value in candidate_pool.items()
+            if field_name in response_schema.model_fields and value is not None
+        }
+        try:
+            return response_schema.model_validate(candidate)
+        except ValidationError as error:
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                INVALID_OUTPUT_MESSAGE,
+                status_code=502,
+                retryable=False,
+            ) from error
+
     def structured_generate(
         self,
         *,
@@ -614,13 +681,31 @@ class MockProvider:
           默认 0（构造注入），只影响节奏不影响内容；payload.images 按协议忽略；
         - 分析分支（阶段 6 步骤 6）：结构化决策无逐字渲染语义，按协议退化为
           "单块 final"——不发任何 delta（填表流禁发 delta 的契约与此一致），
-          final 同样先行校验，失败注入与校验失败在任何事件流出前抛出。
+          final 同样先行校验，失败注入与校验失败在任何事件流出前抛出；
+        - 字段草稿分支（草稿批次步骤 2）：operation="field_draft" 时按
+          ``FIELD_DRAFT_CHUNK_SIZE``（约 12 字符）切 delta 逐段 yield，段拼接
+          与 final.draft_text 逐字符一致；final 先行校验，失败注入与校验失败
+          在任何事件流出前抛出（与其余分支同口径）。
         """
         # 失败注入与确定性产物在流首一次性求值：错误在任何事件之前抛出
         self._raise_injected_failure(payload)
         if _is_analysis_payload(payload):
             # 分析分支：先构建并校验 final 模型，再直接流出单个 final
             final_model = self._validated_analysis_model(payload, response_schema)
+            yield StreamFinal(result=final_model)
+            return
+        if operation == "field_draft":
+            # 字段草稿分支（风险字段 AI 草稿批次步骤 2）：final 先行校验再流出
+            # （校验失败在首个事件前抛 PROVIDER_INVALID_OUTPUT），草稿文本按
+            # 约 12 字符/段切成 delta 序列逐段转发——间隔不需真实等待（默认 0，
+            # 流式节奏由消费方/测试控制；构造注入的块间延时同样生效），
+            # 段拼接与 final.draft_text 逐字符一致
+            final_model = self._validated_field_draft_model(payload, response_schema)
+            draft_text = final_model.draft_text
+            for start in range(0, len(draft_text), FIELD_DRAFT_CHUNK_SIZE):
+                if self._stream_chunk_delay_seconds > 0:
+                    time.sleep(self._stream_chunk_delay_seconds)
+                yield StreamDelta(text=draft_text[start : start + FIELD_DRAFT_CHUNK_SIZE])
             yield StreamFinal(result=final_model)
             return
         markdown = self._deterministic_markdown(payload)

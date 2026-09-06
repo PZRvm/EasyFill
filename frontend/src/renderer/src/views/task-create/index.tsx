@@ -918,6 +918,16 @@ export function TaskCreateView(): React.JSX.Element {
   const providerId = task?.providerBinding.providerId ?? provider?.providerId
   const modelId = task?.providerBinding.modelId ?? provider?.modelId
 
+  // 来源材料区说明【步骤 6，2026-09】：文件数上限动态取当前 Provider 能力
+  // （maxFilesPerRequest，上限按整批口径含目标表）；能力未声明（undefined）时
+  // 不编造数字，退回中性兜底口径，并与既有格式说明合并为一条自然文案。
+  const maxFilesPerRequest = provider?.capabilities.maxFilesPerRequest
+  const sourceSectionNote =
+    '支持 PDF、Word、Excel、TXT、Markdown 与图片，可一次选择多份；' +
+    (maxFilesPerRequest === undefined
+      ? '文件数量上限以当前 Provider 为准。'
+      : `整批上传（目标表 + 来源材料合计）最多 ${maxFilesPerRequest} 个文件，超出将被当前 Provider 拒绝。`)
+
   // 门禁提示：首道门按完整性收口（名称 → 生成提示词 → 填表目标表 → 来源 →
   // 隐私 → Provider），两种类型共享同一条链，避免双链文案漂移。
   const gateMessage = !name.trim()
@@ -960,11 +970,13 @@ export function TaskCreateView(): React.JSX.Element {
               {isRerunEditing ? '重新执行任务' : isGenerate ? '新建生成任务' : '新建填表任务'}
             </h1>
             <p className="task-create__description">
+              {/* 页头口径【容量门禁已退役，2026-09】：删去"容量不通过不会开始"的
+                  失实承诺，改为如实说明点击开始后的整批发送行为（生成分支无目标表）。 */}
               {isRerunEditing
                 ? '可移除或新增来源文件、修改任务提示词；保存并重新执行后会完整重跑并生成新版本，旧版本与产物保留可查。'
                 : isGenerate
-                  ? '用任务提示词告诉 AI 如何处理全部来源材料；容量不通过时，整批生成不会开始。'
-                  : '把一张目标表和全部来源材料放到同一个上下文中；容量不通过时，整批分析不会开始。'}
+                  ? '用任务提示词告诉 AI 如何处理全部来源材料；点击开始后全部来源材料将整批发送给当前 Provider。'
+                  : '把一张目标表和全部来源材料放到同一个上下文中；点击开始后目标表与全部来源材料将整批发送给当前 Provider。'}
             </p>
           </header>
         </div>
@@ -1125,9 +1137,8 @@ export function TaskCreateView(): React.JSX.Element {
                 <div className="task-create__section-head">
                   <div className="task-create__section-copy">
                     <h2 className="task-create__section-title">来源材料</h2>
-                    <p className="task-create__section-note">
-                      支持 PDF、Word、Excel、TXT、Markdown 与图片，可一次选择多份。
-                    </p>
+                    {/* 上限说明单文本节点渲染：能力存在时含确切数字，缺失时兜底中性口径。 */}
+                    <p className="task-create__section-note">{sourceSectionNote}</p>
                   </div>
                   <div className="task-create__source-actions">
                     {/* 文件入口随时可用【用户实测反馈】：必填校验收口在准备/开始

@@ -23,9 +23,17 @@
   并返回 202；执行段（声明侧轻量适配 → 填表工作流 → 产物复核 → analyzed
   落库 → 清暂存）在 generation_execution 的 easyfill-gen 后台线程运行，
   字段决策经 SSE done 事件携带（填表流不发布 delta），服务端唯一决策
-  留档位是该版本 analyzed 检查点的 field_decisions_json。
+  留档位是该版本 analyzed 检查点的 field_decisions_json；
+- 字段草稿触发（风险字段 AI 草稿批次步骤 2，2026-09-06）：form_fill +
+  analyzed 守卫、检查点字段命中守卫与并发仲裁（同字段幂等 202 / 异字段
+  409）通过后提交 easyfill-gen 执行段——材料过境暂存 → 轻量适配 →
+  status(adapt_inputs) → 载荷组装 → status(generate_output) →
+  structured_generate_stream 逐 delta 转发 → done{FieldDraftResultData}，
+  finally 清过境暂存；全程零状态迁移、零新增持久化（总线事件即全部痕迹，
+  草稿失败不改任务状态——草稿是建议不是答案，最终经人工确认保存）。
 """
 
+import base64
 import hashlib
 import logging
 import re
@@ -39,22 +47,33 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.agent.adaptation.embedded_images import (
+    MAX_EMBEDDED_IMAGE_BYTES,
+    MAX_TOTAL_IMAGE_BYTES,
+)
 from src.agent.adaptation.markitdown_adapter import (
     FILE_UNSUPPORTED_MESSAGE,
     AdaptedFile,
     adapt_source_file,
     normalize_mime_type,
 )
-from src.agent.providers.base import ProviderCapabilities
+from src.agent.providers.base import (
+    LLMProvider,
+    ProviderCapabilities,
+    StreamDelta,
+    StreamFinal,
+)
 from src.agent.providers.mock import MockProvider
-from src.agent.providers.registry import ProviderBinding
+from src.agent.providers.registry import ProviderBinding, ProviderRegistry
 from src.api.provider.service import load_active_status
 from src.api.tasks.schema.analysis import (
     ANALYSIS_OUTPUT_SCHEMA_VERSION,
+    AnalysisFieldDecision,
     AnalysisResultData,
     FormSchemaData,
     SourceDeclaration,
 )
+from src.api.tasks.schema.field_draft import FieldDraftRequest, FieldDraftResultData
 from src.api.tasks.schema.generation import GenerationArtifactMeta
 from src.api.tasks.schema.task_io import TASK_TYPE_FORM_FILL, TASK_TYPE_GENERATE
 from src.api.tasks.service.generation_execution import (
@@ -62,7 +81,7 @@ from src.api.tasks.service.generation_execution import (
     GenerationExecutionService,
     is_generation_cancelled,
 )
-from src.config import BACKEND_ROOT
+from src.config import BACKEND_ROOT, DevConfig
 from src.errors import (
     CODE_FILE_UNREADABLE,
     CODE_FILE_UNSUPPORTED,
@@ -78,7 +97,7 @@ from src.errors import (
     INTERNAL_ERROR_MESSAGE,
     EasyFillError,
 )
-from src.persistence.models import RemoteTask
+from src.persistence.models import RemoteTask, beijing_now
 from src.persistence.repositories import RemoteTaskRepository, WorkflowCheckpointRepository
 
 _logger = logging.getLogger(__name__)
@@ -106,6 +125,16 @@ TARGET_NOT_FOUND_MESSAGE = "目标表未在本批上传文件中找到"
 TARGET_NOT_XLSX_MESSAGE = "目标表必须是 .xlsx 工作簿文件"
 TARGET_NAME_AMBIGUOUS_MESSAGE = "目标表文件名在本批上传中出现多次，请调整文件名后重新上传"
 SOURCES_MISMATCH_MESSAGE = "来源文件声明与上传文件不一致，请核对后重试"
+
+# 风险字段 AI 草稿链路的对外固定脱敏文案（草稿批次步骤 2；错误码零新增——
+# 全部复用既有 INVALID_REQUEST / TASK_INVALID_STATE / PROVIDER_*，契约测试
+# 断言的稳定值，不含材料内容与草稿正文）
+FIELD_DRAFT_FOR_GENERATE_MESSAGE = "字段草稿只服务填表任务（task_type=form_fill）"
+FIELD_DRAFT_NOT_ANALYZED_MESSAGE = "字段草稿要求任务已完成分析（analyzed）"
+FIELD_NOT_IN_DECISIONS_MESSAGE = "目标字段不在本版本分析决策中"
+FIELD_DRAFT_IN_PROGRESS_MESSAGE = "另一字段的草稿正在生成，请等待完成后再试"
+FIELD_DRAFT_STREAM_FINAL_MISSING_MESSAGE = "草稿流式输出缺少有效的终态结果"
+FIELD_DRAFT_OUTPUT_INVALID_MESSAGE = "草稿结果为空或与请求字段不一致"
 
 
 # ============================================================================
@@ -638,6 +667,67 @@ class AnalysisRunner(Protocol):
     ) -> AnalysisOutput: ...
 
 
+# ============================================================================
+# 字段草稿执行上下文与并发仲裁登记（风险字段 AI 草稿批次步骤 2）
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class FieldDraftContext:
+    """字段草稿执行上下文（闭包随执行段进入 easyfill-gen 线程栈）。
+
+    - field_label/field_required 是 analyzed 检查点决策快照事实（服务端权威，
+      不采信客户端自述展示事实）；max_length/data_type/generative 是客户端
+      本地 Form Schema 才有的声明约束（可空，未上送即不携带）；
+    - uploads 为 multipart 重传的来源材料副本——analyzed 后服务端零材料留存
+      （分析成功即清暂存），草稿材料经本上下文过境：只活在请求栈与执行线程
+      栈，禁入任何日志/检查点/持久层，执行结束随暂存清理一并丢弃；
+    - 无自由文本指令字段：提示由服务端以字段事实 + 声明约束组装，杜绝提示
+      注入面（计划 §2.2 冻结取舍）。
+    """
+
+    task_id: str
+    analysis_version: int
+    field_id: str
+    field_label: str
+    field_required: bool
+    max_length: int | None
+    data_type: str | None
+    generative: bool | None
+    request_id: str
+    provider_binding: dict[str, str]
+    uploads: tuple[tuple[str, str, bytes], ...]
+
+
+# 进程级草稿在跑登记（并发仲裁的事实源）：task_id → (field_id, request_id)。
+# 为什么不读总线 meta：meta 载荷是冻结契约 GenerationStreamMeta（extra=forbid，
+# 无 field_id 键），计划契约点 B 明确"fieldId↔流的绑定来自 202 载荷与推送包装，
+# 不扩 meta"——在跑草稿的字段绑定只能在执行服务之外以进程级登记承载（与
+# _task_file_store 同模式的进程级状态；generation_execution 属冻结禁改文件）。
+# 生命周期：受理段 submit 前登记，执行段 finally 摘除（按 task_id + 值比对，
+# 防误删后续新草稿的登记）。
+_field_draft_running: dict[str, tuple[str, str]] = {}
+_field_draft_running_lock = threading.Lock()
+
+
+def reset_field_draft_running() -> None:
+    """清空草稿在跑登记（仅供测试隔离使用）。"""
+    with _field_draft_running_lock:
+        _field_draft_running.clear()
+
+
+# 总载荷护栏丢弃图片时的诚实标注行（与 generate_output / analyze_direct_context
+# 的同名私有格式逐字同源——三处均为模块私有无法提取公共函数，以注释锚定关系）
+def _image_budget_note(image_names: list[str]) -> str:
+    """组装"图片实际未附上"的诚实标注单行文本。"""
+    joined = "、".join(image_names)
+    return f"（说明：因请求总载荷上限，以下图片实际未附上：{joined}）"
+
+
+# 顶层图片文件进入多模态分片的 MIME 前缀判定（与 analyze/generate 节点同口径）
+_IMAGE_MIME_PREFIX = "image/"
+
+
 # ---- 填表声明校验（纯函数；错误只含净化文件名，无正文无路径） ------------------
 
 # xlsx 的规范 MIME（目标表类型判定；与 markitdown_adapter 支持集同源，此处
@@ -837,6 +927,9 @@ class TaskService:
         analysis_runner: AnalysisRunner | None = None,
     ) -> None:
         self._tasks = RemoteTaskRepository(session_factory)
+        # 会话工厂留存【草稿批次步骤 2】：草稿执行段按任务 Binding 解析 Provider
+        # 需要 ProviderRegistry（其构造消费会话工厂）——与仓储同源，不另建连接
+        self._session_factory = session_factory
         # 检查点仓储【阶段 6 步骤 9】：get_status 的 analysis_result 恢复通道
         # 按需读取该（任务，分析版本）最近 analyzed 检查点的决策快照——与任务
         # 仓储同源 session_factory，不新增构造参数（既有调用方零改动）
@@ -1384,6 +1477,369 @@ class TaskService:
         # nullable，null 键会在契约校验处整载荷被拒——波次 3 登记的偏离 ⑥）
         return {"result": output.result.model_dump(exclude_none=True)}
 
+    # ---- 字段草稿触发（202 受理，风险字段 AI 草稿批次步骤 2） -----------------
+
+    def field_draft(
+        self,
+        user_id: str,
+        task_id: str,
+        *,
+        request: FieldDraftRequest,
+        uploads: Sequence[tuple[str, str, bytes]],
+        runtime: ProviderRuntime,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """触发字段草稿生成：守卫链校验 → 提交执行段 → 返回 202 受理载荷。
+
+        守卫链（任一失败任务保持 analyzed 原状——草稿执行零状态迁移）：
+        - 归属守卫（404/403）与类型守卫：仅服务 form_fill（generate → 409）；
+        - 状态守卫：仅 analyzed——草稿消费该版本检查点决策（label/required
+          事实源），未分析/终态任务没有字段事实来源；
+        - 字段守卫：field_id 必须命中 analyzed 检查点决策快照（客户端只上送
+          约束，不采信其自述展示事实）；
+        - 并发仲裁：``execution.is_running`` 时按进程级在跑登记比对字段——
+          同字段幂等返回同一 202 载荷（同 request_id/stream_path，客户端绑定
+          同一流防错接），异字段 409 TASK_INVALID_STATE（reason=
+          field_draft_in_progress）；
+        - 材料校验：validate_upload_batch 复用（空批次/超量/超限/MIME 白名单
+          外一律 400，任一失败整批拒绝）。
+
+        受理后提交 easyfill-gen 执行段（meta 与 generate/analyze 同形制——
+        复用 GenerationStreamMeta 冻结模型，不自造键），同步段返回
+        FieldDraftAcceptedData 同构载荷；任务状态不迁移，总线事件是草稿执行
+        的唯一痕迹（计划 §2.3：草稿是建议不是答案）。
+        """
+        task = self._owned_task(task_id, user_id)
+        if task.task_type != TASK_TYPE_FORM_FILL:
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                FIELD_DRAFT_FOR_GENERATE_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={"current_status": task.status, "task_type": task.task_type},
+            )
+        if task.status != STATUS_ANALYZED:
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                FIELD_DRAFT_NOT_ANALYZED_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "current_status": task.status,
+                    "reason": "field_draft_requires_analyzed",
+                },
+            )
+
+        # 字段守卫：读该（任务，分析版本）最近 analyzed 检查点决策快照取事实
+        decision = self._find_field_decision(task, request.field_id)
+
+        # 执行服务必须由 router 注入进程级单例：缺失即编程错误，fail-fast
+        # 好过"每请求各建一套执行器表"的静默退化（与 trigger_generation 同口径）
+        if self._execution is None:
+            raise RuntimeError(
+                "GenerationExecutionService 未注入：field_draft 需要进程级执行服务"
+                "（由 router 从 app.extensions 注入）"
+            )
+
+        # 并发仲裁（计划 §10 首条风险控制）：在跑执行按登记字段分流。守卫链已
+        # 保证 form_fill + analyzed——该任务上唯一可能的在跑执行是另一场草稿
+        # （分析/生成在跑时状态必然不是 analyzed）；登记缺失属防御分支（理论
+        # 不可达），无法识别绑定流时如实拒绝，绝不错接流
+        if self._execution.is_running(task_id):
+            with _field_draft_running_lock:
+                running = _field_draft_running.get(task_id)
+            if running is not None and running[0] == request.field_id:
+                # 同字段幂等：返回在跑草稿的同一 202 载荷（同 request_id），不
+                # 派生新执行、不替换总线
+                return _field_draft_accepted_payload(task, running[0], running[1])
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                FIELD_DRAFT_IN_PROGRESS_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "reason": "field_draft_in_progress",
+                    "field_id": request.field_id,
+                },
+            )
+
+        validate_upload_batch(uploads, runtime.capabilities)
+
+        # 上下文只随闭包进入执行线程栈：材料字节与字段事实禁入日志/检查点/持久层
+        context = FieldDraftContext(
+            task_id=task.id,
+            analysis_version=task.analysis_version,
+            field_id=decision.field_id,
+            field_label=decision.label,
+            field_required=decision.required,
+            max_length=request.max_length,
+            data_type=request.data_type,
+            generative=request.generative,
+            request_id=request_id,
+            provider_binding={
+                "provider_id": task.provider_id,
+                "model_id": task.model_id,
+                "adapter_version": task.adapter_version,
+                "capability_version": task.capability_version,
+            },
+            uploads=tuple(uploads),
+        )
+        # meta 事件载荷与 generate/analyze 完全同形制（GenerationStreamMeta 冻结
+        # 模型，无 field_id 键——fieldId↔流绑定由 202 载荷承载，契约点 B）
+        meta_payload = {
+            "request_id": request_id,
+            "task_id": task.id,
+            "analysis_version": task.analysis_version,
+            "provider": {"provider_id": task.provider_id, "model_id": task.model_id},
+            "replayed": False,
+        }
+        # 在跑登记先于 submit：并发请求在 is_running 变真时必能读到字段绑定，
+        # 不存在"在跑但不可仲裁"的窗口（submit 幂等分支不执行新段，登记错位
+        # 反而会让仲裁读到旧值——先登记后提交保证读到的必是本场草稿）
+        with _field_draft_running_lock:
+            _field_draft_running[task.id] = (request.field_id, request_id)
+        self._execution.submit(
+            task_id=task.id,
+            meta_payload=meta_payload,
+            segment=lambda bus: self._execute_field_draft_segment(bus, context=context),
+        )
+        return _field_draft_accepted_payload(task, request.field_id, request_id)
+
+    def _find_field_decision(self, task: RemoteTask, field_id: str) -> AnalysisFieldDecision:
+        """从该版本 analyzed 检查点快照取目标字段决策（label/required 事实源）。
+
+        快照缺失（理论不可达——analyzed 由检查点先行落库保证，_load_analysis_
+        result 对损坏快照如实降级为 None）与字段未命中同口径拒绝：客户端请求
+        的字段没有决策事实，无法组装草稿提示。
+        """
+        result = self._load_analysis_result(task)
+        if result is not None:
+            for field in result.fields:
+                if field.field_id == field_id:
+                    return field
+        raise EasyFillError(
+            CODE_INVALID_REQUEST,
+            FIELD_NOT_IN_DECISIONS_MESSAGE,
+            status_code=400,
+            retryable=False,
+            details={"reason": "field_not_in_decisions", "field_id": field_id},
+        )
+
+    def _execute_field_draft_segment(
+        self, bus: GenerationEventBus, *, context: FieldDraftContext
+    ) -> dict[str, Any]:
+        """字段草稿后台执行段（在 easyfill-gen 线程运行，非 HTTP 请求栈）。
+
+        结构参照 _execute_analysis_segment，但状态姿态相反（计划 §2.3 数据
+        原则，本链路的核心差异）：
+        - 草稿是建议不是答案：任何失败都不迁移任务状态——remote_task 保持
+          analyzed、error_code 不落库、零检查点写入；总线事件（含 error）是
+          草稿执行的唯一痕迹，重启后不可恢复（沿用既有 SSE 中断收敛口径）；
+        - 材料过境即弃：multipart 材料经 TaskFileStore 暂存仅为复用
+          _adapt_stored_files 的统一适配出口（内存预算/磁盘兜底/净化口径），
+          执行结束在 finally 清空——analyzed 后服务端零材料留存的姿态不变；
+        - 异常口径：EasyFillError 原样抛出（执行服务包装为 error 事件）；未
+          归一异常归一 INTERNAL_ERROR 同口径；无协作取消检查——草稿链路无
+          取消端点（计划 §2.2 登记的有意取舍），任务被取消时执行体自然跑完、
+          结果丢弃。
+
+        事件序：meta（执行服务发布）→ status(adapt_inputs) → status(
+        generate_output) → delta×N → done{result: FieldDraftResultData}。材料
+        字节、适配正文与草稿增量只进入 Provider 请求栈与总线缓冲，禁止进入
+        任何日志/检查点/持久层（与提示词原文同一纪律）。
+        """
+        try:
+            self._file_store.store(context.task_id, context.uploads)
+            adapted = self._adapt_stored_files(context.task_id)
+            bus.publish(
+                "status", {"phase": "adapt_inputs", "started_at": beijing_now().isoformat()}
+            )
+            payload = self._build_field_draft_payload(context, adapted)
+            bus.publish(
+                "status",
+                {"phase": "generate_output", "started_at": beijing_now().isoformat()},
+            )
+            final = self._run_field_draft_stream(bus, context, payload)
+            return {"result": final.model_dump(exclude_none=True)}
+        except Exception as error:
+            # 草稿失败不改任务状态（analyzed 保持、error_code 不落库）——与
+            # 生成/分析执行段的关键差异：草稿失败客户端可重试，不是任务级失败
+            if isinstance(error, EasyFillError):
+                raise
+            _logger.exception("字段草稿执行段未归一异常：task=%s", context.task_id)
+            raise EasyFillError(
+                CODE_INTERNAL_ERROR,
+                INTERNAL_ERROR_MESSAGE,
+                status_code=500,
+                retryable=True,
+            ) from error
+        finally:
+            # 过境暂存清理（幂等）+ 在跑登记摘除：执行结束即弃，任务状态零触碰；
+            # 登记按值比对摘除，防止误删后续新草稿在受理段写入的登记
+            self._file_store.remove(context.task_id)
+            with _field_draft_running_lock:
+                if _field_draft_running.get(context.task_id) == (
+                    context.field_id,
+                    context.request_id,
+                ):
+                    del _field_draft_running[context.task_id]
+
+    def _build_field_draft_payload(
+        self, context: FieldDraftContext, adapted: Sequence[AdaptedFile]
+    ) -> dict[str, Any]:
+        """组装草稿载荷：检查点字段事实 + 声明约束 + 来源适配正文与图片分片。
+
+        载荷键形（冻结于草稿批次，Mock/bailian 均按此消费）：
+        ``{task_id, analysis_version, field: {field_id, label, required,
+        max_length?, data_type?, generative?}, sources: [{file_name, content}],
+        images?: [{file_name, data_url}]}``——label/required 是检查点快照事实；
+        约束三键只在上送非空时携带（排除 null 键）。
+
+        图片分片口径与 analyze 节点一致：顶层图片（上传序）在前、各文档嵌入图
+        随后；单图/总载荷护栏与被弃图诚实标注同口径（复用适配层常量）。本链路
+        走 _adapt_stored_files 轻量适配（embedded_images 恒空），嵌入图分派在
+        当前实现下为结构对齐的空转——保持与 analyze 节点同构，未来切换权威
+        适配时零结构改动。
+
+        安全口径：材料正文与图片字节只随本载荷进入 Provider 请求栈（Mock 进程
+        内、百炼 HTTPS 请求体），禁入日志/检查点/持久层。
+        """
+        field_decl: dict[str, Any] = {
+            "field_id": context.field_id,
+            "label": context.field_label,
+            "required": context.field_required,
+        }
+        if context.max_length is not None:
+            field_decl["max_length"] = context.max_length
+        if context.data_type is not None:
+            field_decl["data_type"] = context.data_type
+        if context.generative is not None:
+            field_decl["generative"] = context.generative
+        payload: dict[str, Any] = {
+            "task_id": context.task_id,
+            "analysis_version": context.analysis_version,
+            "field": field_decl,
+            "sources": [{"file_name": item.file_name, "content": item.text} for item in adapted],
+        }
+        # 图片分片组装（顶层在前、嵌入随后；护栏与诚实标注同 analyze 口径）
+        image_parts: list[dict[str, str]] = []
+        attached_image_bytes = 0
+        dropped_top_level_names: list[str] = []
+        for file_name, mime_type, content in context.uploads:
+            normalized_mime = normalize_mime_type(mime_type)
+            if not normalized_mime.startswith(_IMAGE_MIME_PREFIX):
+                continue
+            size = len(content)
+            if size > MAX_EMBEDDED_IMAGE_BYTES:
+                continue
+            if attached_image_bytes + size > MAX_TOTAL_IMAGE_BYTES:
+                dropped_top_level_names.append(file_name)
+                continue
+            attached_image_bytes += size
+            image_parts.append(
+                {
+                    "file_name": file_name,
+                    "data_url": (
+                        f"data:{normalized_mime};base64,"
+                        + base64.b64encode(content).decode("ascii")
+                    ),
+                }
+            )
+        for index, document in enumerate(adapted):
+            dropped_names: list[str] = []
+            for image in document.embedded_images:
+                size = len(image.data)
+                if size > MAX_EMBEDDED_IMAGE_BYTES:
+                    continue
+                part_name = f"{document.file_name}#{image.file_name}"
+                if attached_image_bytes + size > MAX_TOTAL_IMAGE_BYTES:
+                    dropped_names.append(part_name)
+                    continue
+                attached_image_bytes += size
+                image_parts.append(
+                    {
+                        "file_name": part_name,
+                        "data_url": (
+                            f"data:{image.mime_type};base64,"
+                            + base64.b64encode(image.data).decode("ascii")
+                        ),
+                    }
+                )
+            if dropped_names and index < len(payload["sources"]):
+                # 被总护栏丢弃的嵌入图在所属文档正文末尾改口（占位符已承诺附上）
+                payload["sources"][index]["content"] += "\n" + _image_budget_note(dropped_names)
+        if dropped_top_level_names and payload["sources"]:
+            # 顶层被弃图统一标注到最后一个来源末尾（无来源则静默，同生成口径）
+            payload["sources"][-1]["content"] += "\n" + _image_budget_note(dropped_top_level_names)
+        if image_parts:
+            payload["images"] = image_parts
+        return payload
+
+    def _run_field_draft_stream(
+        self,
+        bus: GenerationEventBus,
+        context: FieldDraftContext,
+        payload: dict[str, Any],
+    ) -> FieldDraftResultData:
+        """调用 Provider 流式通道逐 delta 转发到总线，返回已校验的最终草稿。
+
+        - Provider 按任务固定 Binding 解析（与工作流节点同口径：未注册/版本
+          漂移统一 PROVIDER_TASK_BINDING_UNAVAILABLE）；
+        - delta 原文逐条转发（不预制不加工；seq 由总线分配，StreamEvent 的
+          delta 载荷即 {seq, text}）；
+        - final（Provider 侧已过 FieldDraftResultData 校验）做信封复核：
+          task_id/field_id 与请求一致——防"错字段草稿"接流；流未以 final 收尾
+          同口径归一 PROVIDER_INVALID_OUTPUT。
+        """
+        provider = self._resolve_field_draft_provider(context)
+        final: FieldDraftResultData | None = None
+        stream = provider.structured_generate_stream(
+            operation="field_draft",
+            payload=payload,
+            response_schema=FieldDraftResultData,
+        )
+        try:
+            for event in stream:
+                if isinstance(event, StreamFinal):
+                    final = event.result
+                    continue
+                if not isinstance(event, StreamDelta):
+                    # 防御：协议事件只有 delta|final 两种，未知形状不转发
+                    continue
+                bus.publish_delta(event.text)
+        finally:
+            # 中止或耗尽后显式关闭上游流（httpx 连接确定性释放，口径同生成节点）
+            close_stream = getattr(stream, "close", None)
+            if close_stream is not None:
+                close_stream()
+        if not isinstance(final, FieldDraftResultData):
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                FIELD_DRAFT_STREAM_FINAL_MISSING_MESSAGE,
+                status_code=502,
+                retryable=False,
+                details={"reason": "stream_final_missing", "field_id": context.field_id},
+            )
+        if final.task_id != context.task_id or final.field_id != context.field_id:
+            raise EasyFillError(
+                CODE_PROVIDER_INVALID_OUTPUT,
+                FIELD_DRAFT_OUTPUT_INVALID_MESSAGE,
+                status_code=502,
+                retryable=False,
+                details={"reason": "draft_envelope_mismatch", "field_id": context.field_id},
+            )
+        return final
+
+    def _resolve_field_draft_provider(self, context: FieldDraftContext) -> LLMProvider:
+        """按任务固定 Binding 解析草稿调用的 Provider 实例（与工作流同口径）。
+
+        Registry 按次构建（适配器构造无 IO，草稿是低频操作，不值得进程缓存）；
+        默认 providers 集合来自 DevConfig（mock 恒可用，bailian 凭据读环境变量
+        ——与工作流 runner 的惰性注册表同源，Key 读取位不因配置实例不同而漂移）。
+        """
+        registry = ProviderRegistry(self._session_factory, config=DevConfig())
+        return registry.resolve_binding(ProviderBinding(**context.provider_binding))
+
     # ---- 状态查询 / 取消 ----------------------------------------------------
 
     def get_status(self, user_id: str, task_id: str) -> dict[str, Any]:
@@ -1555,6 +2011,24 @@ def _analysis_accepted_payload(task: RemoteTask) -> dict[str, Any]:
         "status": STATUS_ANALYZING,
         "stream_path": f"/api/tasks/{task.id}/events",
         "analysis_version": task.analysis_version,
+    }
+
+
+def _field_draft_accepted_payload(
+    task: RemoteTask, field_id: str, request_id: str
+) -> dict[str, Any]:
+    """POST /api/tasks/{id}/field-draft 的 202 受理载荷（FieldDraftAcceptedData 同构）。
+
+    request_id 是客户端绑定流防错接的锚点：同字段幂等重触发返回在跑草稿的
+    原 request_id（首条 meta 的 request_id 与之匹配），异字段触发被仲裁挡在
+    409——保证客户端订阅到的流必属其请求的字段。任务状态零迁移（载荷不含
+    status 键，analyzed 恒保持）。
+    """
+    return {
+        "task_id": task.id,
+        "field_id": field_id,
+        "request_id": request_id,
+        "stream_path": f"/api/tasks/{task.id}/events",
     }
 
 

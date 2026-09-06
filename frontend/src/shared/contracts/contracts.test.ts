@@ -836,9 +836,9 @@ describe('风险字段 AI 草稿契约', () => {
       stream_path: '/api/tasks/task-1/events'
     }
     expect(fieldDraftAcceptedDataSchema.safeParse(payload).success).toBe(true)
-    expect(
-      fieldDraftAcceptedDataSchema.safeParse({ ...payload, status: 'drafting' }).success
-    ).toBe(false)
+    expect(fieldDraftAcceptedDataSchema.safeParse({ ...payload, status: 'drafting' }).success).toBe(
+      false
+    )
   })
 
   it('草稿流事件联合：meta/status/delta 复用生成流形状，done 为草稿 result', () => {
