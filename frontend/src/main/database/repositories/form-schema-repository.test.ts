@@ -101,6 +101,34 @@ describe('saveFormSchema / getFormSchema', () => {
     expect(getFormSchema(db, 'version-1')).toEqual(schema)
   })
 
+  it('两个任务使用同一目标表（逻辑字段 id 相同）互不冲突，读回均还原逻辑 id【阶段 7 冒烟修复】', () => {
+    // form_field.id 是全局主键，而逻辑字段 id 由标签+单元格确定性派生——同一
+    // 客户端库内两个任务分析同一张目标表时逻辑 id 必然相同。修复前第二个任务
+    // 的分析落库会撞唯一键（真实百炼冒烟实测 INTERNAL_ERROR）；修复后存储行 id
+    // 带 schema 前缀、读回剥离，两个任务的快照各自完整、逻辑 id 保持原样。
+    insertTaskRow('task-a')
+    insertTaskRow('task-b')
+    insertAnalysisVersion(db, makeVersionInput('task-a', 'version-a'))
+    insertAnalysisVersion(db, makeVersionInput('task-b', 'version-b'))
+
+    const schemaA = makeRichSchema('task-a')
+    const schemaB: FormSchema = {
+      ...makeRichSchema('task-b'),
+      fields: schemaA.fields.map((field) => ({ ...field }))
+    }
+    saveFormSchema(db, 'task-a', 'version-a', schemaA)
+    expect(() => saveFormSchema(db, 'task-b', 'version-b', schemaB)).not.toThrow()
+
+    expect(getFormSchema(db, 'version-a')).toEqual(schemaA)
+    expect(getFormSchema(db, 'version-b')).toEqual(schemaB)
+    // 存储层确证：两行物理 id 不同（前缀化），逻辑 id 相同。
+    const storedIds = db.prepare('SELECT id FROM form_field ORDER BY id').all() as Array<{
+      id: string
+    }>
+    expect(storedIds).toHaveLength(schemaA.fields.length * 2)
+    expect(new Set(storedIds.map((row) => row.id)).size).toBe(storedIds.length)
+  })
+
   it('可选字段 null 语义：无 semanticType/maxLength/format/existingValue 的字段读回不含键', () => {
     insertTaskRow('task-1')
     insertAnalysisVersion(db, makeVersionInput('task-1', 'version-1'))

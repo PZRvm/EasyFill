@@ -92,6 +92,11 @@ export function saveFormSchema(
     )
 
     // sort_order 使用数组下标：读取时按 sort_order 还原字段顺序，与契约数组语义一致。
+    // 存储行 id 加 schema 前缀（阶段 7 冒烟修复）：form_field.id 是全局主键，而
+    // 逻辑字段 id 由标签+单元格确定性派生（如 field-申请表-B3）——同一客户端库内
+    // 两个任务使用同一张目标表时逻辑 id 必然相同，直接落库会撞唯一键（第二个任务
+    // 在分析落库时 INTERNAL_ERROR）。前缀化后存储键全局唯一，读回剥离前缀还原
+    // 逻辑 id（决策/UI/resume 全链路只消费逻辑 id，不受存储形态影响）。
     const insertField = db.prepare(
       `INSERT INTO form_field (
          id, form_schema_id, label, semantic_type, sheet, target_range, data_type, required,
@@ -100,7 +105,7 @@ export function saveFormSchema(
     )
     schema.fields.forEach((field, index) => {
       insertField.run(
-        field.id,
+        `${schemaId}::${field.id}`,
         schemaId,
         field.label,
         field.semanticType ?? null,
@@ -145,7 +150,9 @@ export function getFormSchema(db: Database.Database, analysisVersionId: string):
 
   const fields: FormSchema['fields'] = fieldRows.map((row) => {
     const field: FormFieldRow = {
-      id: row.id,
+      // 剥离存储前缀还原逻辑字段 id（保存侧 `${schemaId}::` 前缀化；不带前缀的
+      // 旧行原样返回，兼容修复前的存量数据）。
+      id: row.id.includes('::') ? row.id.slice(row.id.indexOf('::') + 2) : row.id,
       label: row.label,
       sheet: row.sheet,
       targetRange: row.target_range,
