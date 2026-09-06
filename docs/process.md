@@ -1,8 +1,8 @@
 # 项目开发进度
 
-> 更新日期：2026-09-06
+> 更新日期：2026-09-07
 >
-> 当前阶段：阶段 6 已完成（2026-09-06，填表任务后端接入：Form Schema 与直接上下文分析、四状态字段决策与来源引用，复用生成链路 SSE 管线）；下一步进入阶段 7 人工审核与 Excel 写入【3.6/3.10 重排】
+> 当前阶段：阶段 7 已完成（2026-09-07，人工审核与 Excel 写入：审核页收尾三件事 + exceljs 写入器 + resume 服务端收口 + 真实确认/导出/重跑闭环）；下一步进入阶段 8 校验、报告、历史与清理【3.6 重排】
 >
 > 软件名称：易填通
 
@@ -34,7 +34,7 @@ EasyFill 当前只做智能填表：
 | 阶段 4   | 数据库 v2 迁移与新增页面 Mock（双库 task_type/prompt/prompt_hash/markdown + 任务类型/提示词/重执行/韧性）【3.6/3.9 重排】 | **已完成**（2026-09-03）；客户端 002 + 服务端 Alembic 002 双库迁移（含迁移器外键窗口）、任务类型二选一与 PromptField、Markdown 结果页、重新执行编辑态（复用创建页 resume）、韧性三态 SourceFileRow 公共组件与三个新 IPC 通道，前端 457 / 后端 107 单测与 E2E 14 项（core-flow 11 + generation-flow 3）全绿 |
 | 阶段 5   | Flask 鉴权、文件适配、Provider 与生成任务（填表分析后移）【3.6/3.10 重排】 | **已完成**（2026-09-04）；鉴权+任务六端点+MarkItDown 适配+容量精算+Provider（Mock/百炼/School 占位）+LangGraph 生成工作流+前端真实链路（E2E 起真实 Flask），后端 446 / 前端 523 / E2E 14 全绿，Apifox 11 端点 + 3 场景 37 断言实跑全绿 |
 | 阶段 6   | 填表任务后端接入：Form Schema 与直接分析（生成链路已并入阶段 5）【3.6/3.10 重排】 | **已完成**（2026-09-06）；双端契约冻结 + 客户端读表构建 Form Schema + analyze 202/SSE 决策推送 + 四状态校验器 + 前端 real 编排（决策写五表、恢复对账、诚实过渡），后端 641 / 前端 628 / E2E 20 全绿，Apifox 场景 8710607 实跑 0 失败，真实百炼场景1全量冒烟通过 |
-| 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | 未开始                                                          |
+| 阶段 7   | 人工审核与 Excel 写入（原阶段 5）【3.6 重排】 | **已完成**（2026-09-07）；审核页收尾（已有值覆盖确认勾选门禁+留痕/敏感字段徽标/不可识别区域提示）、excel-writer 写入器（白名单左上格/类型转换/样式保留/原件不变/同格查重）、服务端 `POST /resume` 收口（analyzed→completed + user_input 检查点首写方）、real 确认真实链路（写入→resume→产物登记→completed，失败保留可重试/同版本幂等复用）、结果页真实导出与 completed 重跑入口（form_fill 专属）、`validate` 端点退役裁决；后端 701 / 前端 734 / E2E 22（form-fill 5）全绿，Apifox resume 端点 + 场景 8710959 实跑 29 断言 0 失败 + 既有 6 场景回归 121 断言 0 失败，真实百炼全链路冒烟通过；审查 0 高 1 中 9 低（4 项当日修复，M1 等转清单阶段 8 处理） |
 | 阶段 8   | 校验、报告、历史与清理（原阶段 6）【3.6 重排】 | 未开始                                                          |
 | 阶段 9   | 双平台联调与比赛发布（原阶段 7）【3.6 重排】 | 未开始；已有旧 Mock E2E 和打包基础                              |
 
@@ -120,7 +120,9 @@ EasyFill 当前只做智能填表：
 
 2026-09-06（风险字段 AI 草稿批次，计划 notes/plans/20260906175332-*）交付两项用户实测反馈：①风险处理页"信息缺失"字段新增「AI生成」——按用户裁决全链路 202 受理 + SSE 流式（与 generate/analyze 同形态：复用任务事件总线与六事件语法，delta 逐字推送草稿、done 携带权威文本），生成中输入框锁定只读、完成后可编辑、必须人工「保存内容」才成为决策（mock 与真实链路一致）；②创建页来源材料区新增 Provider 文件数上限动态说明（取 capabilities.maxFilesPerRequest，兜底中性文案），页头失实容量残留文案退役。关键裁决：analyzed 后服务端零材料留存的姿态不变——草稿材料由客户端本地副本 multipart 过境即弃；并发仲裁（同字段幂等/异字段 409）用 task_service 进程级登记表（meta 冻结无 field_id）；模型面输出与信封形状分离（FieldDraftModelOutput 只含 draft_text，信封服务端组装——真实百炼首跑暴露"要求模型回显 UUID"缺陷后修复）。质量：后端 673 / 前端 659 / E2E 20/20（AI 生成闭环）/ build 全绿；Apifox 新端点 511355192 + 场景《字段草稿生成（202受理+幂等）》（8710898）真实百炼 18 断言 0 失败、既有场景回归（8710607 首跑撞已知表格错位模型非确定性、重跑全过）；真实百炼冒烟（隔离 schema + 《个人信息与竞赛成果简表》+ 3 来源）：证件类型 Missing → AI生成流式锁定 → 完成可编辑（"居民身份证"，双源依据）→ 人工保存推进，截图经视觉复核无敏感明文。已知登记：8710607 用户真实错位表格的分析单次通过率仍受 qwen 契约遵从非确定性影响（单次重采样内建，重跑即过）。
 
-下一步进入[阶段 7：人工审核与 Excel 写入](./steps/07-human-review-excel-fill.md)。
+阶段 7 已于 2026-09-07 验收完成（[计划](../notes/plans/20260906223145-阶段7人工审核与Excel写入开发计划.md)、[需求](./steps/07-human-review-excel-fill.md)）：**契约**——resume 请求/响应 DTO 双端冻结（`schema/resume.py` + `resumeAcceptedDataSchema`），spec §4.10 `validate` 服务端端点退役（确定性校验归阶段 8 客户端校验器，服务端无校验数据源）、错误码 EXCEL_WRITE_FAILED/WRITE_RANGE_FORBIDDEN 启用（客户端侧）、mock TASK_WRITE_FAILED 收敛。**审核页收尾**——已有值覆盖确认（旧值→新值清单 + 页级勾选门禁 + user_action 留痕，FRM-005）、敏感字段徽标（保守关键词判定恒显）、不可识别区域写入前提示（FRM-006）。**写入器**——`excel-writer/` 纯函数模块（exceljs load→白名单左上格写值→writeBuffer，两阶段复核零部分写入、merge 只写 master 格、类型转换对齐校验器口径、同格查重、原件字节结构上不可变）。**real 确认链路**——WRITE_PENDING_PHASE7 退役，确认=写入（确定性路径幂等落盘）→resume 服务端收口（analysis_version 取 GET 服务端权威值，E2E 抓出本地/服务端计数不一致缺陷后修复）→产物登记（output_excel+report）→completed；失败保留 awaiting_confirmation 可重试（值等价幂等复用跳过重写）；重开再确认 append 检查点。**服务端**——resume 端点（守卫链/幂等/append）+ analyzed→completed 唯一新增边 + resumed 检查点 user_input_json 首写方（载荷最小化，负向断言）。**结果页与重跑**——导出文案模式感知、产物清单过滤原始模板、completed 重跑入口恢复并收窄 form_fill 专属（生成维持用户移除反馈，generation-flow E2E 锁定）。质量：后端 701 / 前端 734 单测、E2E 22（form-fill 5：真实写入闭环+导出读回三重断言/completed 重跑/覆盖门禁）、build 全绿；零数据库结构变更（form_field 存储前缀化属存储形态修复）；Apifox：resume 端点 511368068 + 场景《阶段7-审核提交与任务收口》（8710959）实跑 29 断言 0 失败，既有 6 场景回归 121 断言 0 失败（8710607 目标表路径随用户桌面移动重指）；真实百炼全链路冒烟（qwen3.7-max：Confirmed 6/Missing 1 证件号码保守/Inferred 4，C3 姓名/C5 院校/C11 竞赛列表值落位，Merge 保留原件不变；冒烟抓出并修复 form_field 全局主键撞键缺陷）。审查（[清单](../notes/review-todo/20260907011852-阶段7人工审核与Excel写入.md)）0 高 1 中 9 低不阻塞：L1/L2/L5/L9 当日修复，M1（resume 两事务非原子）、user_action 下沉仓储、同 Provider 重复激活撞唯一索引（registry flush 时序）等转阶段 8 开头处理。验收文档见 notes/accept/20260906223145-*（8 份）。
+
+下一步进入[阶段 8：校验、报告、历史与清理](./steps/08-validation-history-cleanup.md)。
 
 ## 6. 常用验证命令
 
