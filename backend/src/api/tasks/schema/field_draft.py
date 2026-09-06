@@ -77,6 +77,22 @@ class FieldDraftAcceptedData(BaseModel):
     stream_path: str = Field(description="SSE 事件流端点路径（/api/tasks/{id}/events）")
 
 
+# ---- 模型面输出（Provider response_schema） --------------------------------------
+
+
+# 模型只产出草稿文本：不要求回显 task_id/field_id（真实模型无法可靠复述 UUID，
+# 首次百炼实跑即暴露该缺陷——与分析链路 AnalysisModelOutput/AnalysisResultData
+# 的"模型形状 vs 信封形状"分离设计对齐，信封由服务端组装）。
+class FieldDraftModelOutput(BaseModel):
+    """Provider 结构化输出的 response_schema（field_draft 操作）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    draft_text: str = Field(
+        min_length=1, max_length=FIELD_DRAFT_MAX_TEXT_LENGTH, description="生成的草稿文本"
+    )
+
+
 # ---- done 事件结果载荷 ----------------------------------------------------------
 
 
@@ -101,6 +117,7 @@ __all__ = [
     "FIELD_DRAFT_MAX_TEXT_LENGTH",
     "FieldDraftAcceptedData",
     "FieldDraftDataType",
+    "FieldDraftModelOutput",
     "FieldDraftRequest",
     "FieldDraftResultData",
 ]

@@ -73,7 +73,11 @@ from src.api.tasks.schema.analysis import (
     FormSchemaData,
     SourceDeclaration,
 )
-from src.api.tasks.schema.field_draft import FieldDraftRequest, FieldDraftResultData
+from src.api.tasks.schema.field_draft import (
+    FieldDraftModelOutput,
+    FieldDraftRequest,
+    FieldDraftResultData,
+)
 from src.api.tasks.schema.generation import GenerationArtifactMeta
 from src.api.tasks.schema.task_io import TASK_TYPE_FORM_FILL, TASK_TYPE_GENERATE
 from src.api.tasks.service.generation_execution import (
@@ -1787,21 +1791,23 @@ class TaskService:
           漂移统一 PROVIDER_TASK_BINDING_UNAVAILABLE）；
         - delta 原文逐条转发（不预制不加工；seq 由总线分配，StreamEvent 的
           delta 载荷即 {seq, text}）；
-        - final（Provider 侧已过 FieldDraftResultData 校验）做信封复核：
-          task_id/field_id 与请求一致——防"错字段草稿"接流；流未以 final 收尾
-          同口径归一 PROVIDER_INVALID_OUTPUT。
+        - Provider 的 response_schema 为模型面 FieldDraftModelOutput（只含
+          draft_text——模型不回显信封 ID，真实模型无法可靠复述 UUID）；信封
+          FieldDraftResultData 由服务端以执行上下文组装（task_id/field_id 恒与
+          请求一致，无需比对模型回显）；流未以 final 收尾归一
+          PROVIDER_INVALID_OUTPUT。
         """
         provider = self._resolve_field_draft_provider(context)
-        final: FieldDraftResultData | None = None
+        model_final: FieldDraftModelOutput | None = None
         stream = provider.structured_generate_stream(
             operation="field_draft",
             payload=payload,
-            response_schema=FieldDraftResultData,
+            response_schema=FieldDraftModelOutput,
         )
         try:
             for event in stream:
                 if isinstance(event, StreamFinal):
-                    final = event.result
+                    model_final = event.result
                     continue
                 if not isinstance(event, StreamDelta):
                     # 防御：协议事件只有 delta|final 两种，未知形状不转发
@@ -1812,7 +1818,7 @@ class TaskService:
             close_stream = getattr(stream, "close", None)
             if close_stream is not None:
                 close_stream()
-        if not isinstance(final, FieldDraftResultData):
+        if not isinstance(model_final, FieldDraftModelOutput):
             raise EasyFillError(
                 CODE_PROVIDER_INVALID_OUTPUT,
                 FIELD_DRAFT_STREAM_FINAL_MISSING_MESSAGE,
@@ -1820,15 +1826,12 @@ class TaskService:
                 retryable=False,
                 details={"reason": "stream_final_missing", "field_id": context.field_id},
             )
-        if final.task_id != context.task_id or final.field_id != context.field_id:
-            raise EasyFillError(
-                CODE_PROVIDER_INVALID_OUTPUT,
-                FIELD_DRAFT_OUTPUT_INVALID_MESSAGE,
-                status_code=502,
-                retryable=False,
-                details={"reason": "draft_envelope_mismatch", "field_id": context.field_id},
-            )
-        return final
+        # 信封服务端组装（模型面输出不含 ID）：task_id/field_id 恒取执行上下文
+        return FieldDraftResultData(
+            task_id=context.task_id,
+            field_id=context.field_id,
+            draft_text=model_final.draft_text,
+        )
 
     def _resolve_field_draft_provider(self, context: FieldDraftContext) -> LLMProvider:
         """按任务固定 Binding 解析草稿调用的 Provider 实例（与工作流同口径）。

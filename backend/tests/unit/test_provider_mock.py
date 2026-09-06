@@ -43,7 +43,10 @@ from src.agent.providers.mock import (
     build_generation_markdown,
 )
 from src.api.tasks.schema.analysis import AnalysisModelOutput
-from src.api.tasks.schema.field_draft import FIELD_DRAFT_MAX_TEXT_LENGTH, FieldDraftResultData
+from src.api.tasks.schema.field_draft import (
+    FIELD_DRAFT_MAX_TEXT_LENGTH,
+    FieldDraftModelOutput,
+)
 from src.errors import (
     CODE_PROVIDER_INVALID_OUTPUT,
     CODE_PROVIDER_TIMEOUT,
@@ -855,7 +858,7 @@ def _collect_draft_stream(payload: dict) -> list:
     """收集 field_draft 流式事件（失败注入在流首抛出时直接冒泡）。"""
     return list(
         MockProvider().structured_generate_stream(
-            operation="field_draft", payload=payload, response_schema=FieldDraftResultData
+            operation="field_draft", payload=payload, response_schema=FieldDraftModelOutput
         )
     )
 
@@ -868,9 +871,8 @@ class TestFieldDraftStream:
         events = _collect_draft_stream(_draft_payload())
         final = events[-1]
         assert isinstance(final, StreamFinal)
-        assert isinstance(final.result, FieldDraftResultData)
-        assert final.result.task_id == "task-draft-1"
-        assert final.result.field_id == "field_intro"
+        # 模型面形状只含 draft_text（信封由服务端组装，模型不回显 ID）
+        assert isinstance(final.result, FieldDraftModelOutput)
         text = final.result.draft_text
         assert "个人简介" in text
         assert "2份" in text
@@ -923,7 +925,7 @@ class TestFieldDraftStream:
         collected: list = []
         with pytest.raises(EasyFillError) as excinfo:
             for event in MockProvider().structured_generate_stream(
-                operation="field_draft", payload=payload, response_schema=FieldDraftResultData
+                operation="field_draft", payload=payload, response_schema=FieldDraftModelOutput
             ):
                 collected.append(event)
         assert excinfo.value.code == CODE_PROVIDER_TIMEOUT

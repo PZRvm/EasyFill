@@ -38,6 +38,7 @@ from src.api.tasks.schema.analysis import ANALYSIS_OUTPUT_SCHEMA_VERSION
 from src.api.tasks.schema.field_draft import (
     FIELD_DRAFT_MAX_TEXT_LENGTH,
     FieldDraftAcceptedData,
+    FieldDraftModelOutput,
     FieldDraftRequest,
     FieldDraftResultData,
 )
@@ -595,13 +596,7 @@ class TestFieldDraftArbitration:
             entered.set()
             assert release.wait(timeout=10), "挂起桩释放超时"
             yield StreamFinal(
-                result=response_schema.model_validate(
-                    {
-                        "task_id": payload["task_id"],
-                        "field_id": payload["field"]["field_id"],
-                        "draft_text": "挂起桩释放后的确定性草稿",
-                    }
-                )
+                result=response_schema.model_validate({"draft_text": "挂起桩释放后的确定性草稿"})
             )
 
         monkeypatch.setattr(MockProvider, "structured_generate_stream", _hanging_stream)
@@ -746,7 +741,7 @@ class TestBailianFieldDraftRules:
         captured: list[httpx.Request] = []
         provider = self._captured_provider(
             captured,
-            content=json.dumps({"task_id": "t1", "field_id": "field_intro", "draft_text": "草稿"}),
+            content=json.dumps({"draft_text": "草稿"}),
         )
         provider.structured_generate(
             operation="field_draft",
@@ -761,7 +756,7 @@ class TestBailianFieldDraftRules:
                 },
                 "sources": [{"file_name": "奖学金.txt", "content": "材料正文"}],
             },
-            response_schema=FieldDraftResultData,
+            response_schema=FieldDraftModelOutput,
         )
         system_content, user_content = self._messages(captured)
         assert "字段草稿追加约束" in system_content

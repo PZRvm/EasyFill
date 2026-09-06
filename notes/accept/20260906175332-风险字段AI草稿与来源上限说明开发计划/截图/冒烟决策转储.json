@@ -1,0 +1,13 @@
+{
+  "status": "awaiting_user_input",
+  "missing": [
+    {
+      "label": "证件类型",
+      "fieldId": "field-信息汇总-A5"
+    },
+    {
+      "label": "证件号码*（18位）",
+      "fieldId": "field-信息汇总-A6"
+    }
+  ]
+}
