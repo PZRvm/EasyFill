@@ -113,6 +113,7 @@ import {
   type GenerationStreamListener,
   type RawGenerationStreamEvent
 } from './generation-stream-session'
+import { OpenEventStream, StreamPumpDomain, consumeSseStream } from './stream-pump'
 import {
   FieldDraftStreamSessions,
   type FieldDraftStreamListener,
@@ -542,21 +543,45 @@ export class EasyFillService {
    * 订阅出口由主会话在 register-handlers 桥接到 webContents.send。
    */
   private readonly generationStreams = new GenerationStreamSessions()
-  /** 每任务生成流的中止控制器（real SSE 订阅与 mock 泵共用；终态/取消/离场清理时 abort）。 */
-  private readonly generationAborters = new Map<string, AbortController>()
   /**
-   * 每任务填表分析流的中止控制器【阶段 6 步骤 11】：与生成流分开登记（分析泵
-   * 不做文本累积、无 StreamSession），cancelTask/close 对两表统一清理。
+   * 三个后台事件泵执行域（审查修复 L2/L5）：中止控制器表 + fire-and-forget
+   * 包装的公共骨架（stream-pump.ts），替代原先三张 Aborters 表与三个同构
+   * run*Pump 方法；域级异常收尾回调保持各链路既有口径与日志文案。
    */
-  private readonly analysisAborters = new Map<string, AbortController>()
+  private readonly generationPumps = new StreamPumpDomain(
+    '生成流',
+    '生成失败落库未完成',
+    (taskId, error) => this.failGenerationIfActive(taskId, error as EasyFillError)
+  )
+  private readonly analysisPumps = new StreamPumpDomain(
+    '分析流',
+    '分析异常对账未完成',
+    (taskId, error, context) =>
+      this.reconcileAnalysisRun(
+        taskId,
+        context as NonNullable<FillTaskState['formSchema']>,
+        error as EasyFillError
+      )
+  )
   /**
    * 字段草稿流式会话登记表【风险字段 AI 草稿批次·步骤 4】：每任务一条内存会话
    * （fieldId/status/draftText），实时增量不写 SQLite（草稿是建议不是答案）；
    * 订阅出口由主会话在 register-handlers 桥接为 tasks:field-draft-stream 推送。
    */
   private readonly fieldDraftStreams = new FieldDraftStreamSessions()
-  /** 每任务草稿泵的中止控制器（real SSE 订阅与 mock 泵共用；close 统一清理）。 */
-  private readonly fieldDraftAborters = new Map<string, AbortController>()
+  private readonly fieldDraftPumps = new StreamPumpDomain(
+    '草稿流',
+    '草稿收尾未完成',
+    (taskId, error) => {
+      // 草稿无任务级副作用：异常按会话 fail 收束（可重试呈现），不落库。
+      void error
+      this.fieldDraftStreams.fail(taskId, {
+        code: 'GENERATION_INTERRUPTED',
+        message: '草稿流后台执行异常，已停止接收（可重试）',
+        retryable: true
+      })
+    }
+  )
   /**
    * 任务状态变更监听器【用户实测反馈 2026-09-06】：后台执行体（分析泵）改变任务
    * 状态后通知 Renderer 即时刷新——分析无生成流那样的逐事件推送面板，此前 Renderer
@@ -609,14 +634,11 @@ export class EasyFillService {
     this.closed = true
     // 生成流与分析流是可能跨越 close 的后台任务：先中止订阅（泵体感知 abort 后
     // 不再写库），再关闭数据库连接，避免后台终态落库撞上已关闭的连接。
-    for (const controller of this.generationAborters.values()) controller.abort()
-    this.generationAborters.clear()
-    for (const controller of this.analysisAborters.values()) controller.abort()
-    this.analysisAborters.clear()
-    // 草稿泵同为可能跨越 close 的后台任务：统一中止订阅（abort 后泵体不再推送，
-    // 会话随进程消亡——草稿是纯内存态，重启后不可恢复属既定口径）。
-    for (const controller of this.fieldDraftAborters.values()) controller.abort()
-    this.fieldDraftAborters.clear()
+    // 三类后台泵（生成/分析/草稿）统一中止订阅（abort 后泵体不再写库/推送；
+    // 草稿会话随进程消亡——纯内存态，重启后不可恢复属既定口径）。
+    this.generationPumps.abortAll()
+    this.analysisPumps.abortAll()
+    this.fieldDraftPumps.abortAll()
     closeDatabase(this.db)
   }
 
@@ -1602,8 +1624,11 @@ export class EasyFillService {
         ...(current.prompt ? { prompt: current.prompt } : {})
       })
       // 受理成功：后台分析泵订阅 SSE（fire-and-forget，202 语义不等待分析完成）
-      this.runAnalysisPump(taskId, formSchema, (controller) =>
-        this.consumeRemoteAnalysisStream(taskId, accepted.streamPath, formSchema, controller)
+      this.analysisPumps.run(
+        taskId,
+        (controller) =>
+          this.consumeRemoteAnalysisStream(taskId, accepted.streamPath, formSchema, controller),
+        formSchema
       )
       return this.loadTaskState(taskId)
     } catch (error) {
@@ -1634,14 +1659,8 @@ export class EasyFillService {
     // 生成流与分析流订阅，防止迟到的 done/error 事件覆盖本地终态（终态落库侧另有
     // analyzing 门禁双保险）。远端执行的协作取消由服务端流内取消机制负责，本调用
     // 不触碰远端端点。
-    if (this.generationAborters.has(taskId)) {
-      this.generationAborters.get(taskId)?.abort()
-      this.generationAborters.delete(taskId)
-    }
-    if (this.analysisAborters.has(taskId)) {
-      this.analysisAborters.get(taskId)?.abort()
-      this.analysisAborters.delete(taskId)
-    }
+    this.generationPumps.abort(taskId)
+    this.analysisPumps.abort(taskId)
     // 直接返回刚保存的状态（retryable 为真值；读回路径按错误码还原，见 repairStateFidelity）。
     return clone(next)
   }
@@ -2043,7 +2062,7 @@ export class EasyFillService {
     const analyzing = generationAnalyzingState(current, now)
     this.generationStreams.begin(taskId, now)
     this.saveTaskState(analyzing)
-    this.runGenerationPump(taskId, (controller) =>
+    this.generationPumps.run(taskId, (controller) =>
       this.pumpMockGenerationStream(
         taskId,
         markdown,
@@ -2092,7 +2111,7 @@ export class EasyFillService {
       // SSE 订阅在后台推进（delta 累积推送、done/error/cancelled 终态对账）。
       this.generationStreams.begin(taskId, now)
       this.saveTaskState(analyzing)
-      this.runGenerationPump(taskId, (controller) =>
+      this.generationPumps.run(taskId, (controller) =>
         this.consumeRemoteGenerationStream(taskId, accepted.streamPath, artifactVersion, controller)
       )
       return this.loadTaskState(taskId)
@@ -2147,39 +2166,8 @@ export class EasyFillService {
 
   /** 清理入口（页面离场时主会话调用）：中止仍在进行的订阅并移除会话（快照此后为 null）。 */
   disposeGenerationStream(taskId: string): void {
-    this.generationAborters.get(taskId)?.abort()
-    this.generationAborters.delete(taskId)
+    this.generationPumps.abort(taskId)
     this.generationStreams.clear(taskId)
-  }
-
-  /**
-   * 生成流后台执行包装：登记每任务中止控制器，fire-and-forget 运行泵体——
-   * confirmTask 的触发路径不等待生成完成（202 语义）。泵体任何异常按生成失败落库
-   * （失败可见原则），不允许未处理拒绝；close() 已中止后仍触发的落库失败仅记日志。
-   */
-  private runGenerationPump(
-    taskId: string,
-    pump: (controller: AbortController) => Promise<void>
-  ): void {
-    const controller = new AbortController()
-    this.generationAborters.set(taskId, controller)
-    void (async () => {
-      try {
-        await pump(controller)
-      } catch (error) {
-        console.error(`[EasyFillService] 生成流后台执行异常：${taskId}`, error)
-        try {
-          this.failGenerationIfActive(taskId, normalizeEasyFillError(error))
-        } catch (saveError) {
-          // close() 已关库（teardown 竞态）：写库失败只记日志，不产生未处理拒绝。
-          console.error(`[EasyFillService] 生成失败落库未完成：${taskId}`, saveError)
-        }
-      } finally {
-        if (this.generationAborters.get(taskId) === controller) {
-          this.generationAborters.delete(taskId)
-        }
-      }
-    })()
   }
 
   /**
@@ -2198,42 +2186,35 @@ export class EasyFillService {
     artifactVersion: number,
     controller: AbortController
   ): Promise<void> {
-    // 终态收尾动作在订阅收束后执行（onEvent 内只登记事件 + abort，保持回调同步轻量）。
-    // 用 ref 容器承载：闭包内赋值不会被 TS 控制流收窄成 null。
-    const finish: { action: (() => Promise<void> | void) | null } = { action: null }
-    try {
-      await this.backendClient().openEventStream(streamPath, {
-        signal: controller.signal,
-        onEvent: (sse) => {
-          const applied = this.generationStreams.apply(taskId, {
-            event: sse.event,
-            id: sse.id,
-            data: sse.data
-          })
-          if (!applied) return
-          if (applied.event === 'done') {
-            const { result } = applied.data
-            controller.abort()
-            finish.action = () => this.finalizeGenerationRun(taskId, result, artifactVersion)
-          } else if (applied.event === 'error') {
-            const payload = applied.data.error
-            const mapped = mapRemoteTaskError(
-              createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
-            )
-            controller.abort()
-            finish.action = () => Promise.resolve(this.failGenerationIfActive(taskId, mapped))
-          } else if (applied.event === 'cancelled') {
-            controller.abort()
-            finish.action = () => Promise.resolve(this.cancelGenerationRun(taskId))
-          }
+    // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=会话入表、终态 defer+abort、
+    // 致命失败按失败映射落库——行为与抽取前逐事件一致。
+    await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      apply: (raw) => this.generationStreams.apply(taskId, raw),
+      onApplied: (applied, { defer, abort }) => {
+        if (applied.event === 'done') {
+          const { result } = applied.data
+          abort()
+          defer(() => this.finalizeGenerationRun(taskId, result, artifactVersion))
+        } else if (applied.event === 'error') {
+          const payload = applied.data.error
+          const mapped = mapRemoteTaskError(
+            createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
+          )
+          abort()
+          defer(() => Promise.resolve(this.failGenerationIfActive(taskId, mapped)))
+        } else if (applied.event === 'cancelled') {
+          abort()
+          defer(() => Promise.resolve(this.cancelGenerationRun(taskId)))
         }
-      })
-    } catch (error) {
+      },
       // 重连预算耗尽等致命传输失败：任务置 failed（可重试），事件流不允许静默断掉。
-      this.failGenerationIfActive(taskId, mapRemoteTaskError(error))
-      return
-    }
-    if (finish.action) await finish.action()
+      onFatal: (error) => this.failGenerationIfActive(taskId, mapRemoteTaskError(error))
+    })
+  }
+
+  /** openEventStream 的绑定出口（消费骨架的最小调用形状，便于统一替换与测试）。 */
+  private openEventStream(): OpenEventStream {
+    return (streamPath, options) => this.backendClient().openEventStream(streamPath, options)
   }
 
   /**
@@ -2442,43 +2423,11 @@ export class EasyFillService {
   }
 
   // ===== 填表分析流编排【阶段 6 步骤 11】=====
-  // 形态镜像生成流泵（runGenerationPump / consumeRemoteGenerationStream），差异：
+  // 形态镜像生成流泵（generationPumps 域 / consumeRemoteGenerationStream），差异：
   // - 事件契约用 analysisStreamEventSchema（填表流无 delta）；
   // - 不做文本累积（无 StreamSession——决策为结构化整体载荷，进度以步骤条/progress 表达）；
   // - done 载荷经 task-api 的 analysis_result 映射器转为客户端 FieldDecision[]，
   //   与本地构建的 Form Schema 一起经聚合保存落五表。
-
-  /**
-   * 分析流后台执行包装：登记每任务中止控制器（独立 analysisAborters 表），
-   * fire-and-forget 运行泵体——analyzeTask 触发路径不等待分析完成（202 语义）。
-   * 泵体任何异常先进恢复对账（远端可能已完成而 done 事件窗口期丢失），不允许
-   * 未处理拒绝；close() 已中止后仍触发的落库失败仅记日志。
-   */
-  private runAnalysisPump(
-    taskId: string,
-    formSchema: NonNullable<FillTaskState['formSchema']>,
-    pump: (controller: AbortController) => Promise<void>
-  ): void {
-    const controller = new AbortController()
-    this.analysisAborters.set(taskId, controller)
-    void (async () => {
-      try {
-        await pump(controller)
-      } catch (error) {
-        console.error(`[EasyFillService] 分析流后台执行异常：${taskId}`, error)
-        try {
-          await this.reconcileAnalysisRun(taskId, formSchema, normalizeEasyFillError(error))
-        } catch (saveError) {
-          // close() 已关库（teardown 竞态）：写库失败只记日志，不产生未处理拒绝。
-          console.error(`[EasyFillService] 分析异常对账未完成：${taskId}`, saveError)
-        }
-      } finally {
-        if (this.analysisAborters.get(taskId) === controller) {
-          this.analysisAborters.delete(taskId)
-        }
-      }
-    })()
-  }
 
   /**
    * real 模式填表 SSE 消费循环：每个事件先经 analysisStreamEventSchema 校验
@@ -2492,53 +2441,53 @@ export class EasyFillService {
     formSchema: NonNullable<FillTaskState['formSchema']>,
     controller: AbortController
   ): Promise<void> {
-    // 终态收尾动作在订阅收束后执行（onEvent 内只更新 presentation + abort，保持回调轻量）。
-    const finish: { action: (() => Promise<void> | void) | null } = { action: null }
-    try {
-      await this.backendClient().openEventStream(streamPath, {
-        signal: controller.signal,
-        onEvent: (sse) => {
-          const parsed = analysisStreamEventSchema.safeParse({
-            event: sse.event,
-            id: normalizeStreamEventId(sse.id),
-            data: sse.data
-          })
-          if (!parsed.success) {
-            console.warn(
-              `[EasyFillService] 任务 ${taskId} 收到未通过契约校验的 ${sse.event} 事件，已丢弃`
-            )
-            return
-          }
-          const event = parsed.data
-          if (event.event === 'status') {
-            this.applyAnalysisStatusEvent(taskId, event.data.phase)
-          } else if (event.event === 'done') {
-            controller.abort()
-            finish.action = () =>
-              this.finalizeAnalysisRun(
-                taskId,
-                formSchema,
-                mapAnalysisResult(event.data.result).fields
-              )
-          } else if (event.event === 'error') {
-            const payload = event.data.error
-            const mapped = mapRemoteTaskError(
-              createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
-            )
-            controller.abort()
-            finish.action = () => Promise.resolve(this.failAnalysisIfActive(taskId, mapped))
-          } else if (event.event === 'cancelled') {
-            controller.abort()
-            finish.action = () => Promise.resolve(this.cancelAnalysisRun(taskId))
-          }
+    // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=analysisStreamEventSchema 校验
+    // （坏事件丢弃记日志）、status 即时推进 presentation、终态 defer+abort、
+    // 致命失败先恢复对账——行为与抽取前逐事件一致。
+    await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      apply: (raw) => {
+        const parsed = analysisStreamEventSchema.safeParse({
+          event: raw.event,
+          id: normalizeStreamEventId(raw.id),
+          data: raw.data
+        })
+        if (!parsed.success) {
+          console.warn(
+            `[EasyFillService] 任务 ${taskId} 收到未通过契约校验的 ${raw.event} 事件，已丢弃`
+          )
+          return null
         }
-      })
-    } catch (error) {
+        return parsed.data
+      },
+      onApplied: (event, { defer, abort }) => {
+        if (event.event === 'status') {
+          this.applyAnalysisStatusEvent(taskId, event.data.phase)
+        } else if (event.event === 'done') {
+          abort()
+          defer(() =>
+            this.finalizeAnalysisRun(
+              taskId,
+              formSchema,
+              mapAnalysisResult(event.data.result).fields
+            )
+          )
+        } else if (event.event === 'error') {
+          const payload = event.data.error
+          const mapped = mapRemoteTaskError(
+            createEasyFillError(payload.code, payload.message, payload.retryable, payload.details)
+          )
+          abort()
+          defer(() => Promise.resolve(this.failAnalysisIfActive(taskId, mapped)))
+        } else if (event.event === 'cancelled') {
+          abort()
+          defer(() => Promise.resolve(this.cancelAnalysisRun(taskId)))
+        }
+      },
       // 重连预算耗尽等致命传输失败：先恢复对账（远端可能已完成，done 窗口期丢失防护）
-      await this.reconcileAnalysisRun(taskId, formSchema, mapRemoteTaskError(error))
-      return
-    }
-    if (finish.action) await finish.action()
+      onFatal: (error) => {
+        void this.reconcileAnalysisRun(taskId, formSchema, mapRemoteTaskError(error))
+      }
+    })
   }
 
   /**
@@ -2673,7 +2622,7 @@ export class EasyFillService {
   }
 
   // ===== 字段草稿流编排【风险字段 AI 草稿批次·步骤 4】=====
-  // 形态镜像生成流泵（runGenerationPump / consumeRemoteGenerationStream），差异：
+  // 形态镜像生成流泵（generationPumps 域 / consumeRemoteGenerationStream），差异：
   // - 事件契约用 fieldDraftStreamEventSchema（会话登记表内校验）；
   // - 草稿是纯辅助动作：done/error/cancelled 只收束会话与订阅，全程不改
   //   FillTaskState、不落库——终值仍需人工 submitReview 才成为决策；
@@ -2740,7 +2689,7 @@ export class EasyFillService {
         field ? { id: field.id, label: field.label, maxLength: field.maxLength } : undefined
       )
       this.fieldDraftStreams.begin(id, targetFieldId, now)
-      this.runFieldDraftPump(id, (controller) =>
+      this.fieldDraftPumps.run(id, (controller) =>
         this.pumpMockFieldDraftStream(
           id,
           targetFieldId,
@@ -2793,7 +2742,7 @@ export class EasyFillService {
     }
     // 受理成功：登记会话 + fire-and-forget 草稿泵（202 语义，触发即回执）。
     this.fieldDraftStreams.begin(id, targetFieldId, now)
-    this.runFieldDraftPump(id, (controller) =>
+    this.fieldDraftPumps.run(id, (controller) =>
       this.consumeRemoteFieldDraftStream(
         id,
         targetFieldId,
@@ -2827,38 +2776,8 @@ export class EasyFillService {
 
   /** 清理入口（页面离场时主会话调用）：中止在跑泵并移除会话（快照此后为 null）。 */
   disposeFieldDraftStream(taskId: string): void {
-    this.fieldDraftAborters.get(taskId)?.abort()
-    this.fieldDraftAborters.delete(taskId)
+    this.fieldDraftPumps.abort(taskId)
     this.fieldDraftStreams.clear(taskId)
-  }
-
-  /**
-   * 草稿泵后台执行包装：登记每任务中止控制器，fire-and-forget 运行泵体——
-   * generateFieldDraft 触发路径不等待草稿完成（202 语义）。泵体任何异常按
-   * error 口径收束会话（不落库：草稿无任务级副作用），不允许未处理拒绝。
-   */
-  private runFieldDraftPump(
-    taskId: string,
-    pump: (controller: AbortController) => Promise<void>
-  ): void {
-    const controller = new AbortController()
-    this.fieldDraftAborters.set(taskId, controller)
-    void (async () => {
-      try {
-        await pump(controller)
-      } catch (error) {
-        console.error(`[EasyFillService] 草稿流后台执行异常：${taskId}`, error)
-        this.fieldDraftStreams.fail(taskId, {
-          code: 'GENERATION_INTERRUPTED',
-          message: '草稿流后台执行异常，已停止接收（可重试）',
-          retryable: true
-        })
-      } finally {
-        if (this.fieldDraftAborters.get(taskId) === controller) {
-          this.fieldDraftAborters.delete(taskId)
-        }
-      }
-    })()
   }
 
   /**
@@ -2881,55 +2800,51 @@ export class EasyFillService {
     streamPath: string,
     controller: AbortController
   ): Promise<void> {
+    // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=会话入表、首条 meta 做
+    // request_id 错接流防御、终态 abort（会话已在 apply 内封口）、致命失败按
+    // 可重试失败收束——行为与抽取前逐事件一致。
     let metaSeen = false
-    try {
-      await this.backendClient().openEventStream(streamPath, {
-        signal: controller.signal,
-        onEvent: (sse) => {
-          const applied = this.fieldDraftStreams.apply(taskId, {
-            event: sse.event,
-            id: sse.id,
-            data: sse.data
-          })
-          if (!applied) return
-          if (applied.event === 'meta') {
-            if (metaSeen) return
-            metaSeen = true
-            if (applied.data.request_id !== requestId) {
-              // 错接流防御位：立即收束订阅并按 error 口径收束会话（合成事件经
-              // fail 出口广播，Renderer 与其他 error 同形态呈现）。
-              console.warn(
-                `[EasyFillService] 草稿流 request_id 与回执不一致（任务 ${taskId} 字段 ${fieldId}），已判错收束`
-              )
-              controller.abort()
-              this.fieldDraftStreams.fail(taskId, {
-                code: 'GENERATION_INTERRUPTED',
-                message: '草稿流与受理回执不一致，已停止接收（可重试）',
-                retryable: true
-              })
-            }
-            return
+    await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      apply: (raw) => this.fieldDraftStreams.apply(taskId, raw),
+      onApplied: (applied, { abort }) => {
+        if (applied.event === 'meta') {
+          if (metaSeen) return
+          metaSeen = true
+          if (applied.data.request_id !== requestId) {
+            // 错接流防御位：立即收束订阅并按 error 口径收束会话（合成事件经
+            // fail 出口广播，Renderer 与其他 error 同形态呈现）。
+            console.warn(
+              `[EasyFillService] 草稿流 request_id 与回执不一致（任务 ${taskId} 字段 ${fieldId}），已判错收束`
+            )
+            abort()
+            this.fieldDraftStreams.fail(taskId, {
+              code: 'GENERATION_INTERRUPTED',
+              message: '草稿流与受理回执不一致，已停止接收（可重试）',
+              retryable: true
+            })
           }
-          if (
-            applied.event === 'done' ||
-            applied.event === 'error' ||
-            applied.event === 'cancelled'
-          ) {
-            // 终态收束：会话已在 apply 内封口，主动 abort 结束订阅（未到终态的
-            // 断开才由传输层自动重连续传）。
-            controller.abort()
-          }
+          return
         }
-      })
-    } catch (error) {
+        if (
+          applied.event === 'done' ||
+          applied.event === 'error' ||
+          applied.event === 'cancelled'
+        ) {
+          // 终态收束：会话已在 apply 内封口，主动 abort 结束订阅（未到终态的
+          // 断开才由传输层自动重连续传）。
+          abort()
+        }
+      },
       // 重连预算耗尽等致命传输失败：会话按可重试失败收束（不做对账，见方法注释）。
-      console.error(`[EasyFillService] 草稿流订阅致命失败：${taskId}`, error)
-      this.fieldDraftStreams.fail(taskId, {
-        code: 'GENERATION_INTERRUPTED',
-        message: '草稿流连接中断，已停止接收（可重试）',
-        retryable: true
-      })
-    }
+      onFatal: (error) => {
+        console.error(`[EasyFillService] 草稿流订阅致命失败：${taskId}`, error)
+        this.fieldDraftStreams.fail(taskId, {
+          code: 'GENERATION_INTERRUPTED',
+          message: '草稿流连接中断，已停止接收（可重试）',
+          retryable: true
+        })
+      }
+    })
   }
 
   /**
