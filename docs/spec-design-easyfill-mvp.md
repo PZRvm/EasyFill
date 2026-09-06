@@ -137,7 +137,7 @@ tags: [design, mvp, electron, flask, langgraph, direct-context, excel, markitdow
 - **DEC-001**：字段状态只能为 `Confirmed`、`Inferred`、`Missing` 或 `Conflict`。
 - **DEC-002**：Conflict 必须返回全部候选及各自来源，不得静默决胜。
 - **DEC-003**：Inferred 必须标明为计算、归纳或生成，并进入人工审核。
-- **DEC-004**：Missing 必须允许用户补充或明确留空。
+- **DEC-004**：Missing 必须允许用户补充或明确留空。补充可借助 AI 草稿（【AI 草稿批次】）：对 Missing 字段按整批来源材料流式生成草稿建议（SSE 逐字推送、生成中输入锁定只读），草稿仅为可编辑建议，必须经人工确认保存（manual_input）才成为决策。
 - **DEC-005**：用户输入和修改只写入当前任务，不得自动用于新任务。人工输入值单条不超过 2000 字符，单次审核提交决策不超过 500 条。
 - **DEC-006**：确认写入前必须提供全字段审核。
 

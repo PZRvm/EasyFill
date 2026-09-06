@@ -57,6 +57,8 @@ http://127.0.0.1:<port>/api
 | 业务错误码 | 业务代码抛出 `EasyFillError`（如 `HEALTH_CHECK_FAILED`），由错误处理器转统一信封 | [spec §4.13 Unified Error Contract](../spec-design-easyfill-mvp.md)（唯一事实来源，本文不复制全文） | `HEALTH_CHECK_FAILED`（阶段 3 步骤 5 登记） |
 | HTTP 传输层通用码 | 应用错误处理器对 404/405/500 等框架层错误的统一映射（`src/errors.py` 冻结），与业务错误码注册表分开维护 | `NOT_FOUND` / `METHOD_NOT_ALLOWED` / `INTERNAL_ERROR` / `INVALID_REQUEST` / `REQUEST_FAILED`（阶段 3 波次 2 引入） | 全部随错误处理器生效 |
 
+> 【AI 草稿批次 2026-09-06】新增端点 `POST /api/tasks/{id}/field-draft` 零新增错误码：全量复用上表业务错误码（含 409 `TASK_INVALID_STATE` 的 field_draft_in_progress 复用口径），新增载荷契约见 [tasks.md](./tasks.md)。
+
 传输层通用码与 HTTP 状态的固定映射：
 
 | HTTP 状态 | error.code | 场景 |

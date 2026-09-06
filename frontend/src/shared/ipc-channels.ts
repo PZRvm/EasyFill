@@ -41,6 +41,13 @@ export const IPC_CHANNELS = {
     // 单向推送通道（Renderer 不可 invoke，负载过 generationStreamEventSchema 校验）。
     watchGeneration: 'tasks:watch-generation',
     generationStream: 'tasks:generation-stream',
+    // 风险字段 AI 草稿批次（2026-09-06）：字段草稿流式生成。generateFieldDraft 为
+    // Renderer invoke（触发 202 受理并返回回执）；watchFieldDraft 为订阅 invoke（返回
+    // 运行中草稿会话快照并注册监听，镜像 watchGeneration）；fieldDraftStream 为
+    // Main→Renderer 单向推送（负载过 fieldDraftStreamPushSchema 校验）。
+    generateFieldDraft: 'tasks:generate-field-draft',
+    watchFieldDraft: 'tasks:watch-field-draft',
+    fieldDraftStream: 'tasks:field-draft-stream',
     // 【用户实测反馈 2026-09-06】任务状态变更推送：Main 侧分析泵等后台执行体改变
     // 任务状态后广播 { taskId, status }，Renderer 据此即时刷新快照（取代轮询依赖）。
     // 单向推送通道（Renderer 不可 invoke），负载只含任务 ID 与状态字面量。

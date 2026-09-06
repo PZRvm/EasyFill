@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { easyFillErrorSchema } from '../errors'
+import { fieldDraftStreamEventSchema } from './generation-stream'
 import { pageQuerySchema } from './pagination'
 import { reportSummarySchema, validationIssueSchema } from './report'
 
@@ -430,6 +431,50 @@ export const submitReviewInputSchema = z
   .object({ taskId: z.string().min(1), review: reviewInputSchema })
   .strict()
 
+// ===== 字段草稿 AI 生成（风险字段 AI 草稿批次）：IPC 输入/回执/推送负载/快照 =====
+// 触发为 Renderer invoke（返回受理回执后由 tasks:field-draft-stream 单向推送
+// 流事件）；草稿是建议不是答案——最终仍经 submitReview 的 manual_input 落库。
+
+/** tasks:generate-field-draft 输入：字段约束由 Main 从本地 Form Schema 推导。 */
+export const generateFieldDraftInputSchema = z
+  .object({ taskId: z.string().min(1), fieldId: z.string().min(1) })
+  .strict()
+
+/**
+ * 触发回执（客户端形状）：real 链路携带 requestId/streamPath（绑定服务端流、
+ * 防错接）；mock 链路无远端流（本地泵），两个远端字段缺省。
+ */
+export const fieldDraftTriggerAckSchema = z
+  .object({
+    fieldId: z.string().min(1),
+    requestId: z.string().min(1).optional(),
+    streamPath: z.string().min(1).optional()
+  })
+  .strict()
+
+/** tasks:field-draft-stream 推送负载（Main→Renderer 单向，event 为线上形状）。 */
+export const fieldDraftStreamPushSchema = z
+  .object({
+    taskId: z.string().min(1),
+    fieldId: z.string().min(1),
+    event: fieldDraftStreamEventSchema
+  })
+  .strict()
+
+/** 草稿会话状态（快照与推送共用口径）。 */
+export const fieldDraftSessionStatusSchema = z.enum(['streaming', 'done', 'error', 'cancelled'])
+
+/** tasks:watch-field-draft 快照：运行中草稿会话才返回，无会话为 null。 */
+export const fieldDraftWatchSnapshotSchema = z
+  .object({
+    taskId: z.string().min(1),
+    fieldId: z.string().min(1),
+    status: fieldDraftSessionStatusSchema,
+    draftText: z.string(),
+    startedAt: z.string().min(1)
+  })
+  .strict()
+
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
 export type TaskType = z.infer<typeof taskTypeSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
@@ -463,3 +508,8 @@ export type TaskFileIdInput = z.infer<typeof taskFileIdInputSchema>
 export type TaskArtifactIdInput = z.infer<typeof taskArtifactIdInputSchema>
 export type AddSourceFilesFromLibraryInput = z.infer<typeof addSourceFilesFromLibraryInputSchema>
 export type SubmitReviewInput = z.infer<typeof submitReviewInputSchema>
+export type GenerateFieldDraftInput = z.infer<typeof generateFieldDraftInputSchema>
+export type FieldDraftTriggerAck = z.infer<typeof fieldDraftTriggerAckSchema>
+export type FieldDraftStreamPush = z.infer<typeof fieldDraftStreamPushSchema>
+export type FieldDraftSessionStatus = z.infer<typeof fieldDraftSessionStatusSchema>
+export type FieldDraftWatchSnapshot = z.infer<typeof fieldDraftWatchSnapshotSchema>

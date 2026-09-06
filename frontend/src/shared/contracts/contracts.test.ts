@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerInputSchema } from './auth'
 import {
+  fieldDraftStreamPushSchema,
+  fieldDraftTriggerAckSchema,
+  fieldDraftWatchSnapshotSchema,
+  generateFieldDraftInputSchema
+} from './task'
+import {
+  fieldDraftAcceptedDataSchema,
+  fieldDraftStreamEventSchema,
   generationAcceptedDataSchema,
   generationStreamEventSchema,
   generationWatchSnapshotSchema
@@ -814,6 +822,113 @@ describe('生成任务 SSE 流式契约', () => {
         phase: 'capacity_check',
         text: '',
         started_at: '2026-09-05T20:00:00+08:00'
+      }).success
+    ).toBe(false)
+  })
+})
+
+describe('风险字段 AI 草稿契约', () => {
+  it('受理载荷：四键齐全通过，多余键拒绝（与服务端 Pydantic 同口径）', () => {
+    const payload = {
+      task_id: 'task-1',
+      field_id: 'field-信息汇总-A2',
+      request_id: 'req-1',
+      stream_path: '/api/tasks/task-1/events'
+    }
+    expect(fieldDraftAcceptedDataSchema.safeParse(payload).success).toBe(true)
+    expect(
+      fieldDraftAcceptedDataSchema.safeParse({ ...payload, status: 'drafting' }).success
+    ).toBe(false)
+  })
+
+  it('草稿流事件联合：meta/status/delta 复用生成流形状，done 为草稿 result', () => {
+    expect(
+      fieldDraftStreamEventSchema.safeParse({
+        event: 'delta',
+        id: 3,
+        data: { seq: 3, text: '草稿增量' }
+      }).success
+    ).toBe(true)
+    expect(
+      fieldDraftStreamEventSchema.safeParse({
+        event: 'done',
+        id: 9,
+        data: { result: { task_id: 'task-1', field_id: 'f-1', draft_text: '最终草稿' } }
+      }).success
+    ).toBe(true)
+    // done 的 result 是草稿形状：混入生成流形状（markdown）必须拒绝
+    expect(
+      fieldDraftStreamEventSchema.safeParse({
+        event: 'done',
+        id: 9,
+        data: {
+          result: {
+            task_id: 'task-1',
+            status: 'completed',
+            analysis_version: 1,
+            markdown: '# 不是草稿',
+            artifact_meta: {
+              artifact_type: 'markdown',
+              content_hash: 'a'.repeat(64),
+              character_count: 5
+            }
+          }
+        }
+      }).success
+    ).toBe(false)
+    // 空草稿拒绝（min(1)）
+    expect(
+      fieldDraftStreamEventSchema.safeParse({
+        event: 'done',
+        id: 9,
+        data: { result: { task_id: 'task-1', field_id: 'f-1', draft_text: '' } }
+      }).success
+    ).toBe(false)
+  })
+
+  it('IPC 输入/回执/推送/快照：形状锁定（mock 回执可缺省远端字段）', () => {
+    expect(
+      generateFieldDraftInputSchema.safeParse({ taskId: 'task-1', fieldId: 'f-1' }).success
+    ).toBe(true)
+    expect(
+      generateFieldDraftInputSchema.safeParse({ taskId: 'task-1', fieldId: 'f-1', hint: 'x' })
+        .success
+    ).toBe(false)
+    expect(fieldDraftTriggerAckSchema.safeParse({ fieldId: 'f-1' }).success).toBe(true)
+    expect(
+      fieldDraftTriggerAckSchema.safeParse({
+        fieldId: 'f-1',
+        requestId: 'req-1',
+        streamPath: '/api/tasks/task-1/events'
+      }).success
+    ).toBe(true)
+    expect(
+      fieldDraftStreamPushSchema.safeParse({
+        taskId: 'task-1',
+        fieldId: 'f-1',
+        event: { event: 'delta', id: 2, data: { seq: 2, text: '增量' } }
+      }).success
+    ).toBe(true)
+    expect(
+      fieldDraftStreamPushSchema.safeParse({ taskId: 'task-1', fieldId: 'f-1', event: null })
+        .success
+    ).toBe(false)
+    expect(
+      fieldDraftWatchSnapshotSchema.safeParse({
+        taskId: 'task-1',
+        fieldId: 'f-1',
+        status: 'streaming',
+        draftText: '累积中',
+        startedAt: '2026-09-06T18:00:00+08:00'
+      }).success
+    ).toBe(true)
+    expect(
+      fieldDraftWatchSnapshotSchema.safeParse({
+        taskId: 'task-1',
+        fieldId: 'f-1',
+        status: 'running',
+        draftText: '',
+        startedAt: '2026-09-06T18:00:00+08:00'
       }).success
     ).toBe(false)
   })

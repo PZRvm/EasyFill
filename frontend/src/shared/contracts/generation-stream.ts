@@ -322,6 +322,88 @@ export const analysisStreamEventSchema = z.discriminatedUnion('event', [
     .strict()
 ])
 
+// ===== 字段草稿流契约（风险字段 AI 草稿批次冻结，与 backend/src/api/tasks/schema/
+// field_draft.py 的 Pydantic 模型逐字段对齐；线上 snake_case 原样）。同一 SSE 端点
+// 复用：meta/status/delta/error/cancelled 与生成流共用上方模型——草稿流的 status
+// 只发布 adapt_inputs/generate_output（适配→模型生成），delta 为草稿文本增量，
+// done 的 result 为 FieldDraftResultData；fieldId↔流的绑定来自 202 受理载荷与
+// tasks:field-draft-stream 推送包装（不扩 meta 形状）。 =====
+
+/** DEC-005 口径：草稿文本上限与人工输入单条上限同源。 */
+export const FIELD_DRAFT_MAX_TEXT_LENGTH = 2_000
+
+/** POST /api/tasks/{id}/field-draft 202 受理载荷（snake_case 线上形状）。 */
+export const fieldDraftAcceptedDataSchema = z
+  .object({
+    task_id: z.string().min(1),
+    field_id: z.string().min(1),
+    request_id: z.string().min(1),
+    stream_path: z.string().min(1)
+  })
+  .strict()
+
+/** 草稿 done 事件 result：终态权威文本（delta 仅供流式呈现，回填以此为准）。 */
+export const fieldDraftResultDataSchema = z
+  .object({
+    task_id: z.string().min(1),
+    field_id: z.string().min(1),
+    draft_text: z.string().min(1).max(FIELD_DRAFT_MAX_TEXT_LENGTH)
+  })
+  .strict()
+
+/** 草稿流的 done 事件 data。 */
+export const fieldDraftStreamDoneSchema = z
+  .object({
+    result: fieldDraftResultDataSchema
+  })
+  .strict()
+
+/** 字段草稿流的事件联合：六事件同 wire 形态，delta 携带草稿文本增量。 */
+export const fieldDraftStreamEventSchema = z.discriminatedUnion('event', [
+  z
+    .object({
+      event: z.literal('meta'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamMetaSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('status'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamStatusSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('delta'),
+      id: z.number().int().positive(),
+      data: generationStreamDeltaSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('done'),
+      id: z.number().int().nonnegative(),
+      data: fieldDraftStreamDoneSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('error'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamErrorSchema
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('cancelled'),
+      id: z.number().int().nonnegative(),
+      data: generationStreamCancelledSchema
+    })
+    .strict()
+])
+
 export type GenerationArtifactMeta = z.infer<typeof generationArtifactMetaSchema>
 export type GenerationResultData = z.infer<typeof generationResultDataSchema>
 export type GenerationAcceptedData = z.infer<typeof generationAcceptedDataSchema>
@@ -338,3 +420,6 @@ export type AnalysisFieldDecision = z.infer<typeof analysisFieldDecisionSchema>
 export type AnalysisResultData = z.infer<typeof analysisResultDataSchema>
 export type AnalysisAcceptedData = z.infer<typeof analysisAcceptedDataSchema>
 export type AnalysisStreamEvent = z.infer<typeof analysisStreamEventSchema>
+export type FieldDraftAcceptedData = z.infer<typeof fieldDraftAcceptedDataSchema>
+export type FieldDraftResultData = z.infer<typeof fieldDraftResultDataSchema>
+export type FieldDraftStreamEvent = z.infer<typeof fieldDraftStreamEventSchema>
