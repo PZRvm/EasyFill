@@ -162,7 +162,7 @@ frontend/
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
 | `form-schema/` | 目标字段、约束、不可识别区域和写入白名单【阶段 6 落地：exceljs 读取目标工作簿（Sheet/Cell/Merge/公式/已有值）+ 识别启发式构建 `form-schema-v1`（标签+相邻待填位、已有值快照、必填/长度初判、不可识别区域如实列举不猜测）；黄金夹具为脚本生成的场景1目标表（`fixtures/scenario1-target.xlsx`，合成表单入库），真实测试材料只存 gitignore 的仓库根 `testdata/`（隐私红线：身份证影像等不入库，仅 MANIFEST.md 白名单例外）】 |
 | `context-budget/` | 【已移除，2026-09】容量门禁退役（1M 上下文模型 + 图片材料无法估算），目录与组件不再存在 |
-| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式 |
+| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式【阶段 7 落地：exceljs `load(原件副本字节) → 仅对 Form Schema 白名单 (sheet, targetRange) 左上格写值 → writeBuffer()`——merge 区域只写 master 格、空值/keep_empty 跳过；类型转换按 formField.dataType（number=float、boolean ∈ {true,false}、date 按 ISO/YYYY-MM-DD 解析为 Date，string 直写，与阶段 6 校验器解析口径同源）；不触碰任何非目标单元格（字体/边框/背景/Merge/行列尺寸/公式经 exceljs round-trip 自然保留）；输出命名 `<原名>_已填写[_vN].xlsx`；防御：白名单外位置 `WRITE_RANGE_FORBIDDEN`（不可重试，拒绝整次写入零部分写入）、损坏/加密 `EXCEL_WRITE_FAILED`；接口纯函数化（输入原件字节 + 字段终值清单，输出新 buffer，无路径写权限——结构上不可能覆盖原件）；已知限制登记：公式格被选为目标格时以值覆盖公式，图表/图片等 exceljs 不支持元素不承诺保留（目标表为表单类场景）】 |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
 
 来源文件的完整内容适配（原 `document-adapters/` 职责）已迁移至 Flask 后端，客户端不再包含任何来源文件内容解析模块【3.3 变更】。
@@ -200,7 +200,7 @@ frontend/
 | `task-create/` | 任务类型二选一：填表 = 一张目标表 + 多份来源文档 + 选填任务提示词（PromptField 组件，提供给 AI 的提示词）；生成 = 多份来源文件 + 必填任务提示词（无目标表）【3.8 修订】；容量检查已移除（2026-09，开始动作一键完成 准备→分析/生成）；来源可从系统文件或资料库选择器（复制副本）加入【3.2 追加，3.5/3.6/3.7 修订】；重新执行编辑态（移除/新增文件、修改提示词）【3.6 追加】 |
 | `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复；填表与生成两类任务共用（生成任务展示生成阶段文案）【3.7 修订】 |
 | `task-resolve/` | 处理 Missing、Conflict、Inferred 并查看来源 |
-| `task-review/` | 全字段审核、已有值覆盖和确认写入 |
+| `task-review/` | 全字段审核、已有值覆盖和确认写入【阶段 7 增强：已有值覆盖确认（existingValue 非空且与 finalValue 不同的字段列"旧值→新值"清单，页级勾选默认不选、未勾选阻断确认——FRM-005，确认留痕 `user_action`（action=`overwrite_confirmed`）；敏感字段徽标（`sensitive-fields.ts` 保守关键词判定：证件/身份证/护照/手机/电话/邮箱/email/地址/住址，命中显示徽标且不参与筛选隐藏，不打码不承诺完美识别）；不可识别区域写入前提示（消费 formSchema.unrecognizedRegions）】 |
 | `task-result/` | 校验、预览、产物版本、历史和导出；展示本版本任务提示词快照【3.7 修订】；生成任务展示 MarkdownPreview 与 `.md` 导出，提供"重新执行"入口【3.5/3.6 追加】 |
 | `settings/` | Flask、Provider、上下文/文件能力和本地任务存储 |
 | `library/` | 资料库列表、上传、标签筛选、名称搜索与删除确认；无任何分析入口【3.1 追加】 |
@@ -358,7 +358,9 @@ export function FileRow({ failed }: { failed: boolean }) {
 - Provider 返回的目标 Range 必须属于本地 Form Schema 白名单。
 - 重试必须复用相同 Analysis Version 的文件 Hash 集合。
 
-阶段 6 冻结口径（2026-09-06，填表分析真实链路）：目标表与来源文件经 `POST /files` **同批**上传（整批上限 8 文件，来源至多 7 份）；Form Schema 由客户端构建后随 `POST /analyze` 请求提交（服务端复核，不信任自述）；分析经 SSE done 事件携带字段决策（填表流无 delta），Main 落五表后进入 `awaiting_user_input`/`awaiting_confirmation`；real 模式审核页"确认完成审核"后的写入动作显式提示「Excel 写入将在阶段 7 接入」（诚实过渡，不伪造成功），mock 模式写入演示链路不变。
+阶段 6 冻结口径（2026-09-06，填表分析真实链路）：目标表与来源文件经 `POST /files` **同批**上传（整批上限 8 文件，来源至多 7 份）；Form Schema 由客户端构建后随 `POST /analyze` 请求提交（服务端复核，不信任自述）；分析经 SSE done 事件携带字段决策（填表流无 delta），Main 落五表后进入 `awaiting_user_input`/`awaiting_confirmation`；~~real 模式审核页"确认完成审核"后的写入动作显式提示「Excel 写入将在阶段 7 接入」（诚实过渡，不伪造成功）~~【阶段 7 接入真实写入，过渡码 WRITE_PENDING_PHASE7 退役】，mock 模式写入演示链路不变。
+
+阶段 7 冻结口径（2026-09-06，人工审核与 Excel 写入真实链路）：real 模式 `confirmTask` = 门禁复核（阻断项 + 已有值覆盖确认勾选）→ `excel-writer` 写入新文件（同版本重试按输出 Hash 复用跳过重写）→ `POST /resume` 服务端收口（失败可重试、任务停留 `awaiting_confirmation`、本地输出保留）→ 产物登记（`output_excel` + `report`，报告沿用 `deriveFillReport`、校验清单如实为空——确定性校验属阶段 8）→ `filling` 瞬态 → `completed`；`validating` 状态保留给阶段 8 校验器本阶段不使用；写入失败统一码 `EXCEL_WRITE_FAILED`（retryable，mock write_failure 场景的 TASK_WRITE_FAILED 收敛至此码）；completed 后"直接重跑"入口解锁（改文件集/提示词经 restart_version 新版本完整重跑）。写入链路不走 IPC 新通道（preload 方法零增删），写入器只存在于 Main。
 
 ## 9. IPC API 约束
 

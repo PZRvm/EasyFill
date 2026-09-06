@@ -465,14 +465,13 @@ interface FillReport {
 | POST   | `/api/tasks/{id}/analyze`        | 填表分析触发（202 受理，决策经 SSE done 事件携带）【阶段 6 冻结】 |
 | POST   | `/api/tasks/{id}/generate`       | 生成任务触发（Markdown 产物）【3.10 冻结】 |
 | GET    | `/api/tasks/{id}`                | 获取远程状态和字段结果                 |
-| POST   | `/api/tasks/{id}/resume`         | 提交用户处理结果并恢复工作流           |
-| POST   | `/api/tasks/{id}/validate`       | 编排校验并返回报告数据                 |
+| POST   | `/api/tasks/{id}/resume`         | 提交用户处理结果并收口任务【阶段 7 冻结】 |
 | POST   | `/api/tasks/{id}/cancel`         | 取消远程调用并触发临时文件清理         |
 | GET    | `/api/provider/status`           | 返回脱敏 Provider Descriptor           |
 
 `GET /api/health` 的成功与失败响应示例见 [`docs/api/health.md`](./api/health.md)（阶段 3 已落地；各端点的请求/响应契约自阶段 5 起在 `docs/api/` 逐域补充）。
 
-端点落地顺序【3.10 重排口径，2026-09-06 修订】：阶段 5 落地 auth 三端点、`POST /api/tasks`、`files`、`generate`、`GET /api/tasks/{id}`、`cancel` 与 `provider/status` 真实化（`capacity-check` 端点已随容量门禁移除，2026-09 产品决策，表格行同步删除）；`analyze` 属填表分析链路，**阶段 6** 落地（202 受理 + 后台执行 + SSE done 事件携带字段决策，与 generate 共用 `/events` 端点，填表流不发布 delta）；`resume`、`validate` 属人工审核与校验链路，**阶段 7** 落地。
+端点落地顺序【3.10 重排口径，2026-09-06 修订；阶段 7 定稿】：阶段 5 落地 auth 三端点、`POST /api/tasks`、`files`、`generate`、`GET /api/tasks/{id}`、`cancel` 与 `provider/status` 真实化（`capacity-check` 端点已随容量门禁移除，2026-09 产品决策，表格行同步删除）；`analyze` 属填表分析链路，**阶段 6** 落地（202 受理 + 后台执行 + SSE done 事件携带字段决策，与 generate 共用 `/events` 端点，填表流不发布 delta）；`resume` 属人工审核链路，**阶段 7** 落地（客户端 Excel 写入成功后提交用户处理结果，服务端复核字段集合、登记 `user_input` 检查点并收口 `analyzed → completed`）。**`validate` 服务端端点退役【阶段 7 契约裁决】**：写入白名单与输出产物均属客户端（PRD §8.1/【3.3 变更】），服务端无校验数据源，确定性校验（VAL-001）由阶段 8 以客户端校验器落地、无独立 HTTP 端点，本表格行随之移除。
 
 `analyze` 必须以整批原子语义校验文件集合。服务器只有在所有文件、Form Schema 和 DTO 校验通过后才可调用 Provider。服务器收到原始文件后逐文件执行 MarkItDown 适配，再基于适配结果组装 DirectAnalysisInput【3.3 变更】。`generate` 与 `analyze` 共享同一整批原子语义与逐文件适配前置，但不接收 Form Schema、不产出字段决策【3.10 冻结】。
 

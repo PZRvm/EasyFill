@@ -373,11 +373,19 @@ Renderer 不得解析供应商错误文本。
 ## 11A-6. 填表分析链路（阶段 6 冻结契约，2026-09-06）
 
 - **端点**：`POST /api/tasks/{id}/analyze`（202 受理）——body `{form_schema, target_file_name, sources: [{source_id, file_name}], prompt?, output_schema_version}`；目标表与来源已随 `POST /files` 同批上传（暂存无角色区分，analyze 以 file_name 引用声明，重名整批 400）；仅服务 `task_type=form_fill`（generate 任务 409）；幂等口径与 generate 一致。受理失败码：`FORM_SCHEMA_INVALID` / `TARGET_FILE_REQUIRED` / `SOURCE_FILE_REQUIRED`（均 400）。
-- **状态机扩展**：填表分支 `files_received → analyzing → analyzed | failed | cancelled`；`analyzed` 为非终态暂停点（阶段 7 resume 消费，可取消）；重启恢复钩子把遗留 `analyzing` 同口径置 `failed(GENERATION_INTERRUPTED)`，`analyzed` 为稳定暂停态不动。
+- **状态机扩展**：填表分支 `files_received → analyzing → analyzed | failed | cancelled`；`analyzed` 为非终态暂停点（阶段 7 resume 消费收口为 completed，见 §11A-7；可取消）；重启恢复钩子把遗留 `analyzing` 同口径置 `failed(GENERATION_INTERRUPTED)`，`analyzed` 为稳定暂停态不动。
 - **工作流分叉**：`task_type=form_fill` 走填表图（verify_task_files → adapt_source_files（复用生成适配管线含多模态 images 分片）→ analyze_direct_context（唯一模型调用：目标表完整适配表示 + Form Schema JSON + 全部来源 + 提示词）→ validate_model_output（消费独立校验器 `workflows/analysis_validation.py`））；生成图零改动。
 - **SSE 复用**：status.phase 枚举增 `analyze_output`（生成流永不发布该值）；填表流**禁发 delta**；done 的 result 为 `AnalysisResultData`（`schema/analysis.py` 冻结，与前端 `generation-stream.ts` 的 analysis 段对齐）。
 - **校验器规则**（`analysis_validation.py` 纯函数，输入声明 Schema + 模型输出）：字段集合与 Form Schema 完全一致（ANL-005，遗漏即非法不代填）；四状态合法；非空 Confirmed 至少一个来源引用（ANL-006）；Conflict alternatives ≥2 全量返回（DEC-002）；source_id 属于声明集合；location 形状与 number/date/boolean 可解析性；requiresReview 映射（Inferred/Missing/Conflict→true；Confirmed→false，generative 字段 Confirmed→true）；违规归一 `PROVIDER_INVALID_OUTPUT`（retryable）。
 - **决策留档**：校验通过的决策快照落该版本 analyzed 检查点 `workflow_checkpoint.field_decisions_json`（该列首个写入方；快照不含提示词原文与来源正文——"正文与凭据不入库"原则不变）；`GET /api/tasks/{id}` 对 analyzed 任务附加 `analysis_result`（从最近 analyzed 检查点读取，客户端恢复通道）。服务端不建决策表（零结构变更：决策五表只在客户端 SQLite）。
+
+## 11A-7. 人工审核提交与收口（阶段 7 冻结契约，2026-09-06）
+
+- **端点**：`POST /api/tasks/{id}/resume`（200 收口）——body `{analysis_version, fields: [{field_id, action, final_value?, user_modified}], output: {file_name, content_hash}}`（`schema/resume.py` 冻结）；客户端在本地 Excel 写入成功后提交用户处理结果（写入白名单与输出产物均属客户端，服务端不写 Excel，`output` 仅作审计锚点）。仅服务 `task_type=form_fill`（generate 409）；前置状态 `analyzed`（completed 后携新输入再确认 → append 新 resumed 检查点、仍 200）；版本不一致 409；字段集合与该版本 analyzed 检查点决策不一致 400 `INVALID_REQUEST`（reason=`fields_mismatch`）；DEC-005 上限双侧执行（单条 ≤2000 字符、≤500 条）。幂等：重复相同 resume → 同一 200。
+- **状态机扩展（唯一新增边）**：`analyzed → completed`（经 resume）；completed 保持"拒绝取消"现状，`analyzed → cancelled` 既有边不变；重新执行仍走任务重建路径（创建端同指纹变化时 restart_version，不校验来源状态，completed 后重跑天然可用）。
+- **审核留档**：resume 落一行 `resumed` 检查点——`workflow_checkpoint.user_input_json` 的首个写入方（fields 裸列表 + output 事实；载荷最小化，不含来源正文、提示词与完整决策快照，日志与 request_summary 不落字段值，负向断言约束）。`GET /api/tasks/{id}` 的 `analysis_result` 仍只在 analyzed 态附加（completed 后客户端以本地五表为准，无需远端决策恢复）。
+- **填表语义隔离（3.9 对齐）**：resume 链路不触发提示词必填分支（form_fill 无提示词任务正常收口）、不产生任何 markdown 产物语义；服务端零结构变更（`user_input_json` 消费既有列，不新增迁移）。
+- **客户端侧写入错误码（本阶段启用，服务端不产生）**：spec §4.13 既有清单中的 `EXCEL_WRITE_FAILED`（写入失败统一码，retryable）与 `WRITE_RANGE_FORBIDDEN`（白名单外位置，不可重试）仅在前端启用——服务端不写 Excel，两码不出现在 `src/errors.py`。`validate` 服务端端点退役（阶段 7 契约裁决）：确定性校验由阶段 8 以客户端校验器落地。
 
 ## 12. Apifox 接口文档与测试同步
 

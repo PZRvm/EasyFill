@@ -431,6 +431,20 @@ export const submitReviewInputSchema = z
   .object({ taskId: z.string().min(1), review: reviewInputSchema })
   .strict()
 
+// ===== 人工审核提交 resume（阶段 7）：服务端收口载荷 =====
+// 请求由 main/apis/task-api.ts 组装上送（线上 snake_case：analysis_version/
+// fields[{field_id, action, final_value?, user_modified}]/output{file_name,
+// content_hash}，与服务端 schema/resume.py 对齐——载荷最小化，不上送来源
+// 正文、提示词与完整决策）；此处只冻结 200 响应形状，写入链路不走 IPC
+// （confirmTask 在 Main 内完成写入与提交，preload 方法零增删）。
+export const resumeAcceptedDataSchema = z
+  .object({
+    task_id: z.string().min(1),
+    status: z.literal('completed'),
+    analysis_version: z.number().int().positive()
+  })
+  .strict()
+
 // ===== 字段草稿 AI 生成（风险字段 AI 草稿批次）：IPC 输入/回执/推送负载/快照 =====
 // 触发为 Renderer invoke（返回受理回执后由 tasks:field-draft-stream 单向推送
 // 流事件）；草稿是建议不是答案——最终仍经 submitReview 的 manual_input 落库。
@@ -508,6 +522,7 @@ export type TaskFileIdInput = z.infer<typeof taskFileIdInputSchema>
 export type TaskArtifactIdInput = z.infer<typeof taskArtifactIdInputSchema>
 export type AddSourceFilesFromLibraryInput = z.infer<typeof addSourceFilesFromLibraryInputSchema>
 export type SubmitReviewInput = z.infer<typeof submitReviewInputSchema>
+export type ResumeAcceptedData = z.infer<typeof resumeAcceptedDataSchema>
 export type GenerateFieldDraftInput = z.infer<typeof generateFieldDraftInputSchema>
 export type FieldDraftTriggerAck = z.infer<typeof fieldDraftTriggerAckSchema>
 export type FieldDraftStreamPush = z.infer<typeof fieldDraftStreamPushSchema>

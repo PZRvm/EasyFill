@@ -36,6 +36,17 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 // - WRITE_PENDING_PHASE7：Excel 写入属阶段 7，本次确认不执行写入、不伪造成功；
 //   信息型错误（retryable=false），本地 final_value 冻结已由 submitReview 落库，
 //   任务停留在 awaiting_confirmation；mock 模式既有写入演示链路不产生该码。
+//   【阶段 7 退役预告】本码为阶段 6 过渡自造码（不在 spec §4.13 清单），阶段 7
+//   步骤 6 接入真实写入链路后该码与拦截分支一并移除，此处登记届时同步删除。
+
+// 阶段 7 步骤 1 登记（人工审核与 Excel 写入）：启用 spec §4.13 既有清单中的
+// 两枚客户端写入错误码（服务端不写 Excel，两码不出现在后端错误注册表）：
+// - EXCEL_WRITE_FAILED：Excel 写入失败统一码（文件占用/磁盘失败/原件副本缺失/
+//   加密损坏），retryable=true——写入失败保留任务与用户输入可重试（OUT-002/PRD §5.9）；
+//   mock write_failure 场景的自造码 TASK_WRITE_FAILED 于步骤 6 收敛至此码
+//   （场景语义、文案与 retryable 不变，仅码字符串对齐 spec 清单）；
+// - WRITE_RANGE_FORBIDDEN：写入目标位置在 Form Schema 白名单之外（OUT-001/FRM-004
+//   不变量破坏），retryable=false，写入器拒绝整次写入零部分写入。
 
 // 创建可结构化克隆的纯错误对象，禁止把 Error 实例或供应商原始响应跨 IPC 返回。
 export function createEasyFillError(
