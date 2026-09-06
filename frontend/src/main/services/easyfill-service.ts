@@ -1972,7 +1972,15 @@ export class EasyFillService {
       )
     }
     // 原件副本：输出字节的唯一来源（当前活动版本的 original_excel 产物行）。
-    const originalRef = this.findOriginalPathRef(taskId)
+    // 兼容兜底【实测修复】：阶段 7 波次 3 之前的存量任务在 real prepare 未登记
+    // 原件产物行（当时链路缺失，修复只对之后的 prepare 生效）——按目标文件行
+    // 回查任务目录副本（mock 分支同款口径），读取字节同样只读安全；产物行缺失
+    // 只影响"从哪找字节"，不影响原件不可变约束。
+    const originalRef =
+      this.findOriginalPathRef(taskId) ??
+      (current.targetFile
+        ? (getTaskFilePathRef(this.db, taskId, current.targetFile.id) ?? null)
+        : null)
     if (!originalRef) {
       throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果，请重试', true)
     }

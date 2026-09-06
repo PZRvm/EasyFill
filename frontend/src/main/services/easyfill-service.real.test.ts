@@ -1717,6 +1717,28 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     expect(reportArtifact?.fileName).toBe('目标表_报告.json')
     expect((JSON.parse(reportText) as { issues: unknown[] }).issues).toEqual([])
   })
+
+  it('存量任务兜底【实测修复】：无 original_excel 产物行时按目标文件副本回查仍可确认写入', async () => {
+    // 阶段 7 波次 3 之前 prepare 的存量 real 任务没有登记原件产物行（修复只对
+    // 之后的 prepare 生效，用户实测任务卡在"找不到可用的原件副本"）——确认链路
+    // 应按目标文件行回查任务目录副本（mock 分支同款口径），链路完整走通。
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir } = workspace
+    // 模拟存量任务：剥掉 prepare 登记的全部产物行（目标文件副本仍在磁盘）
+    const db = openDatabase(workspace.dbPath)
+    db.prepare('DELETE FROM task_artifact WHERE task_id = ?').run(taskId)
+    closeDatabase(db)
+
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+    // 写入产物照常落位（原件字节来源=目标文件任务副本）
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+    const outputBook = await readWorkbook(await readFile(outputPath), '目标表_已填写.xlsx')
+    const cellC3 = outputBook.sheets
+      .find((sheet) => sheet.name === '申请表')
+      ?.cells.find((cell) => cell.address === 'C3')
+    expect(cellC3?.value).toBe('张明远')
+  })
 })
 
 // ===== 阶段 7 步骤 6：real 模式审核确认真实链路（写入 → resume → 产物登记 → completed） =====
