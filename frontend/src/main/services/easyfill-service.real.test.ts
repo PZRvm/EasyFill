@@ -1970,6 +1970,57 @@ describe('real 模式：审核确认真实写入链路', () => {
     // 旧版本产物保留（版本只增不改）：v1 与 v2 输出并存
     expect(confirmedV2.artifacts?.filter((a) => a.artifactType === 'output_excel')).toHaveLength(2)
   })
+
+  // completed 后直接重跑【阶段 7 步骤 7，阶段 6 偏离⑪收口】：成功版本（completed）
+  // 经 startRerun 回 draft 编辑态 → 改提示词派生新版本 → prepare 以新指纹幂等
+  // createTask（服务端 restart_version 对应）→ 完整重跑至审核态；旧版本产物
+  // （output_excel/report）由不可变语义原样保留可查。既有用例只覆盖"failed →
+  // retry → 改输入"起点，本用例补齐 completed 起点的同一链路。
+  it('completed 后直接重跑：startRerun → 改提示词新版本 → 新指纹 createTask → 完整重跑，旧版本产物保留', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, backend, taskId, rootDir, dbPath } = workspace
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed', analysisVersion: 3 })
+    expect(confirmed.artifacts?.filter((a) => a.artifactType === 'output_excel')).toHaveLength(1)
+    expect(confirmed.artifacts?.filter((a) => a.artifactType === 'report')).toHaveLength(1)
+
+    // 直接重跑：completed → startRerun 回 draft 编辑态（分析版本不动，产物原样保留）
+    const rerun = service.startRerun(taskId)
+    expect(rerun).toMatchObject({ status: 'draft', analysisVersion: 3 })
+    expect(rerun.artifacts?.filter((a) => a.artifactType === 'output_excel')).toHaveLength(1)
+
+    // 改提示词：applyPromptChanged 派生新 Analysis Version（本地 v4）
+    const changed = service.updateTaskPrompt(taskId, '第二版提示词：重跑口径')
+    expect(changed).toMatchObject({ status: 'draft', analysisVersion: 4 })
+
+    // 重新 prepare：幂等 createTask 携带新提示词指纹（与首轮无 prompt 键区分）
+    await service.prepareTaskFiles(taskId)
+    const prompts = backend
+      .callsWith('POST', '/api/tasks')
+      .map((call) => (JSON.parse(String(call.body)) as { prompt?: string }).prompt)
+    expect(prompts).toEqual([undefined, '第二版提示词：重跑口径'])
+
+    // 完整重跑至审核态：新版本决策落五表
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+    const after = service.getTask(taskId)
+    expect(after).toMatchObject({ status: 'awaiting_confirmation', analysisVersion: 4 })
+    expect(after.decisions[0]).toMatchObject({ fieldId: GOLDEN_FIELD_B3 })
+
+    // 第二轮确认：新产物版本 v2（确定性路径 filled_v4_2.xlsx）+ 二次 resume（v4）
+    const confirmedV2 = await service.confirmTask(taskId)
+    expect(confirmedV2).toMatchObject({ status: 'completed', analysisVersion: 4 })
+    expect(confirmedV2.outputFileName).toBe('目标表_已填写_v2.xlsx')
+    expect(readArtifactPathRefsOf(dbPath, taskId, 'output_excel')).toEqual([
+      `tasks/${taskId}/outputs/filled_v3_1.xlsx`,
+      `tasks/${taskId}/outputs/filled_v4_2.xlsx`
+    ])
+    // 旧版本产物保留可查：v1 输出与报告磁盘文件仍存在，产物行跨版本全量读出
+    expect(existsSync(join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx'))).toBe(true)
+    expect(existsSync(join(rootDir, 'tasks', taskId, 'outputs', 'filled_v4_2.xlsx'))).toBe(true)
+    expect(confirmedV2.artifacts?.filter((a) => a.artifactType === 'report')).toHaveLength(2)
+    expect(resumeBodies(backend).map((body) => body.analysis_version)).toEqual([3, 4])
+  })
 })
 
 // ===== 风险字段 AI 草稿批次·步骤 4：real 模式草稿触发、草稿泵与推送 =====

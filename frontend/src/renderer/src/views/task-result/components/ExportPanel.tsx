@@ -1,6 +1,7 @@
 import { FileDown, FileSpreadsheet, FileText } from 'lucide-react'
 import styled from 'styled-components'
 import type { TaskArtifact } from '@shared/contracts/task'
+import type { BackendConnection } from '@shared/contracts/settings'
 
 interface ExportPanelProps {
   artifacts: TaskArtifact[]
@@ -14,6 +15,10 @@ interface ExportPanelProps {
    * markdown 形态不显示 Mock 演示说明（正文来自真实模型输出）；缺省按 mock
    * 保持既有文案。 */
   mockProvider?: boolean
+  /** 应用连接模式【阶段 7 步骤 7】：excel 形态的说明条按 backendConnection 分叉——
+   * real 模式如实说明导出的是真实已填写文件；mock 模式保留 Mock 演示说明。
+   * 缺省按 mock（安全默认：不宣称真实写入能力，与审核页预告条同口径）。 */
+  backendConnection?: BackendConnection
 }
 
 const Wrapper = styled.div`
@@ -158,13 +163,27 @@ export function ExportPanel({
   selectedArtifactId,
   onSelect,
   kind = 'excel',
-  mockProvider = true
+  mockProvider = true,
+  backendConnection = 'mock'
 }: ExportPanelProps): React.JSX.Element {
   const isMarkdown = kind === 'markdown'
-  // 说明条显示口径：markdown 形态仅在 Mock Provider 生成时展示演示说明；
-  // excel 形态恒展示导出机制说明（与 Provider 无关，描述登记式导出）。
+  // 说明条显示口径【阶段 7 步骤 7】：markdown 形态仅在 Mock Provider 生成时展示
+  // 演示说明；excel 形态恒有说明条——real 模式为真实填写导出的如实文案，mock
+  // 模式保留 Mock 演示说明（演示产物是原件的未填写副本占位）。
   const showMockNote = !isMarkdown || mockProvider
   const VersionIcon = isMarkdown ? FileText : FileSpreadsheet
+  const noteText = isMarkdown
+    ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
+    : backendConnection === 'real'
+      ? // real 模式【阶段 7】：确认链路已真实写入 Excel，导出经系统保存对话框落盘
+        // 真实已填写文件副本（原始模板不可变），如实描述不再挂"后续阶段接入"过渡语。
+        `导出说明：导出经系统保存对话框写入真实已填写文件副本；原始模板 ${
+          originalFileName ?? '未命名工作簿'
+        } 始终保持不变。`
+      : // mock 模式：产物是原始模板的未填写字节副本占位（演示链路），导出仍会真实
+        // 写盘该副本——旧文案声称"只登记导出记录、不写本地文件"，与阶段 2 起的
+        // 保存对话框真实写盘行为相悖，按如实口径改写。
+        'Mock 说明：演示链路生成的结果是原始模板的未填写副本，导出会写入该副本文件，不代表真实填写效果。'
 
   return (
     <Wrapper>
@@ -224,11 +243,7 @@ export function ExportPanel({
           <div className="export-panel__footer">
             <p className="export-panel__mock-note">
               <FileDown size={14} strokeWidth={2} aria-hidden="true" />
-              <span>
-                {isMarkdown
-                  ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
-                  : 'Mock 说明：导出只在任务历史中登记一条导出记录，不会在本地写入真实 Excel 文件；真实文件导出将在后续阶段接入。'}
-              </span>
+              <span>{noteText}</span>
             </p>
           </div>
         ) : null}

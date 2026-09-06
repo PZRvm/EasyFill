@@ -139,6 +139,8 @@ function renderResultView(): void {
         <Routes>
           <Route path="/tasks/:taskId/result" element={<TaskResultView />} />
           <Route path="/tasks/:taskId/review" element={<p>审核页</p>} />
+          {/* completed 重跑入口经 startRerun 回 draft，按共享状态路由进入创建页编辑态。 */}
+          <Route path="/tasks/new" element={<p>创建页编辑态</p>} />
           <Route path="/tasks" element={<p>任务列表</p>} />
         </Routes>
       </MemoryRouter>
@@ -166,10 +168,41 @@ describe('任务结果与产物导出', () => {
     expect(screen.getByText(/当前结果版本 v2/)).toBeInTheDocument()
     expect(screen.getByRole('radiogroup', { name: '选择导出的结果版本' })).toBeInTheDocument()
     expect(screen.getByLabelText('导出版本 v2 奖学金申请_已填写_v2.xlsx')).toBeChecked()
-    expect(screen.getByText(/不会在本地写入真实 Excel 文件/)).toBeInTheDocument()
+    // mock 模式（默认设置快照）保留 Mock 演示说明：演示产物是原件的未填写副本。
+    expect(
+      screen.getByText(/Mock 说明：演示链路生成的结果是原始模板的未填写副本/)
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/真实已填写文件副本/)).not.toBeInTheDocument()
     // 旧知识回写面板已删除，页面不再出现任何回写入口。
     expect(screen.queryByText(/回写/)).not.toBeInTheDocument()
     expect(apiMocks.tasks.export).not.toHaveBeenCalled()
+  })
+
+  // 文案模式感知【阶段 7 步骤 7】：导出说明条按 backendConnection 分叉——real 模式
+  // 如实说明导出真实已填写文件，不再出现 Mock 演示说明（经 preload settings 读取）。
+  it('real 连接模式下导出说明为真实填写文案，不出现 Mock 说明', async () => {
+    apiMocks.settings.get.mockResolvedValueOnce({
+      backendConnection: 'real',
+      localDataPath: '/mock/EasyFill',
+      flaskBaseUrl: '',
+      autoCheckUpdates: false
+    })
+    renderResultView()
+
+    expect(await screen.findByText(/真实已填写文件副本/)).toBeInTheDocument()
+    expect(screen.getByText(/原始模板 奖学金申请\.xlsx 始终保持不变/)).toBeInTheDocument()
+    expect(screen.queryByText(/Mock 说明/)).not.toBeInTheDocument()
+  })
+
+  // 设置读取失败的安全默认：保持 mock 文案，不宣称真实填写能力（与审核页同口径）。
+  it('设置读取失败时导出说明回落 mock 文案（安全默认）', async () => {
+    apiMocks.settings.get.mockRejectedValueOnce(new Error('settings unavailable'))
+    renderResultView()
+
+    expect(
+      await screen.findByText(/Mock 说明：演示链路生成的结果是原始模板的未填写副本/)
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/真实已填写文件副本/)).not.toBeInTheDocument()
   })
 
   it('默认导出最新版本，切换版本后按所选 artifactId 导出', async () => {
@@ -271,6 +304,111 @@ describe('任务结果与产物导出', () => {
     })
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByText('结果预览')).toBeInTheDocument()
+  })
+
+  // 真实链路产物清单【阶段 7 步骤 7】：real 确认链路登记 original_excel（原始模板
+  // 副本）+ output_excel + report 三类行——导出面板只列结果类产物（output_excel 与
+  // report），原始模板不进入"结果版本"单选；默认选中主产物（output_excel）最新行。
+  it('导出面板渲染真实 output_excel 与 report 行，原始模板行不混入且默认选中最新已填写文件', async () => {
+    apiMocks.tasks.get.mockResolvedValue({
+      ...completedTask,
+      artifacts: [
+        {
+          artifactId: 'task-completed-original-1',
+          artifactType: 'original_excel',
+          version: 3,
+          fileName: '奖学金申请.xlsx',
+          createdAt: '2026-09-01T00:30:00.000Z'
+        },
+        {
+          artifactId: 'task-completed-artifact-1',
+          artifactType: 'output_excel',
+          version: 1,
+          fileName: '奖学金申请_已填写.xlsx',
+          createdAt: '2026-09-01T01:00:00.000Z'
+        },
+        {
+          artifactId: 'task-completed-report-1',
+          artifactType: 'report',
+          version: 1,
+          fileName: '奖学金申请_报告.json',
+          createdAt: '2026-09-01T01:00:01.000Z'
+        },
+        {
+          artifactId: 'task-completed-artifact-2',
+          artifactType: 'output_excel',
+          version: 2,
+          fileName: '奖学金申请_已填写_v2.xlsx',
+          createdAt: '2026-09-01T02:00:00.000Z'
+        },
+        {
+          artifactId: 'task-completed-report-2',
+          artifactType: 'report',
+          version: 2,
+          fileName: '奖学金申请_报告_v2.json',
+          createdAt: '2026-09-01T02:00:01.000Z'
+        }
+      ]
+    })
+    renderResultView()
+
+    // output_excel 与 report 行均进入版本清单（真实产物可查可选）。
+    expect(await screen.findByLabelText('导出版本 v1 奖学金申请_已填写.xlsx')).toBeInTheDocument()
+    expect(screen.getByLabelText('导出版本 v1 奖学金申请_报告.json')).toBeInTheDocument()
+    expect(screen.getByLabelText('导出版本 v2 奖学金申请_已填写_v2.xlsx')).toBeInTheDocument()
+    expect(screen.getByLabelText('导出版本 v2 奖学金申请_报告_v2.json')).toBeInTheDocument()
+    // 原始模板（original_excel）不是结果版本：不出现在单选组，也不可被选中。
+    const radiogroup = screen.getByRole('radiogroup', { name: '选择导出的结果版本' })
+    expect(within(radiogroup).queryByLabelText(/奖学金申请\.xlsx$/)).not.toBeInTheDocument()
+    // 默认选中主产物最新行（output_excel v2）——report 登记在后但不得抢占默认导出。
+    expect(screen.getByLabelText('导出版本 v2 奖学金申请_已填写_v2.xlsx')).toBeChecked()
+    expect(screen.getByRole('button', { name: '导出结果 v2' })).toBeInTheDocument()
+  })
+
+  // completed 填表任务的重跑入口【阶段 7 步骤 7，阶段 6 偏离⑪收口】：real 链路确认
+  // 收口 completed 后，"直接重跑"经 startRerun 回 draft 编辑态，进入创建页 resume
+  // 形态改文件集/提示词后派生新版本完整重跑。
+  it('已完成填表任务提供重新执行入口：点击调用 startRerun 并进入创建页编辑态', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.startRerun.mockResolvedValue({
+      ...completedTask,
+      status: 'draft',
+      progress: 0,
+      report: undefined
+    })
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '重新执行' }))
+    expect(apiMocks.tasks.startRerun).toHaveBeenCalledWith('task-completed')
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+  })
+
+  it('重新执行失败时错误面板的重试再次调用 startRerun 而不是导出或返回审核', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.startRerun
+      .mockRejectedValueOnce({
+        code: 'TASK_NOT_RERUNNABLE',
+        message: '只有已完成或失败的任务可以重新执行',
+        retryable: true
+      })
+      .mockResolvedValueOnce({
+        ...completedTask,
+        status: 'draft',
+        progress: 0,
+        report: undefined
+      })
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '重新执行' }))
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('只有已完成或失败的任务可以重新执行')).toBeInTheDocument()
+
+    // 重试必须回到 startRerun 操作本身，不得误触导出或返回审核。
+    await user.click(within(alert).getByRole('button', { name: '重试' }))
+    expect(apiMocks.tasks.startRerun).toHaveBeenCalledTimes(2)
+    expect(apiMocks.tasks.export).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
   })
 })
 
@@ -522,9 +660,13 @@ describe('生成任务结果页（Markdown 形态）', () => {
 })
 
 // ===== 阶段 4 步骤 9：重新执行入口与终态视图（PRD §5.15）=====
-// 入口门控：仅 completed/failed 两种终态可见；执行中任务走恢复引导分支。
-// 编辑态实现：入口调用 startRerun 后按共享状态路由（draft → /tasks/new?taskId=）
-// 交给创建页既有编辑能力；失败终态与放弃编辑后的 draft 态旧产物仍只读可查。
+// 入口门控【阶段 7 步骤 7 收窄恢复】：仅 completed 终态提供"重新执行"（此前曾按
+// 用户反馈于 2026-09-06 整体移除；阶段 6 偏离⑪登记"成功版本后直接重跑"待阶段 7
+// confirm 落地后补全，本步骤按计划恢复 completed 入口，real 填表与生成一致）。
+// failed 终态不恢复——既有路径是进度页"重试失败阶段"（retry 回 draft → 创建页编辑）；
+// 执行中任务走恢复引导分支。编辑态实现：入口调用 startRerun 后按共享状态路由
+// （draft → /tasks/new?taskId=）交给创建页既有编辑能力；失败终态与放弃编辑后的
+// draft 态旧产物仍只读可查。
 describe('重新执行入口与终态视图', () => {
   // 与生成形态 describe 同源的 v1/v2 markdown 产物：跨版本全量读出（旧版本保留可查）。
   const markdownArtifacts = [
@@ -616,18 +758,22 @@ describe('重新执行入口与终态视图', () => {
 
   afterEach(() => cleanup())
 
-  it('已完成任务不再提供重新执行入口（用户反馈 2026-09-06 移除）', async () => {
+  it('已完成任务提供重新执行入口：点击调用 startRerun 并进入创建页编辑态', async () => {
     apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'completed' }))
+    apiMocks.tasks.startRerun.mockResolvedValue(
+      // startRerun 语义：completed → draft（编辑态），旧产物保留在快照中。
+      createGenerationSnapshot({ status: 'draft', progress: 0 })
+    )
     await renderRerunResultView()
 
-    // 重新执行按钮已从结果页移除：入口不存在，startRerun 不被触发
-    //（能力保留在 service/IPC 层，后续恢复入口即可）。
-    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
-    expect(await screen.findByText('旧版本正文')).toBeInTheDocument()
-    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+    // completed 终态解锁"直接重跑"入口【阶段 7 步骤 7】：startRerun 后按共享状态
+    // 路由进入创建页 resume 形态（getTaskRoute 对 draft 的固定映射）。
+    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
+    expect(apiMocks.tasks.startRerun).toHaveBeenCalledWith('task-rerun')
+    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
   })
 
-  it('已失败任务如实展示失败原因与旧版本产物，不再提供重新执行入口', async () => {
+  it('已失败任务如实展示失败原因与旧版本产物，不提供结果页重新执行入口', async () => {
     apiMocks.tasks.get.mockResolvedValue(
       createGenerationSnapshot({
         status: 'failed',
@@ -643,7 +789,8 @@ describe('重新执行入口与终态视图', () => {
 
     // 失败终态如实展示任务级失败原因（§13：说明原因与下一步）。
     expect(screen.getByText('Mock 分析超时，请重试')).toBeInTheDocument()
-    // 重新执行入口已移除。
+    // failed 终态不恢复结果页入口：既有重跑路径是进度页"重试失败阶段"
+    //（retry 回 draft → 创建页编辑 → 改输入新版本完整重跑，E2E 已覆盖）。
     expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
     // 旧产物仍只读可查：正文经 Markdown 渲染（'# ' 标记消费为标题）。
     expect(await screen.findByText('旧版本正文')).toBeInTheDocument()

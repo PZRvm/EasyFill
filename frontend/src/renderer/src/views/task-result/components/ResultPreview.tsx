@@ -215,7 +215,12 @@ export function ResultPreview({ task }: ResultPreviewProps): React.JSX.Element {
             <h2 id="result-preview-title" className="result-preview__title">
               结果预览
             </h2>
-            <p className="result-preview__note">Mock 预览展示字段映射，不读取真实 Excel 内容。</p>
+            {/* 说明条为模式无关的如实口径【阶段 7 步骤 7】：预览表格渲染的是报告中的
+                字段映射数据，不直接读取导出的 Excel 文件（旧文案的"Mock 预览"限定
+                在 real 模式下失实——报告同样来自真实分析）。 */}
+            <p className="result-preview__note">
+              预览基于报告中的字段映射数据，不直接读取导出的 Excel 文件。
+            </p>
           </div>
           <FileSpreadsheet size={20} strokeWidth={1.9} aria-hidden="true" />
         </header>
@@ -243,8 +248,9 @@ export function ResultPreview({ task }: ResultPreviewProps): React.JSX.Element {
             Excel 预览
           </button>
         </div>
+        {/* 空态文案同为模式无关口径：字段明细缺失与连接模式无关（real/mock 均可能）。 */}
         {fields.length === 0 ? (
-          <EmptyState title="暂无字段预览" description="报告已生成，但当前 Mock 没有字段明细。" />
+          <EmptyState title="暂无字段预览" description="报告已生成，但没有字段明细。" />
         ) : activeTab === 'fields' ? (
           <div className="result-preview__list">
             {fields.map((field) => (

@@ -1,8 +1,17 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, CheckCircle2, CircleX, Copy, Download, PencilLine } from 'lucide-react'
+import {
+  ArrowLeft,
+  CheckCircle2,
+  CircleX,
+  Copy,
+  Download,
+  PencilLine,
+  RefreshCw
+} from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
 import type { FillTaskState, TaskArtifactContent } from '@shared/contracts/task'
+import type { BackendConnection } from '@shared/contracts/settings'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
@@ -21,10 +30,10 @@ import { ValidationIssues } from './components/ValidationIssues'
 // components/，公共性提升待主会话裁决），与创建页/编辑态同一份三态韧性实现。
 import { SourceFileRow } from '../../components/SourceFileRow/SourceFileRow'
 
-// 结果页错误按来源隔离：任务读取、产物导出、返回审核与生成形态的正文读取
-// 互不覆盖，重试动作依据 scope 分发回失败的操作本身，
-// 避免"返回审核失败"误触"重试导出"。
-type ResultErrorScope = 'load' | 'export' | 'reopen' | 'content'
+// 结果页错误按来源隔离：任务读取、产物导出、返回审核、重新执行与生成形态的正文
+// 读取互不覆盖，重试动作依据 scope 分发回失败的操作本身，
+// 避免"返回审核失败"误触"重试导出"或"重试重新执行"。
+type ResultErrorScope = 'load' | 'export' | 'reopen' | 'content' | 'rerun'
 
 interface ScopedError {
   error: EasyFillError
@@ -291,11 +300,12 @@ const Wrapper = styled.div`
   }
 `
 
-// 结果页只编排任务读取、产物正文拉取、导出、复制和页面级导航；填表报告区块与生成
-// Markdown 预览由私有组件负责展示，按 taskType 条件渲染互不混入对方形态。
-// 重新执行编辑态【阶段 4 步骤 9】不在本页内嵌：产生该状态的 startRerun 入口已移除
-//（2026-09-06），仅历史数据可命中本视图；"继续编辑"回创建页复用既有编辑能力
-//（来源增删 + PromptField + 重新推进流程）。
+// 结果页只编排任务读取、产物正文拉取、导出、复制、重新执行和页面级导航；填表报告
+// 区块与生成 Markdown 预览由私有组件负责展示，按 taskType 条件渲染互不混入对方形态。
+// 重新执行编辑态【阶段 4 步骤 9】不在本页内嵌：completed 任务经底部"重新执行"入口
+//（阶段 7 步骤 7 收窄恢复，此前 2026-09-06 曾按用户反馈整体移除）交给 startRerun 回
+// draft 编辑态；"继续编辑"回创建页复用既有编辑能力（来源增删 + PromptField + 重新
+// 推进流程）。
 export function TaskResultView(): React.JSX.Element {
   const { taskId } = useParams()
   const navigate = useNavigate()
@@ -305,6 +315,8 @@ export function TaskResultView(): React.JSX.Element {
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [reopening, setReopening] = useState(false)
+  // 重新执行入口【阶段 7 步骤 7 恢复】：startRerun 请求进行中的按钮加载态。
+  const [rerunning, setRerunning] = useState(false)
   const [exportMessage, setExportMessage] = useState('')
   const [scopedError, setScopedError] = useState<ScopedError | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
@@ -313,6 +325,10 @@ export function TaskResultView(): React.JSX.Element {
   const [contentLoading, setContentLoading] = useState(false)
   const [contentReloadKey, setContentReloadKey] = useState(0)
   const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
+  // 导出说明文案模式感知【阶段 7 步骤 7】：经 preload settings API 读取
+  // backendConnection，real 模式展示真实填写导出的如实文案，mock 模式保留
+  // Mock 说明（与审核页预告条同一先例与安全默认口径）。
+  const [backendConnection, setBackendConnection] = useState<BackendConnection>('mock')
 
   useEffect(() => {
     let active = true
@@ -335,13 +351,47 @@ export function TaskResultView(): React.JSX.Element {
     }
   }, [handleApiError, reloadKey, taskId])
 
+  // 导出说明模式感知：与任务加载并发读取应用设置，仅取 backendConnection 一项；
+  // 该条目是信息说明而非阻断项，设置读取失败时静默保持 mock 文案（安全默认：
+  // 不宣称真实填写能力），不打断结果页展示。
+  useEffect(() => {
+    let active = true
+    void easyfillApi.settings
+      .get()
+      .then((settings) => {
+        if (active) setBackendConnection(settings.backendConnection)
+      })
+      .catch(() => {
+        // 读取失败保持默认 mock 文案
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
   // 选中产物必须始终属于当前任务；集合变化时回退到最新版本，避免悬空选择。
   // 提前到早退分支之前计算，供生成形态的正文读取 effect 消费（Hooks 不能条件调用）。
   const isGenerationTask = task?.taskType === 'generate'
   const artifacts = task?.artifacts ?? []
-  const selectedArtifact = artifacts.some((artifact) => artifact.artifactId === selectedArtifactId)
-    ? (artifacts.find((artifact) => artifact.artifactId === selectedArtifactId) ?? null)
-    : (artifacts.at(-1) ?? null)
+  // 导出清单只含"结果类产物"【阶段 7 步骤 7】：original_excel 是原始模板副本
+  // （非结果版本，与 hasResultArtifacts 的"结果类"判定同源）；填表形态列出
+  // output_excel 与 report 行，生成形态列出 markdown 行——否则 real 链路登记的
+  // 原件行会混入"结果版本"单选并被默认选中。
+  const exportArtifacts = isGenerationTask
+    ? artifacts.filter((artifact) => artifact.artifactType === 'markdown')
+    : artifacts.filter(
+        (artifact) => artifact.artifactType === 'output_excel' || artifact.artifactType === 'report'
+      )
+  // 各形态的主产物类型：默认选中该类型最新一行（report 是配套产物，登记在后但
+  // 不应抢占默认导出——导出主按钮必须指向已填写文件/正文，而非报告 JSON）。
+  const primaryArtifactType = isGenerationTask ? 'markdown' : 'output_excel'
+  const selectedArtifact = exportArtifacts.some(
+    (artifact) => artifact.artifactId === selectedArtifactId
+  )
+    ? (exportArtifacts.find((artifact) => artifact.artifactId === selectedArtifactId) ?? null)
+    : (exportArtifacts.filter((a) => a.artifactType === primaryArtifactType).at(-1) ??
+      exportArtifacts.at(-1) ??
+      null)
   const activeArtifactId = selectedArtifact?.artifactId ?? null
 
   // 生成形态按选中产物拉取正文：readArtifactContent 无任务状态门槛，旧版本产物只读
@@ -440,6 +490,26 @@ export function TaskResultView(): React.JSX.Element {
     }
   }
 
+  // 重新执行入口【阶段 7 步骤 7 恢复，阶段 6 偏离⑪收口】：仅 completed 任务提供
+  //（failed 终态的既有路径是进度页"重试失败阶段"，不受本入口影响）。点击经
+  // startRerun 回 draft 编辑态，按共享状态路由进入创建页 resume 形态——改文件集/
+  // 提示词派生新 Analysis Version 后经幂等 createTask 指纹变化触发服务端
+  // restart_version 完整重跑；旧版本产物由服务层不可变语义原样保留可查。
+  async function handleStartRerun(): Promise<void> {
+    if (!taskId) return
+    setRerunning(true)
+    setScopedError(null)
+    try {
+      const rerunTask = await easyfillApi.tasks.startRerun(taskId)
+      navigate(getTaskRoute(rerunTask.taskId, rerunTask.status))
+    } catch (caughtError) {
+      // 失败单独记录来源，重试面板重发 startRerun 而不是误触导出或返回审核。
+      setScopedError({ scope: 'rerun', error: handleApiError(caughtError) })
+    } finally {
+      setRerunning(false)
+    }
+  }
+
   function reloadTask(): void {
     setLoading(true)
     setScopedError(null)
@@ -460,8 +530,8 @@ export function TaskResultView(): React.JSX.Element {
 
   // 结果视图守卫【步骤 9，PRD §5.15】：completed 完整形态；failed 失败终态（文件与
   // 草稿已保留，旧版本产物只读可查）；draft 且有历史结果类产物 = startRerun 编辑态
-  //（放弃编辑后回来查看旧结果；产生该状态的 startRerun 入口已移除，仅历史数据可
-  // 命中本视图；谓词与 use-task-draft 共用同一实现）。其余状态
+  //（放弃编辑后回来查看旧结果；completed 任务经底部"重新执行"入口进入该状态，
+  // 谓词与 use-task-draft 共用同一实现）。其余状态
   //（执行中/纯草稿/审核中等）维持恢复引导。
   // 生成任务不产出填表报告（report 仅填表形态存在）：completed 且有产物即视为可展示，
   // report 条件只约束填表形态的 completed（失败/编辑态的 report 已随 startRerun 清空）。
@@ -504,7 +574,11 @@ export function TaskResultView(): React.JSX.Element {
     task.status === 'completed' ? 'completed' : task.status === 'failed' ? 'failed' : 'rerun-draft'
   // 填表形态经上方守卫保证 completed 的 report 存在；生成形态 report 恒为 undefined。
   const report = task.report
-  const latestVersion = artifacts.at(-1)?.version
+  // 结果版本号取导出清单中主产物类型的最新版本（original_excel/report 不参与编号语义，
+  // 报告与输出共享同一 outputVersion 序列，取主产物行即用户视角的"当前结果版本"）。
+  const latestVersion = exportArtifacts
+    .filter((artifact) => artifact.artifactType === primaryArtifactType)
+    .at(-1)?.version
   const sourceCount = task.sourceFiles?.length ?? 0
   // Mock 说明文案的判据是任务自身的 Provider（正文是否由 Mock Provider 生成），
   // 而非全局连接模式——real 后端同样可能装配 Mock Provider（如测试后端）。
@@ -585,13 +659,16 @@ export function TaskResultView(): React.JSX.Element {
       {scopedError && scopedError.scope !== 'load' && scopedError.scope !== 'content' ? (
         <ErrorPanel
           error={scopedError.error}
-          // 重试按错误来源分发：导出失败重试导出、返回审核失败重试返回审核，互不误触。
+          // 重试按错误来源分发：导出失败重试导出、返回审核失败重试返回审核、
+          // 重新执行失败重发 startRerun，互不误触。
           onRetry={
             scopedError.scope === 'export'
               ? () => void handleExport(selectedArtifact?.artifactId ?? '')
               : scopedError.scope === 'reopen'
                 ? () => void handleReopenReview()
-                : undefined
+                : scopedError.scope === 'rerun'
+                  ? () => void handleStartRerun()
+                  : undefined
           }
         />
       ) : null}
@@ -698,7 +775,7 @@ export function TaskResultView(): React.JSX.Element {
             <ValidationIssues issues={report.issues} />
           ) : null}
           <ExportPanel
-            artifacts={artifacts}
+            artifacts={exportArtifacts}
             originalFileName={
               isGenerationTask
                 ? undefined
@@ -708,6 +785,7 @@ export function TaskResultView(): React.JSX.Element {
             onSelect={handleSelectArtifact}
             kind={isGenerationTask ? 'markdown' : 'excel'}
             mockProvider={isMockProvider}
+            backendConnection={backendConnection}
           />
         </aside>
       </div>
@@ -763,8 +841,21 @@ export function TaskResultView(): React.JSX.Element {
             继续编辑
           </Button>
         ) : null}
-        {/* 重新执行入口已按用户反馈移除（2026-09-06）：startRerun 能力保留在
-            service/IPC 层，后续需要时恢复入口即可。 */}
+        {viewMode === 'completed' ? (
+          // 完成态的重新执行为次级动作（§13 文案"重新执行"），主操作仍是导出。
+          // 入口曾按用户反馈整体移除（2026-09-06），阶段 7 步骤 7 按计划收窄恢复：
+          // 仅 completed 解锁（阶段 6 偏离⑪收口——此前 real 任务止步审核态，成功
+          // 版本后无重跑入口）；failed 终态不恢复，继续走进度页"重试失败阶段"。
+          <Button
+            variant="outlined"
+            isLoading={rerunning}
+            loadingLabel="正在进入编辑"
+            leadingIcon={<RefreshCw size={16} strokeWidth={2} aria-hidden="true" />}
+            onClick={() => void handleStartRerun()}
+          >
+            重新执行
+          </Button>
+        ) : null}
         {!isGenerationTask ? (
           <Button
             variant={viewMode === 'completed' ? 'primary' : 'outlined'}
