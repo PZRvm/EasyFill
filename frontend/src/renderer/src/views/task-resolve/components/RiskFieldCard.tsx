@@ -92,6 +92,12 @@ interface RiskFieldCardProps {
   draft: string
   error?: string
   saving: boolean
+  /** AI 草稿流式生成中标记（页面级会话，仅 Missing 字段会为 true）。 */
+  generating?: boolean
+  /** 生成中逐字累积的草稿文本（Provider 推送增量原文）。 */
+  streamedDraft?: string
+  /** AI 草稿触发回调：仅信息缺失字段由页面传入，其它字段不渲染该按钮。 */
+  onGenerateDraft?: () => void
   onDraftChange: (fieldId: string, value: string) => void
   onSave: (input: ReviewDecisionInput) => void
   onOpenSources: (title: string, sources: SourceReference[]) => void
@@ -109,6 +115,9 @@ export function RiskFieldCard({
   draft,
   error,
   saving,
+  generating,
+  streamedDraft,
+  onGenerateDraft,
   onDraftChange,
   onSave,
   onOpenSources
@@ -163,6 +172,9 @@ export function RiskFieldCard({
         draft={draft}
         error={error}
         saving={saving}
+        generating={generating}
+        streamedDraft={streamedDraft}
+        onGenerateDraft={onGenerateDraft}
         onDraftChange={(value) => onDraftChange(field.fieldId, value)}
         onSave={onSave}
       />

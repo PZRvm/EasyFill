@@ -67,20 +67,34 @@ interface FieldDecisionEditorProps {
   draft: string
   error?: string
   saving: boolean
+  /** 本字段是否处于 AI 草稿流式生成中（页面级会话：同一时刻至多一个字段在生成）。 */
+  generating?: boolean
+  /** 生成中逐字累积的草稿文本：Provider 推送增量原文，不预置不加工（进度不撒谎）。 */
+  streamedDraft?: string
+  /** 传入且字段为 Missing 时才渲染「AI生成」按钮；生成期间其它字段由页面传 undefined 隐藏。 */
+  onGenerateDraft?: () => void
   onDraftChange: (value: string) => void
   onSave: (input: ReviewDecisionInput) => void
 }
 
 // 编辑区每次只上送一个结构化人工动作，草稿文本由页面从 Main 快照恢复。
+// AI 草稿只负责流式呈现与锁定：完成回填、失败回滚均由页面驱动，编辑器自身无终态逻辑。
 export function FieldDecisionEditor({
   field,
   draft,
   error,
   saving,
+  generating = false,
+  streamedDraft,
+  onGenerateDraft,
   onDraftChange,
   onSave
 }: FieldDecisionEditorProps): React.JSX.Element {
   const inputId = `draft-${field.fieldId}`
+  // 生成中输入框只读：显示内容由流事件驱动（streamedDraft），人工输入被禁用。
+  const inputValue = generating ? (streamedDraft ?? '') : draft
+  // 生成中本字段全部按钮禁用（保存/保持为空/接受推断），AI生成 按钮经 isLoading 转加载态。
+  const actionsDisabled = saving || generating
 
   return (
     <Wrapper>
@@ -91,8 +105,8 @@ export function FieldDecisionEditor({
         <textarea
           id={inputId}
           className="task-resolve__textarea"
-          value={draft}
-          disabled={saving}
+          value={inputValue}
+          disabled={saving || generating}
           maxLength={REVIEW_INPUT_MAX_LENGTH}
           aria-invalid={Boolean(error)}
           onChange={(event) => onDraftChange(event.target.value)}
@@ -101,8 +115,8 @@ export function FieldDecisionEditor({
         <input
           id={inputId}
           className="task-resolve__input"
-          value={draft}
-          disabled={saving}
+          value={inputValue}
+          disabled={saving || generating}
           maxLength={REVIEW_INPUT_MAX_LENGTH}
           aria-invalid={Boolean(error)}
           placeholder={field.status === 'Missing' ? '补充字段内容' : '输入可信结果'}
@@ -120,10 +134,21 @@ export function FieldDecisionEditor({
         </p>
       ) : null}
       <div className="task-resolve__actions">
+        {field.status === 'Missing' && onGenerateDraft ? (
+          <Button
+            variant="outlined"
+            isLoading={generating}
+            loadingLabel="正在生成"
+            leadingIcon={<Sparkles size={15} strokeWidth={2} aria-hidden="true" />}
+            onClick={onGenerateDraft}
+          >
+            AI生成
+          </Button>
+        ) : null}
         {field.status === 'Inferred' && field.proposedValue !== undefined ? (
           <Button
             variant="outlined"
-            disabled={saving}
+            disabled={actionsDisabled}
             leadingIcon={<Sparkles size={15} strokeWidth={2} aria-hidden="true" />}
             onClick={() => onSave({ fieldId: field.fieldId, action: 'accept' })}
           >
@@ -133,7 +158,7 @@ export function FieldDecisionEditor({
         {!field.required ? (
           <Button
             variant="outlined"
-            disabled={saving}
+            disabled={actionsDisabled}
             onClick={() => onSave({ fieldId: field.fieldId, action: 'keep_empty' })}
           >
             明确保持为空
@@ -141,6 +166,7 @@ export function FieldDecisionEditor({
         ) : null}
         <Button
           variant="primary"
+          disabled={actionsDisabled}
           isLoading={saving}
           loadingLabel="正在保存"
           leadingIcon={

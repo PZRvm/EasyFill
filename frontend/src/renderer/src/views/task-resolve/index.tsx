@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, CircleAlert } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
@@ -152,6 +152,29 @@ export function TaskResolveView(): React.JSX.Element {
   const [error, setError] = useState<EasyFillError | null>(null)
   const [loading, setLoading] = useState(true)
   const [reloadKey, setReloadKey] = useState(0)
+  // AI 草稿流式会话（页面级）：同一时刻至多一个字段在生成——generatingField 携带
+  // 所属任务 ID，派生的 generatingFieldId 既是锁定标记也是路由键；其它字段在生成
+  // 期间不渲染「AI生成」按钮（防并发仲裁 409）。
+  const [generatingField, setGeneratingField] = useState<{
+    taskId: string
+    fieldId: string
+  } | null>(null)
+  // 生成中逐字累积的草稿文本（推送增量原文拼接），仅呈现用；终值以 done 事件为准。
+  const [streamingDraft, setStreamingDraft] = useState('')
+  // 在跑会话登记（ref）：推送回调按 {taskId, fieldId} 路由时读取，避免订阅闭包过期；
+  // preDraft 为生成前文本，error/cancelled 时回滚使用。
+  const draftSessionRef = useRef<{ fieldId: string; preDraft: string } | null>(null)
+  // drafts 镜像：触发/快照恢复时捕获"生成前文本"（这些时机读 state 可能拿到过期闭包）。
+  const draftsRef = useRef<Record<string, string>>({})
+
+  useEffect(() => {
+    draftsRef.current = drafts
+  }, [drafts])
+
+  // 派生当前任务的在跑字段：路由参数切换复用组件实例时，旧任务的会话自然失效
+  //（taskId 不匹配即视为无会话），无需在 effect 里做状态复位。
+  const generatingFieldId =
+    generatingField && generatingField.taskId === taskId ? generatingField.fieldId : null
 
   useEffect(() => {
     let active = true
@@ -183,6 +206,99 @@ export function TaskResolveView(): React.JSX.Element {
     }
   }, [handleApiError, reloadKey, taskId])
 
+  // 终止草稿会话的展示状态：清登记并解锁（回填/回滚文本由调用方先行处理）。
+  const closeDraftSession = useCallback(() => {
+    draftSessionRef.current = null
+    setGeneratingField(null)
+    setStreamingDraft('')
+  }, [])
+
+  // 失败/中断回滚：写该字段错误行并恢复生成前文本——进度不撒谎，没有完成的流
+  // 不在草稿框留下任何生成文本；解锁后用户可编辑或重新生成。
+  const rollbackDraftSession = useCallback(
+    (fieldId: string, preDraft: string, message: string) => {
+      setDrafts((current) => ({ ...current, [fieldId]: preDraft }))
+      setFieldErrors((current) => ({ ...current, [fieldId]: message }))
+      closeDraftSession()
+    },
+    [closeDraftSession]
+  )
+
+  useEffect(() => {
+    if (!taskId) return
+    let active = true
+
+    // 路由参数切换会复用组件实例：登记 ref 属于旧任务，直接复位（仅改 ref 不触发
+    // 渲染；展示态由上面的派生 generatingFieldId 按 taskId 自然失效）。
+    draftSessionRef.current = null
+
+    // 恢复在跑会话（刷新/返回场景）：Main 侧会话仍在推进，快照携带字段与累积文本；
+    // 读取失败静默降级（旧版本 Main 无该能力时不影响既有手工流程）。
+    void easyfillApi.tasks
+      .watchFieldDraft(taskId)
+      .then((snapshot) => {
+        // 竞态守卫：快照 resolve 前组件已切换/卸载或用户已手动触发生成时跳过恢复。
+        if (!active || !snapshot || draftSessionRef.current) return
+        const preDraft = draftsRef.current[snapshot.fieldId] ?? ''
+        if (snapshot.status === 'streaming') {
+          draftSessionRef.current = { fieldId: snapshot.fieldId, preDraft }
+          setGeneratingField({ taskId, fieldId: snapshot.fieldId })
+          setStreamingDraft(snapshot.draftText)
+          return
+        }
+        if (snapshot.status === 'done') {
+          // 离场期间已完成：终值只回填草稿框（立即可编辑），不经保存不成为决策。
+          setDrafts((current) => ({ ...current, [snapshot.fieldId]: snapshot.draftText }))
+          return
+        }
+        // 离场期间已失败/中断：如实提示，草稿保持生成前内容，可重新生成。
+        setFieldErrors((current) => ({
+          ...current,
+          [snapshot.fieldId]: '上次 AI 生成未完成，可重新生成'
+        }))
+      })
+      .catch(() => undefined)
+
+    const unsubscribe = easyfillApi.tasks.onFieldDraftStream(
+      ({ taskId: eventTaskId, fieldId, event }) => {
+        // 推送为全窗口广播：先按任务与在跑字段路由，非本会话事件一律忽略。
+        if (eventTaskId !== taskId) return
+        const session = draftSessionRef.current
+        if (!session || session.fieldId !== fieldId) return
+
+        switch (event.event) {
+          case 'delta':
+            // 流式文本即 Provider 推送增量原文：仅累积呈现，不预置不加工。
+            setStreamingDraft((current) => current + event.data.text)
+            break
+          case 'done':
+            // done 携带权威终值（draft_text），以它回填草稿并解锁；草稿是建议
+            // 不是答案——成为决策必须经用户「保存内容」（manual_input），此处
+            // 绝不自动保存、不触发 onSave。
+            setDrafts((current) => ({ ...current, [fieldId]: event.data.result.draft_text }))
+            closeDraftSession()
+            break
+          case 'error':
+            rollbackDraftSession(fieldId, session.preDraft, event.data.error.message)
+            break
+          case 'cancelled':
+            rollbackDraftSession(fieldId, session.preDraft, 'AI 生成已中断，已恢复生成前内容')
+            break
+          case 'meta':
+          case 'status':
+            // meta/status 只携带请求元信息与执行阶段，不改变草稿累积状态。
+            break
+        }
+      }
+    )
+
+    // unmount 或路由参数切换必须解绑推送监听并作废在途快照，防泄漏与串写。
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [closeDraftSession, rollbackDraftSession, taskId])
+
   const riskFields = useMemo(
     () => task?.decisions.filter((decision) => decision.status !== 'Confirmed') ?? [],
     [task]
@@ -197,6 +313,24 @@ export function TaskResolveView(): React.JSX.Element {
 
   function updateDraft(fieldId: string, value: string): void {
     setDrafts((current) => ({ ...current, [fieldId]: value }))
+  }
+
+  // 「AI生成」触发：点击即锁定本字段（页面级仲裁——同一时刻至多一个生成会话，
+  // 生成期间其它字段的按钮不再渲染，与 Main/后端并发仲裁双保险）。202 受理成功后
+  // 流事件经 tasks:field-draft-stream 推送逐字回填；受理失败则解锁并回滚。
+  async function handleGenerateDraft(fieldId: string): Promise<void> {
+    if (!taskId || draftSessionRef.current) return
+    const preDraft = draftsRef.current[fieldId] ?? ''
+    draftSessionRef.current = { fieldId, preDraft }
+    setGeneratingField({ taskId, fieldId })
+    setStreamingDraft('')
+    setFieldErrors((current) => ({ ...current, [fieldId]: '' }))
+    try {
+      await easyfillApi.tasks.generateFieldDraft(taskId, fieldId)
+    } catch (caughtError: unknown) {
+      // 触发失败没有流可消费：如实按失败呈现，恢复生成前文本并解锁可重试。
+      rollbackDraftSession(fieldId, preDraft, handleApiError(caughtError).message)
+    }
   }
 
   async function saveDecision(input: ReviewDecisionInput): Promise<void> {
@@ -337,6 +471,16 @@ export function TaskResolveView(): React.JSX.Element {
               draft={drafts[field.fieldId] ?? ''}
               error={fieldErrors[field.fieldId]}
               saving={savingFieldId === field.fieldId}
+              generating={generatingFieldId === field.fieldId}
+              streamedDraft={generatingFieldId === field.fieldId ? streamingDraft : undefined}
+              // 仅"信息缺失"字段开放 AI 草稿；生成期间其它字段传 undefined 隐藏按钮
+              //（同一时刻至多一个字段在生成），手工填写与保存不受影响。
+              onGenerateDraft={
+                field.status === 'Missing' &&
+                (!generatingFieldId || generatingFieldId === field.fieldId)
+                  ? () => void handleGenerateDraft(field.fieldId)
+                  : undefined
+              }
               onDraftChange={updateDraft}
               onSave={(input) => void saveDecision(input)}
               onOpenSources={openSources}
