@@ -1922,6 +1922,9 @@ export class EasyFillService {
       undefined,
       now
     )
+    // 覆盖留痕与 real 链路对齐（审查 L9 修复）：mock 演示链路同样按既有值覆盖
+    // 字段落 overwrite_confirmed 审计行，避免"页面有门禁、审计断链"的模式差异。
+    this.recordOverwriteConfirmation(next, now)
     this.saveTaskState(next, new Map(), {
       artifactFacts: [
         {

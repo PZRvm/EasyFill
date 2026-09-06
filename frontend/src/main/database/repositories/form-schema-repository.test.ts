@@ -129,6 +129,29 @@ describe('saveFormSchema / getFormSchema', () => {
     expect(new Set(storedIds.map((row) => row.id)).size).toBe(storedIds.length)
   })
 
+  it('字段 id 含 "::"（存储前缀分隔符）时写入侧拒绝【审查 L2：显式化前缀契约】', () => {
+    insertTaskRow('task-c')
+    insertAnalysisVersion(db, makeVersionInput('task-c', 'version-c'))
+
+    const schema: FormSchema = {
+      taskId: 'task-c',
+      workbookName: '构造表.xlsx',
+      fields: [
+        {
+          id: 'field-weird::id',
+          label: '姓名',
+          sheet: 'Sheet1',
+          targetRange: 'B2',
+          dataType: 'string',
+          required: true,
+          generative: false
+        }
+      ],
+      unrecognizedRegions: []
+    }
+    expect(() => saveFormSchema(db, 'task-c', 'version-c', schema)).toThrowError(/不允许包含 '::'/)
+  })
+
   it('可选字段 null 语义：无 semanticType/maxLength/format/existingValue 的字段读回不含键', () => {
     insertTaskRow('task-1')
     insertAnalysisVersion(db, makeVersionInput('task-1', 'version-1'))

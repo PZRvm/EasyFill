@@ -74,6 +74,16 @@ export function saveFormSchema(
       `分析版本不属于当前任务，无法保存表单结构：${taskId} / ${analysisVersionId}`
     )
   }
+  // 存储前缀契约的显式化（审查 L2 修复）：读回按首个 '::' 剥离前缀还原逻辑 id，
+  // 因此逻辑 id 本身不得包含 '::'——违例在写入侧拒绝，把隐式不变量变为显式契约
+  //（build-form-schema 生成的 id 形如 field-申请表-B3，天然满足）。
+  const offender = schema.fields.find((field) => field.id.includes('::'))
+  if (offender) {
+    throw createEasyFillError(
+      'INVALID_INPUT',
+      `字段 id 不允许包含 '::'（存储前缀分隔符）：${offender.id}`
+    )
+  }
 
   withTransaction(db, () => {
     const schemaId = randomUUID()

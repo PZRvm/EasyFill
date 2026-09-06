@@ -336,12 +336,18 @@ export function TaskReviewView(): React.JSX.Element {
   )
   // 将覆盖已有值清单【FRM-005】：模板已有非空值（existingValue 非空字符串）且最终值非空
   // 且与旧值不同的字段。确认写入前必须显式勾选页级覆盖确认，否则阻断生成。
+  // 判定口径与 service 审计侧一致（审查 L1 修复）：新旧值均按 trim 后比较，避免
+  // "模板值含首尾空白"时门禁要求确认而审计侧判等值、overwrite_confirmed 断链。
   const overwriteFields = useMemo(() => {
     if (!task) return []
     return task.decisions.flatMap((field) => {
       const schemaField = task.formSchema?.fields.find((item) => item.id === field.fieldId)
       const existingValue = schemaField?.existingValue
-      if (!existingValue || !field.finalValue?.trim() || existingValue === field.finalValue) {
+      if (
+        !existingValue?.trim() ||
+        !field.finalValue?.trim() ||
+        existingValue.trim() === field.finalValue.trim()
+      ) {
         return []
       }
       return [{ field, existingValue, newValue: field.finalValue }]

@@ -77,6 +77,8 @@ interface PreparedWrite {
   row: number
   column: number
   value: string | number | boolean | Date | null
+  /** 原字段声明（fieldId 用于同格查重的定位提示，可选）。 */
+  field: FilledFieldWrite
 }
 
 // exceljs 的类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node 的 Buffer
@@ -125,9 +127,21 @@ export async function writeFilledWorkbook(input: WriteFilledWorkbookInput): Prom
 
   const workbook = await loadWorkbookForWrite(input.originalBuffer)
 
-  // 第一阶段：复核全部字段（sheet 存在性、位置解析、越界、合并从格、类型转换）。
-  // 此时尚未写任何单元格，失败即拒绝整次（零写入副作用）。
+  // 第一阶段：复核全部字段（sheet 存在性、位置解析、越界、合并从格、类型转换、
+  // 目标格查重）。此时尚未写任何单元格，失败即拒绝整次（零写入副作用）。
   const prepared = input.fields.map((field) => prepareField(workbook, field))
+  // 同格查重（审查 L5 修复）：白名单不变量是"一字段一位置"，两个字段指向同一
+  // 目标格时后写会静默覆盖先写——不变量破坏必须显式暴露，不静默决胜。
+  const seenCells = new Map<string, string>()
+  for (const item of prepared) {
+    if (item.value === null) continue
+    const cellKey = `${item.sheet.name}!R${item.row}C${item.column}`
+    const firstFieldId = seenCells.get(cellKey)
+    if (firstFieldId !== undefined) {
+      throw rangeForbidden(item.field, `与字段 ${firstFieldId} 指向同一目标格 ${cellKey}`)
+    }
+    if (item.field.fieldId !== undefined) seenCells.set(cellKey, item.field.fieldId)
+  }
 
   // 第二阶段：全部通过后统一写左上格（空值项已转为 null，直接跳过不触碰）。
   for (const item of prepared) {
@@ -189,7 +203,8 @@ function prepareField(workbook: ExcelJS.Workbook, field: FilledFieldWrite): Prep
     sheet,
     row: position.startRow,
     column: position.startColumn,
-    value: convertFinalValue(field)
+    value: convertFinalValue(field),
+    field
   }
 }
 

@@ -515,6 +515,32 @@ describe('writeFilledWorkbook：防御矩阵', () => {
     // 先校验后写入：越界字段在任何单元格被写入前拒绝整次
     expect(error).toMatchObject({ code: 'WRITE_RANGE_FORBIDDEN', retryable: false })
   })
+
+  it('同格重复目标显式拒绝（审查 L5）：两个字段指向同一目标格时 WRITE_RANGE_FORBIDDEN，不静默决胜', async () => {
+    const first = richDecisions[0]!
+    const error = await captureAsyncError(
+      writeFilledWorkbook({
+        originalBuffer: richOriginal,
+        fields: [
+          first,
+          {
+            // 与 first 同 sheet 同目标格，fieldId/标签不同——白名单不变量
+            //（一字段一位置）被上游数据破坏时必须显式暴露
+            fieldId: 'field-duplicate',
+            label: '重复目标',
+            sheet: first.sheet,
+            targetRange: first.targetRange,
+            dataType: 'string',
+            finalValue: '后写者'
+          }
+        ]
+      })
+    )
+    expect(error).toMatchObject({ code: 'WRITE_RANGE_FORBIDDEN', retryable: false })
+    const message = (error as { message: string }).message
+    expect(message).toContain('同一目标格')
+    expect(message).toContain(first.fieldId)
+  })
 })
 
 describe('writeFilledWorkbook：原件不变量', () => {
