@@ -181,12 +181,30 @@ test('填表真实链路闭环：五类来源、风险字段与来源定位、�
     })
 
     // 四状态中的三类风险字段可观察（场景1目标表 11 字段的 Mock 冻结映射）：
-    // Conflict（证件号码）选候选、Missing（就读院校）补充、Inferred ×2
-    //（竞赛获奖/个人简介——generative 字段）接受推断。
+    // Conflict（证件号码）选候选、Missing（就读院校）经「AI生成」流式草稿后人工
+    // 保存、Inferred ×2（竞赛获奖/个人简介——generative 字段）接受推断。
+    // AI 草稿链路【AI 草稿批次】：点击「AI生成」→ 服务端 Mock 确定性流式草稿
+    // （依据 N 份来源材料…请人工核对修改后保存）→ done 权威文本回填输入框且
+    // 可编辑 → 人工「保存内容」。生成中锁定（disabled）为毫秒级窗口，零延时
+    // Mock 下 E2E 不做中态断言（由组件测试 7 用例确定性锁定），此处断言终态
+    // 行为与"不自动保存"语义。
     await expect(page.getByText('多个来源给出了不同结果')).toBeVisible()
     await page.getByRole('radio').first().click()
     const missingField = page.locator('article').filter({ hasText: '就读院校' })
-    await missingField.locator('input').first().fill('测试学院')
+    await missingField.getByRole('button', { name: 'AI生成' }).click()
+    const draftInput = missingField.locator('input').first()
+    // 流式完成：Mock 确定性草稿文本就位且输入框回到可编辑（未锁定）
+    // 标签含必填星号（就读院校*），正则用 \*? 兼容
+    await expect(draftInput).toHaveValue(
+      /依据5份来源材料整理的「就读院校\*?」草稿（Mock 演示草稿/,
+      { timeout: 30_000 }
+    )
+    await expect(draftInput).toBeEnabled()
+    // 草稿不改任务状态：生成完成后仍是 awaiting_user_input（未保存不成为决策）
+    const draftTaskId = taskIdFromUrl(page)
+    expect((await readTaskState(page, draftTaskId)).status).toBe('awaiting_user_input')
+    // 草稿是建议不是答案：人工可编辑（改写为最终值）并保存
+    await draftInput.fill('测试学院')
     await missingField.getByRole('button', { name: '保存内容' }).click()
 
     // 来源定位渲染：Inferred 字段打开来源抽屉，docx 来源展示章节定位（Mock
