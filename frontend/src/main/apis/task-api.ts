@@ -264,9 +264,11 @@ const taskCancelledDataSchema = z
 // - FORM_SCHEMA_INVALID：Form Schema/声明/版本非法——客户端本地构建产物缺陷，
 //   不入映射表直传原码（语义清晰、无需客户端既有码兜底，未命中映射表原样返回
 //   是既有行为）。
+// - PROVIDER_INVALID_OUTPUT：直传原码【用户实测反馈 2026-09-06】——旧映射到
+//   GENERATION_OUTPUT_INVALID 是阶段 5 生成语境产物，阶段 6 起分析失败也走该码，
+//   显示生成码会误导；服务端码自明（模型输出未过校验），retryable 随服务端信封
+//   （校验器违规 502 retryable=true，同输入可重试）。
 const REMOTE_ERROR_MAPPINGS: Readonly<Record<string, { code: string; retryable: boolean }>> = {
-  // 模型输出未过校验 → 客户端生成产物无效（生成步骤失败，同输入可重试）
-  PROVIDER_INVALID_OUTPUT: { code: 'GENERATION_OUTPUT_INVALID', retryable: true },
   // 文件级适配/读取失败（服务端 FILE_* / 容量无法精算）→ 客户端来源读取失败
   FILE_UNSUPPORTED: { code: 'TASK_FILE_READ_FAILED', retryable: true },
   FILE_UNREADABLE: { code: 'TASK_FILE_READ_FAILED', retryable: true },

@@ -74,6 +74,10 @@ export interface EasyFillAPI {
     onGenerationStream(
       listener: (payload: { taskId: string; event: GenerationStreamEvent }) => void
     ): () => void
+    // 任务状态变更推送【用户实测反馈 2026-09-06】：Main 侧后台执行体（分析泵）改变
+    // 任务状态后即时通知，负载 {taskId, status} 刻意最小化——Renderer 收到后重取
+    // tasks:get 快照（状态口径单一），返回解绑函数，页面 unmount 必须调用防泄漏。
+    onTaskStateChanged(listener: (payload: { taskId: string; status: string }) => void): () => void
   }
   library: {
     // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。

@@ -35,6 +35,11 @@ import {
 // 4. unrecognizedRegions：单行横向大合并区（跨度 ≥3 列）且含文本、未与任何待填位
 //    配对（典型如标题行 B1:F1）→ reason 固定为「标题合并区，无可识别待填位」；
 //    其余识别不了的非空内容格不强行归类（复杂排版/宏区在 .xlsx 内无独立标记，不猜测）。
+// 5. 记录表抑制【用户实测反馈 2026-09-06】：同 Sheet 内 ≥2 个「纯整数标签」草案分布
+//    在不同行（如序号列 1/2/…）→ 该区域是"表头 + 多行同构记录"的数据表，不是表单；
+//    抑制带内全部字段草案（含其上方紧邻的表头行标签），改登记单条 unrecognizedRegion
+//    （reason「数据记录表…」）。预填数据表按表单识别会把数据值当标签、把已填答案当
+//    待填位（如标签"男"/number），模型必然给不出合法值——宁缺勿猜（FRM-006）。
 //
 // 契约对齐说明：formSchemaSchema 为 strict 冻结契约（taskId/workbookName/fields/
 // unrecognizedRegions），不含 schemaVersion 字段（存储版本由 form-schema-repository
@@ -51,6 +56,8 @@ type DataType = FormField['dataType']
 interface FieldDraft {
   id: string
   label: string
+  /** 标签格地址（内部用：记录表带的范围计算；不进契约）。 */
+  labelAddress: string
   sheet: string
   targetRange: string
   dataType: DataType
@@ -77,6 +84,10 @@ const ISO_DATE_PATTERN =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
 // 不可识别大合并区固定原因（标题横幅形态；不虚构其他原因）
 const TITLE_REGION_REASON = '标题合并区，无可识别待填位'
+// 记录表抑制的固定原因（规则 5；如实描述为何不产出字段）
+const RECORDS_TABLE_REASON = '数据记录表（多行同构记录），无法映射为单值填写字段'
+// 纯整数标签：记录表的行号列特征（常规表单字段标签不会是纯数字）
+const NUMERIC_LABEL_PATTERN = /^\d+$/
 // 空表固定文案：零字段识别时提示更换目标表
 const EMPTY_SCHEMA_MESSAGE = '未能在目标表中识别出任何可填写字段，请更换目标表'
 
@@ -96,7 +107,13 @@ export function buildFormSchema(taskId: string, workbook: ReadWorkbook): FormSch
     // 无名 Sheet 无法进入契约（sheet min(1)），如实跳过该表内容
     if (sheet.name === '') continue
     const context = buildSheetContext(sheet)
-    drafts.push(...recognizeFields(context))
+    // 记录表抑制先于区域收集：被抑制的草案不占用待填位语义，区域登记一次成形
+    const keptDrafts = suppressRecordsTableBand(
+      context,
+      recognizeFields(context),
+      unrecognizedRegions
+    )
+    drafts.push(...keptDrafts)
     // 不可识别区域在字段识别完成后收集：需以完整待填位归属做排除复核
     unrecognizedRegions.push(...collectUnrecognizedRegions(context))
   }
@@ -168,6 +185,56 @@ function recognizeFields(context: SheetContext): FieldDraft[] {
   return drafts
 }
 
+/**
+ * 记录表带抑制（规则 5）：同 Sheet 内 ≥2 个纯整数标签草案分布在不同行 → 判定为
+ * "表头 + 多行同构记录"的数据表。抑制带内（数值行及其上方紧邻一行表头）全部草案，
+ * 登记单条 unrecognizedRegion 覆盖带内全部草案的标签/待填位范围。返回保留草案。
+ */
+function suppressRecordsTableBand(
+  context: SheetContext,
+  drafts: FieldDraft[],
+  unrecognizedRegions: FormSchema['unrecognizedRegions']
+): FieldDraft[] {
+  const numericRows = new Set(
+    drafts
+      .filter((draft) => NUMERIC_LABEL_PATTERN.test(draft.label.trim()))
+      .map((draft) => decodeA1Address(draft.labelAddress).row)
+  )
+  // 少于 2 行整数标签 → 常规表单，不做任何抑制
+  if (numericRows.size < 2) return drafts
+
+  const bandStart = Math.max(1, Math.min(...numericRows) - 1)
+  const bandEnd = Math.max(...numericRows)
+  const inBand = drafts.filter(
+    (draft) =>
+      decodeA1Address(draft.labelAddress).row >= bandStart &&
+      decodeA1Address(draft.labelAddress).row <= bandEnd
+  )
+  if (inBand.length === 0) return drafts
+
+  // 带范围 = 带内草案的标签格与待填位格的行列包络
+  let minRow = Number.POSITIVE_INFINITY
+  let maxRow = 0
+  let minColumn = Number.POSITIVE_INFINITY
+  let maxColumn = 0
+  for (const draft of inBand) {
+    for (const address of [draft.labelAddress, draft.targetRange]) {
+      const position = decodeA1Address(address)
+      minRow = Math.min(minRow, position.row)
+      maxRow = Math.max(maxRow, position.row)
+      minColumn = Math.min(minColumn, position.column)
+      maxColumn = Math.max(maxColumn, position.column)
+    }
+  }
+  unrecognizedRegions.push({
+    sheet: context.name,
+    range: `${encodeA1Address(minRow, minColumn)}:${encodeA1Address(maxRow, maxColumn)}`,
+    reason: RECORDS_TABLE_REASON
+  })
+  const suppressedIds = new Set(inBand.map((draft) => draft.id))
+  return drafts.filter((draft) => !suppressedIds.has(draft.id))
+}
+
 /** 判定地址能否作为待填位：未被占用、非公式、非合并从格；下方配对额外要求为空。 */
 function isPairableTarget(
   context: SheetContext,
@@ -211,6 +278,7 @@ function buildFieldDraft(
     // fieldId 确定性生成：sheet 内地址唯一、Sheet 名工作簿内唯一 → 任务内天然唯一
     id: `field-${context.name}-${labelCell.address}`,
     label: labelCell.value,
+    labelAddress: labelCell.address,
     sheet: context.name,
     targetRange: targetAddress,
     dataType: inferDataType(existingValue),

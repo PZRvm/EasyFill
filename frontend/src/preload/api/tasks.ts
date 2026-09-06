@@ -128,5 +128,38 @@ export const tasksApi = Object.freeze({
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.tasks.generationStream, handlePush)
     }
+  },
+  // 任务状态变更推送【用户实测反馈 2026-09-06】：Main 侧后台执行体（分析泵）改变
+  // 任务状态后即时通知 Renderer 刷新快照（取代轮询依赖）。负载最小化（taskId +
+  // 状态字面量），同款结构守卫与解绑语义。
+  onTaskStateChanged: (listener: (payload: TaskStateChangedPayload) => void): (() => void) => {
+    const handlePush = (_event: unknown, payload: unknown): void => {
+      if (!isTaskStateChangedPayload(payload)) {
+        console.warn('[EasyFill Preload] 收到未通过结构校验的任务状态推送，已丢弃')
+        return
+      }
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.tasks.stateChanged, handlePush)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.tasks.stateChanged, handlePush)
+    }
   }
 })
+
+/** tasks:state-changed 推送负载：状态口径单一来自 tasks:get，推送本身不携带业务数据。 */
+export interface TaskStateChangedPayload {
+  taskId: string
+  status: string
+}
+
+function isTaskStateChangedPayload(value: unknown): value is TaskStateChangedPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const payload = value as { taskId?: unknown; status?: unknown }
+  return (
+    typeof payload.taskId === 'string' &&
+    payload.taskId.length > 0 &&
+    typeof payload.status === 'string' &&
+    payload.status.length > 0
+  )
+}

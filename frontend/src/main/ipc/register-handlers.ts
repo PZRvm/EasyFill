@@ -262,6 +262,15 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     }
   })
 
+  // 任务状态变更推送桥【用户实测反馈 2026-09-06】：分析泵等后台执行体改变任务状态
+  // 后广播 { taskId, status }（负载刻意最小化，状态口径单一来自 tasks:get 快照）。
+  // 该 Channel 不注册 invoke handler，Renderer 经 preload 的 onTaskStateChanged 消费。
+  const unsubscribeTaskStateChanged = service.onTaskStateChanged((taskId, status) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send(IPC_CHANNELS.tasks.stateChanged, { taskId, status })
+    }
+  })
+
   registerValidatedHandler(IPC_CHANNELS.settings.get, voidSchema, appSettingsSchema, () =>
     service.getSettings()
   )
@@ -315,6 +324,7 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
   return () => {
     // 推送桥与 invoke handler 同生命周期：热重载/退出时一并解绑。
     unsubscribeGenerationStream()
+    unsubscribeTaskStateChanged()
     for (const domain of Object.values(IPC_CHANNELS)) {
       for (const channel of Object.values(domain)) ipcMain.removeHandler(channel)
     }

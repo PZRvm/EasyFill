@@ -298,6 +298,53 @@ describe('buildFormSchema：启发式分支（手写 ReadWorkbook）', () => {
     ])
   })
 
+  it('记录表抑制【用户实测反馈 2026-09-06】：整数序号行 ≥2 行判定为数据表，带内字段转单条 unrecognizedRegion', () => {
+    // 附件2 汇总表形态：行 3 为表头（序号/竞赛项目），行 4/5 为数据行（序号列是
+    // 纯整数，数据值占据标签位、已填答案占据待填位）——按表单识别全是垃圾字段。
+    const schema = buildFormSchema(
+      'task-records',
+      workbookOf([
+        sheetOf('信息表', [
+          { address: 'B2', value: '姓名' },
+          { address: 'C2', value: '' }
+        ]),
+        sheetOf('汇总表', [
+          { address: 'A3', value: '序号' },
+          { address: 'C3', value: '竞赛项目' },
+          { address: 'A4', value: '1' },
+          { address: 'C4', value: '网站技术' },
+          { address: 'D4', value: '110101199001011234' },
+          { address: 'A5', value: '2' },
+          { address: 'C5', value: '云计算' }
+        ])
+      ])
+    )
+    // 汇总表全部草案被抑制（含表头行），信息表正常字段不受影响
+    expect(schema.fields.map((field) => field.id)).toEqual(['field-信息表-B2'])
+    expect(schema.unrecognizedRegions).toEqual([
+      {
+        sheet: '汇总表',
+        range: 'A3:D5',
+        reason: '数据记录表（多行同构记录），无法映射为单值填写字段'
+      }
+    ])
+  })
+
+  it('单个整数标签不足以判定记录表（保守口径），照常产出字段', () => {
+    const schema = buildFormSchema(
+      'task-single-number',
+      workbookOf([
+        sheetOf('清单', [
+          { address: 'B2', value: '1' },
+          { address: 'C2', value: '第一项' },
+          { address: 'B3', value: '备注' }
+        ])
+      ])
+    )
+    expect(schema.fields.map((field) => field.id)).toEqual(['field-清单-B2', 'field-清单-B3'])
+    expect(schema.unrecognizedRegions).toEqual([])
+  })
+
   it('单行横向大合并区（跨度 ≥3 列）含文本时进 unrecognizedRegions', () => {
     const schema = buildFormSchema(
       'task-title',

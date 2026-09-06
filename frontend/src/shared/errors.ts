@@ -21,7 +21,8 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 
 // 阶段 5 步骤 10 登记（real 模式服务端错误码映射，映射实现收敛在 main/apis/task-api.ts
 // 的 mapRemoteTaskError，本注释是唯一登记处；未列出的服务端码原样直传）：
-// - PROVIDER_INVALID_OUTPUT → GENERATION_OUTPUT_INVALID（retryable，生成产物无效既有码）；
+// - PROVIDER_INVALID_OUTPUT 直传（2026-09-06 用户实测反馈：旧映射 GENERATION_OUTPUT_INVALID
+//   属生成语境，分析失败共用该码后显示生成码误导；retryable 随服务端信封）；
 // - FILE_UNSUPPORTED / FILE_UNREADABLE / CONTEXT_CHECK_FAILED → TASK_FILE_READ_FAILED
 //   （retryable，来源文件读取/适配失败既有码；重试语义=重新准备并整批重传）；
 // - CONTEXT_CAPACITY_EXCEEDED（容量阶段之外意外出现）→ PROVIDER_CONTEXT_REJECTED

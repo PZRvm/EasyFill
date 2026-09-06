@@ -14,7 +14,10 @@ const apiMocks = vi.hoisted(() => ({
     // watchGeneration 快照与 onGenerationStream 推送订阅；视图测试缺省返回
     // null 快照与空解绑（面板呈现"无进行中生成流"等待态）。
     watchGeneration: vi.fn().mockResolvedValue(null),
-    onGenerationStream: vi.fn().mockReturnValue(() => undefined)
+    onGenerationStream: vi.fn().mockReturnValue(() => undefined),
+    // 任务状态变更推送【用户实测反馈 2026-09-06】：进度页订阅推送即时刷新；
+    // 视图测试缺省空解绑。
+    onTaskStateChanged: vi.fn().mockReturnValue(() => undefined)
   },
   // 阶段 5 步骤 10：进度页读取一次设置（连接模式）供填表 Mock 分析提示；
   // 缺省 mock 模式，测试内可按需覆盖返回值。
@@ -147,47 +150,6 @@ describe('阶段 1 直接分析进度', () => {
 })
 
 // ===== 阶段 5 步骤 10：real 模式填表 Mock 分析提示 =====
-describe('real 模式填表分析提示', () => {
-  afterEach(() => cleanup())
-
-  it('real 模式填表任务显式提示仍为 Mock 分析，阶段 6 接入真实分析', () => {
-    render(
-      <StyleProvider>
-        <AnalysisProgressPanel
-          task={directTask}
-          backendConnection="real"
-          onContinue={() => undefined}
-        />
-      </StyleProvider>
-    )
-    expect(
-      screen.getByText(
-        '当前为真实后端模式：本填表任务的分析结果仍由本地 Mock 引擎生成，真实填表分析将在阶段 6 接入。'
-      )
-    ).toBeInTheDocument()
-  })
-
-  it('mock 模式与生成任务不出现该提示', () => {
-    const { container } = render(
-      <StyleProvider>
-        <AnalysisProgressPanel task={directTask} onContinue={() => undefined} />
-      </StyleProvider>
-    )
-    expect(container.textContent).not.toContain('阶段 6')
-
-    const generationRender = render(
-      <StyleProvider>
-        <AnalysisProgressPanel
-          task={generationTask}
-          backendConnection="real"
-          onContinue={() => undefined}
-        />
-      </StyleProvider>
-    )
-    expect(generationRender.container.textContent).not.toContain('阶段 6')
-  })
-})
-
 // ===== 阶段 4 步骤 8：生成任务进度（四步序列与文案分叉）=====
 describe('生成任务进度面板', () => {
   afterEach(() => cleanup())

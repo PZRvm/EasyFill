@@ -267,6 +267,9 @@ const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   'PROVIDER_TIMEOUT',
   'PROVIDER_CONTEXT_REJECTED',
   'PROVIDER_OUTPUT_INVALID',
+  // 服务器原码【用户实测反馈 2026-09-06】：分析/生成真实链路的校验违规码直传后，
+  // 重启读回的 retryable 还原必须覆盖（旧表只有 Mock 本地码 PROVIDER_OUTPUT_INVALID）
+  'PROVIDER_INVALID_OUTPUT',
   'GENERATION_OUTPUT_INVALID',
   'TASK_WRITE_FAILED',
   'EXPORT_FILE_BUSY'

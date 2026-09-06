@@ -87,6 +87,9 @@ describe('类型化 Preload API', () => {
     await tasksApi.watchGeneration('task-1')
     const unsubscribeGenerationStream = tasksApi.onGenerationStream(() => undefined)
     unsubscribeGenerationStream()
+    // 任务状态变更推送【用户实测反馈 2026-09-06】：同款推送订阅模式并立即解绑。
+    const unsubscribeTaskStateChanged = tasksApi.onTaskStateChanged(() => undefined)
+    unsubscribeTaskStateChanged()
     await libraryApi.addFiles()
     await libraryApi.list()
     await libraryApi.get('library-entry-1')
@@ -97,21 +100,34 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 channel 表 20→22、公开方法 37→39（SSE 流式改造批次·步骤 9）：
+    // tasks 域 channel 表 22→23、公开方法 39→40（SSE 批次 22/39 + stateChanged 推送）：
     // watchGeneration（invoke）+ onGenerationStream（推送订阅）落地，channel 唯一无重复。
-    expect(taskChannels).toHaveLength(22)
+    expect(taskChannels).toHaveLength(23)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     // 推送订阅绑定固定 Channel；解绑必须复用同一 handler 引用（removeListener 语义）。
-    expect(electronMocks.on).toHaveBeenCalledTimes(1)
-    expect(electronMocks.on).toHaveBeenCalledWith(
+    expect(electronMocks.on).toHaveBeenCalledTimes(2)
+    expect(electronMocks.on).toHaveBeenNthCalledWith(
+      1,
       IPC_CHANNELS.tasks.generationStream,
       expect.any(Function)
     )
+    expect(electronMocks.on).toHaveBeenNthCalledWith(
+      2,
+      IPC_CHANNELS.tasks.stateChanged,
+      expect.any(Function)
+    )
     const pushHandler = electronMocks.on.mock.calls[0][1]
-    expect(electronMocks.removeListener).toHaveBeenCalledTimes(1)
-    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+    const statePushHandler = electronMocks.on.mock.calls[1][1]
+    expect(electronMocks.removeListener).toHaveBeenCalledTimes(2)
+    expect(electronMocks.removeListener).toHaveBeenNthCalledWith(
+      1,
       IPC_CHANNELS.tasks.generationStream,
       pushHandler
+    )
+    expect(electronMocks.removeListener).toHaveBeenNthCalledWith(
+      2,
+      IPC_CHANNELS.tasks.stateChanged,
+      statePushHandler
     )
     expect(electronMocks.invoke.mock.calls).toEqual([
       [IPC_CHANNELS.system.checkStartup, undefined],

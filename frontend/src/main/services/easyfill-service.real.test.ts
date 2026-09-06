@@ -1297,6 +1297,52 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
   })
 
+  it('状态变更推送【用户实测反馈 2026-09-06】：分析泵后台落库即发射，done 后含 awaiting_* 终态', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    backend.analysisFields = [
+      confirmedServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)
+    ]
+    const changes: Array<{ taskId: string; status: string }> = []
+    const unsubscribe = service.onTaskStateChanged((changedTaskId, status) => {
+      changes.push({ taskId: changedTaskId, status })
+    })
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'awaiting_confirmation')
+    unsubscribe()
+
+    // 触发路径（Renderer 主动）不发射；泵内 status 推进发射 analyzing（步骤条
+    // 不回退守卫会吞掉不推进的早期 phase），done 终态发射 awaiting_confirmation
+    expect(changes.every((change) => change.taskId === taskId)).toBe(true)
+    expect(changes.at(-1)).toMatchObject({ taskId, status: 'awaiting_confirmation' })
+    expect(changes.filter((change) => change.status === 'analyzing').length).toBeGreaterThanOrEqual(
+      1
+    )
+  })
+
+  it('状态变更推送：流内 error → failed 也发射（失败页即时可见）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    backend.streamMode = 'error'
+    backend.streamError = {
+      code: 'PROVIDER_TIMEOUT',
+      message: 'Provider 调用超时',
+      retryable: true
+    }
+    const statuses: string[] = []
+    const unsubscribe = service.onTaskStateChanged((_changedTaskId, status) => {
+      statuses.push(status)
+    })
+    await service.prepareTaskFiles(taskId)
+    await service.analyzeTask(taskId)
+    await waitForTaskStatus(service, taskId, 'failed')
+    unsubscribe()
+    // 流式推进的 analyzing 推送 + 终态 failed（触发路径不发射）
+    expect(statuses.length).toBeGreaterThanOrEqual(1)
+    expect(statuses.every((status) => status === 'analyzing' || status === 'failed')).toBe(true)
+    expect(statuses.at(-1)).toBe('failed')
+  })
+
   it('流内 error 事件：failed 落库，错误码经映射保留，步骤定位 direct-analysis', async () => {
     const { service, backend, taskId } = await setupFormFillWorkspace()
     backend.streamMode = 'error'

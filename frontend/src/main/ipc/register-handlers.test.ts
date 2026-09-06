@@ -85,11 +85,15 @@ describe('Main IPC 严格边界', () => {
 
   it('全部固定 Channel 与 Handler 一一对应，且清理函数移除全部注册', () => {
     const cleanup = registerIpcHandlers(services)
-    // generationStream 是 Main→Renderer 单向推送通道（无 invoke handler，
-    // 经 service 事件出口桥接 webContents.send），不计入 handler 注册集。
+    // generationStream / stateChanged 是 Main→Renderer 单向推送通道（无 invoke
+    // handler，经 service 事件出口桥接 webContents.send），不计入 handler 注册集。
+    const pushChannels: Set<string> = new Set([
+      IPC_CHANNELS.tasks.generationStream,
+      IPC_CHANNELS.tasks.stateChanged
+    ])
     const invokeChannels = Object.values(IPC_CHANNELS)
       .flatMap((domain) => Object.values(domain))
-      .filter((channel) => channel !== IPC_CHANNELS.tasks.generationStream)
+      .filter((channel) => !pushChannels.has(channel))
 
     expect([...electronMocks.handlers.keys()].sort()).toEqual([...invokeChannels].sort())
     expect(electronMocks.handle).toHaveBeenCalledTimes(invokeChannels.length)
@@ -101,11 +105,18 @@ describe('Main IPC 严格边界', () => {
     // 桩服务：只实现本用例触达的两个出口（注册阶段其余 handler 惰性不调用）。
     let bridgeListener:
       ((taskId: string, event: { event: string; id: number; data: unknown }) => void) | undefined
+    let stateListener: ((taskId: string, status: string) => void) | undefined
     const stubCore = {
       onGenerationStreamEvent: (listener: typeof bridgeListener) => {
         bridgeListener = listener
         return () => {
           bridgeListener = undefined
+        }
+      },
+      onTaskStateChanged: (listener: typeof stateListener) => {
+        stateListener = listener
+        return () => {
+          stateListener = undefined
         }
       },
       watchGeneration: (taskId: string) => ({
@@ -141,10 +152,19 @@ describe('Main IPC 严格边界', () => {
       event: { event: 'delta', id: 3, data: { seq: 3, text: '增量' } }
     })
 
+    // 状态变更推送桥：service 出口 → 两个窗口各收到一次 { taskId, status }
+    stateListener?.('task-stream-1', 'awaiting_user_input')
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(4)
+    expect(electronMocks.windowSend).toHaveBeenLastCalledWith(IPC_CHANNELS.tasks.stateChanged, {
+      taskId: 'task-stream-1',
+      status: 'awaiting_user_input'
+    })
+
     // 清理解绑推送桥：后续 service 事件不再触达窗口
     cleanup()
     bridgeListener?.('task-stream-1', { event: 'done', id: 4, data: {} })
-    expect(electronMocks.windowSend).toHaveBeenCalledTimes(2)
+    stateListener?.('task-stream-1', 'failed')
+    expect(electronMocks.windowSend).toHaveBeenCalledTimes(4)
   })
 
   it('输入 Schema 拒绝任意路径和额外字段，且校验失败不执行 Service', async () => {

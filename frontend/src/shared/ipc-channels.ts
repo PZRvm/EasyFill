@@ -40,7 +40,11 @@ export const IPC_CHANNELS = {
     // invoke（返回运行中任务快照并注册监听）；generationStream 为 Main→Renderer
     // 单向推送通道（Renderer 不可 invoke，负载过 generationStreamEventSchema 校验）。
     watchGeneration: 'tasks:watch-generation',
-    generationStream: 'tasks:generation-stream'
+    generationStream: 'tasks:generation-stream',
+    // 【用户实测反馈 2026-09-06】任务状态变更推送：Main 侧分析泵等后台执行体改变
+    // 任务状态后广播 { taskId, status }，Renderer 据此即时刷新快照（取代轮询依赖）。
+    // 单向推送通道（Renderer 不可 invoke），负载只含任务 ID 与状态字面量。
+    stateChanged: 'tasks:state-changed'
   },
   settings: {
     get: 'settings:get',

@@ -201,18 +201,19 @@ describe('task-api triggerGeneration（SSE 流式改造批次 202 受理）', ()
 })
 
 describe('task-api 错误码映射（mapRemoteTaskError）', () => {
-  it('映射表命中：服务端码替换为客户端既有码，message/details 保留', () => {
+  it('PROVIDER_INVALID_OUTPUT 直传【2026-09-06】：码不映射为生成码，message/details/retryable 原样保留', () => {
     const mapped = mapRemoteTaskError(
-      createEasyFillError('PROVIDER_INVALID_OUTPUT', '生成产物为空或元数据不一致', false, {
-        reason: 'x'
+      createEasyFillError('PROVIDER_INVALID_OUTPUT', '模型输出未通过校验，可重试', true, {
+        reason: 'value_not_number',
+        field_id: 'f-1'
       })
     )
     expect(mapped).toMatchObject({
-      code: 'GENERATION_OUTPUT_INVALID',
+      code: 'PROVIDER_INVALID_OUTPUT',
       retryable: true,
-      message: '生成产物为空或元数据不一致'
+      message: '模型输出未通过校验，可重试'
     })
-    expect(mapped.details).toEqual({ reason: 'x' })
+    expect(mapped.details).toEqual({ reason: 'value_not_number', field_id: 'f-1' })
   })
 
   it('FILE_* / 输入一致性码归一为客户端来源读取失败码（retryable 对齐客户端语义表）', () => {

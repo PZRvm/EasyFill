@@ -108,6 +108,13 @@ import {
   type GenerationStreamListener,
   type RawGenerationStreamEvent
 } from './generation-stream-session'
+
+/**
+ * 任务状态变更监听器（进程内，register-handlers 桥接为 tasks:state-changed 推送）：
+ * taskId + 变更后的客户端状态字面量。负载刻意最小化——Renderer 收到后重取任务快照，
+ * 状态口径单一来自 tasks:get，推送本身不携带业务数据（无契约漂移面）。
+ */
+export type TaskStateListener = (taskId: string, status: TaskStatus) => void
 import { BackendClient } from './backend-client/client'
 import {
   createCredentialStore,
@@ -532,6 +539,12 @@ export class EasyFillService {
    * 不做文本累积、无 StreamSession），cancelTask/close 对两表统一清理。
    */
   private readonly analysisAborters = new Map<string, AbortController>()
+  /**
+   * 任务状态变更监听器【用户实测反馈 2026-09-06】：后台执行体（分析泵）改变任务
+   * 状态后通知 Renderer 即时刷新——分析无生成流那样的逐事件推送面板，此前 Renderer
+   * 只能靠轮询（30s 预算 < 真实百炼分析时长），完成后停在进度页不自动跳转。
+   */
+  private readonly taskStateListeners = new Set<TaskStateListener>()
   /** mock 生成流的事件间隔（毫秒）：生产默认 30，单测注入 0 消除等待。 */
   private readonly mockStreamIntervalMs: number
 
@@ -2085,6 +2098,31 @@ export class EasyFillService {
     return this.generationStreams.subscribe(listener)
   }
 
+  // ===== 任务状态变更推送【用户实测反馈 2026-09-06】=====
+
+  /**
+   * 进程内订阅出口：register-handlers 桥接到 webContents.send（tasks:state-changed
+   * 单向推送）。仅后台执行体（分析泵）在 Renderer 无感知的状态变化点调用 emit——
+   * Renderer 主动发起的 IPC 路径（prepare/analyze 返回值即快照）不发射。返回解绑函数。
+   */
+  onTaskStateChanged(listener: TaskStateListener): () => void {
+    this.taskStateListeners.add(listener)
+    return () => {
+      this.taskStateListeners.delete(listener)
+    }
+  }
+
+  /** 后台状态变化广播：监听器异常只记日志，不阻断落库主流程。 */
+  private emitTaskStateChanged(taskId: string, status: TaskStatus): void {
+    for (const listener of this.taskStateListeners) {
+      try {
+        listener(taskId, status)
+      } catch (error) {
+        console.error(`[EasyFillService] 任务状态监听器执行异常：${taskId}`, error)
+      }
+    }
+  }
+
   /** 清理入口（页面离场时主会话调用）：中止仍在进行的订阅并移除会话（快照此后为 null）。 */
   disposeGenerationStream(taskId: string): void {
     this.generationAborters.get(taskId)?.abort()
@@ -2505,6 +2543,8 @@ export class EasyFillService {
       steps: stepsAt(mapping.stepId, 'running'),
       updatedAt: nowIso()
     })
+    // 后台推进广播：Renderer 即时刷新步骤条/进度（推送驱动，取代轮询依赖）
+    this.emitTaskStateChanged(taskId, 'analyzing')
   }
 
   /**
@@ -2535,6 +2575,8 @@ export class EasyFillService {
     }
     delete next.error
     this.saveTaskState(next)
+    // 终态广播（done 事件 / 恢复对账共用出口）：进度页据此即时跳转风险处理/审核页
+    this.emitTaskStateChanged(taskId, next.status)
   }
 
   /** 分析失败统一落库（触发失败与流式失败共用）：元凶文件标记走共用辅助（noCulprit='untouched'，文件已在 prepare 验证就绪）。 */
@@ -2558,6 +2600,8 @@ export class EasyFillService {
     const current = this.loadTaskState(taskId)
     if (current.status !== 'analyzing') return
     this.saveAnalysisFailure(current, error)
+    // 后台失败广播：进度页即时转入失败态（SSE error 事件 / 对账失败共用出口）
+    this.emitTaskStateChanged(taskId, 'failed')
   }
 
   /** SSE cancelled 终态：复用既有取消落库口径（cancelled + TASK_CANCELLED，可重试）。 */
@@ -2571,6 +2615,8 @@ export class EasyFillService {
       decisions: [],
       updatedAt: nowIso()
     })
+    // 后台取消广播（cancelled 事件到达出口）
+    this.emitTaskStateChanged(taskId, 'cancelled')
   }
 
   /**

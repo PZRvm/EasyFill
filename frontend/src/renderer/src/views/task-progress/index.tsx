@@ -16,7 +16,10 @@ import { GenerationStreamPanel } from './components/GenerationStreamPanel'
 
 type TaskAction = 'cancel' | 'retry' | null
 
-const MAX_AUTOMATIC_POLLS = 20
+// 轮询预算【用户实测反馈 2026-09-06】：正常路径由 tasks:state-changed 推送驱动
+// （推送触发快照刷新并重置预算），轮询仅作推送失效时的兜底；60 次 × 1.5s = 90s
+// 覆盖真实百炼分析（含图片多模态）的常见时长。
+const MAX_AUTOMATIC_POLLS = 60
 const POLL_INTERVAL_MS = 1500
 
 const pollingStatuses = new Set<TaskStatus>([
@@ -230,22 +233,6 @@ export function TaskProgressView(): React.JSX.Element {
   const [taskAction, setTaskAction] = useState<TaskAction>(null)
   const [pollKey, setPollKey] = useState(0)
   const [pollingPaused, setPollingPaused] = useState(false)
-  // 后端连接模式【阶段 5 步骤 10】：仅消费一次设置读取（失败静默按 mock 不提示），
-  // 供进度面板对 real 模式填表任务显式标注"仍为 Mock 分析"。
-  const [backendConnection, setBackendConnection] = useState<'mock' | 'real'>('mock')
-
-  useEffect(() => {
-    let active = true
-    void easyfillApi.settings
-      .get()
-      .then((settings) => {
-        if (active) setBackendConnection(settings.backendConnection)
-      })
-      .catch(() => undefined)
-    return () => {
-      active = false
-    }
-  }, [])
 
   useEffect(() => {
     let active = true
@@ -292,6 +279,17 @@ export function TaskProgressView(): React.JSX.Element {
       if (timerId !== undefined) window.clearTimeout(timerId)
     }
   }, [handleApiError, navigate, pollKey, taskId])
+
+  // 状态变更推送订阅【用户实测反馈 2026-09-06】：Main 侧分析泵等后台执行体改变任务
+  // 状态后即时触发快照刷新（setPollKey 重跑轮询 effect，预算随之重置）——分析完成
+  // /失败不再依赖轮询窗口，推送到达即跳转。轮询保留为推送失效时的兜底。unmount 解绑。
+  useEffect(() => {
+    if (!taskId) return
+    const unsubscribe = easyfillApi.tasks.onTaskStateChanged((payload) => {
+      if (payload.taskId === taskId) setPollKey((current) => current + 1)
+    })
+    return unsubscribe
+  }, [taskId])
 
   function refreshSnapshot(): void {
     setLoading(task === null)
@@ -413,7 +411,6 @@ export function TaskProgressView(): React.JSX.Element {
 
       <AnalysisProgressPanel
         task={task}
-        backendConnection={backendConnection}
         onContinue={() => navigate(getTaskRoute(task.taskId, task.status))}
       />
 
