@@ -428,6 +428,12 @@ class BailianProvider:
                 "且不给出 proposed_value。来源引用的 source_id 只能取以下输入声明值，"
                 "不得引用目标表或自造标识："
                 f"{json.dumps(declared_ids, ensure_ascii=False)}。"
+                "target（目标工作簿）不是来源，source_id 绝不能填 target 或目标文件名；"
+                "form_schema 里的 existing_value 只是原表已有内容快照，不构成证据，"
+                "引用来源必须指向输入 sources 中的材料。proposed_value 必须符合该字段"
+                "的 data_type：number → 纯数字字符串（可被小数解析，不带单位与文字）；"
+                "boolean → true/false；date → YYYY-MM-DD；不符合时改标 Inferred 或 "
+                "Missing，不要硬填。"
             )
         system_instruction = (
             f"你是文档生成助手，执行操作 {operation}：按用户提供的任务材料输出 Markdown 正文。"
