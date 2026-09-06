@@ -16,7 +16,9 @@
   为单块 final（无 delta）。
 """
 
+import json
 import time
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -40,6 +42,7 @@ from src.agent.providers.mock import (
     MOCK_MODEL_ID,
     MOCK_PROVIDER_ID,
     MockProvider,
+    build_field_draft_text,
     build_generation_markdown,
 )
 from src.api.tasks.schema.analysis import AnalysisModelOutput
@@ -861,6 +864,23 @@ def _collect_draft_stream(payload: dict) -> list:
             operation="field_draft", payload=payload, response_schema=FieldDraftModelOutput
         )
     )
+
+
+class TestFieldDraftTextFixtureParity:
+    """双端草稿文本冻结夹具（审查修复 L1）：backend build_field_draft_text 与
+    frontend buildFieldDraft 消费同一份 JSON 期望（tests/unit/fixtures/
+    field_draft_text_cases.json），模板或截断口径漂移时双侧同红。"""
+
+    FIXTURE_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "field_draft_text_cases.json"
+
+    def test_backend_implementation_matches_shared_fixture(self):
+        cases = json.loads(self.FIXTURE_PATH.read_text())[0]["cases"]
+        assert len(cases) >= 4
+        for case in cases:
+            got = build_field_draft_text(case["label"], case["source_count"], case["max_length"])
+            assert got == case["expected"], (
+                f"backend 草稿文本与共享夹具漂移：label={case['label']!r} got={got!r}"
+            )
 
 
 class TestFieldDraftStream:

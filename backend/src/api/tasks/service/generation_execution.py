@@ -284,6 +284,12 @@ class GenerationExecutionService:
         self._bus_watchers = threading.Condition(self._lock)
         self._buses: dict[str, GenerationEventBus] = {}
         self._futures: dict[str, Future] = {}
+        # 字段草稿在跑登记（AI 草稿批次审查修复 L3/M1，2026-09-06）：task_id →
+        # (field_id, request_id)。归属执行服务（进程级状态挂 app 的既有纪律，
+        # 多 app 测试实例天然隔离）而非模块级全局；占用/释放均为原子原语——
+        # 受理侧"查-占-提交"竞态由 claim 的 setdefault 语义闭合（同字段并发
+        # 第二请求按既有占用幂等返回，不再覆盖登记或错接流）。
+        self._field_drafts: dict[str, tuple[str, str]] = {}
 
     def submit(
         self,
@@ -323,6 +329,32 @@ class GenerationExecutionService:
         with self._lock:
             future = self._futures.get(task_id)
             return future is not None and not future.done()
+
+    def claim_field_draft(self, task_id: str, binding: tuple[str, str]) -> bool:
+        """原子占用该任务的草稿在跑位（setdefault 语义，AI 草稿批次审查修复 M1）。
+
+        占用成功返回 True；已有占用返回 False（调用方读 :meth:`field_draft_binding`
+        分流：同字段幂等返回既有 202 载荷、异字段 409）。必须在 submit 之前调用——
+        并发窗口内两个同字段请求只有先占到的一方提交执行，另一方拿到占用方的
+        request_id 绑定同一条流（与 submit 的幂等口径一一对应）。
+        """
+        with self._lock:
+            if task_id in self._field_drafts:
+                return False
+            self._field_drafts[task_id] = binding
+            return True
+
+    def field_draft_binding(self, task_id: str) -> tuple[str, str] | None:
+        """读取该任务的草稿在跑占用（无占用为 None；含已占用尚未 submit 的窗口）。"""
+        with self._lock:
+            return self._field_drafts.get(task_id)
+
+    def release_field_draft(self, task_id: str, binding: tuple[str, str]) -> None:
+        """按值释放草稿占用（执行段 finally 调用）：值不匹配不删——防误删后续
+        新草稿在受理段写入的占用。"""
+        with self._lock:
+            if self._field_drafts.get(task_id) == binding:
+                del self._field_drafts[task_id]
 
     def bus_for(self, task_id: str) -> GenerationEventBus | None:
         """取该任务的事件总线（供 SSE 端点订阅/重放；从未受理过返回 None）。"""

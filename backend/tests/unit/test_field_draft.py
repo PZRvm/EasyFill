@@ -48,7 +48,6 @@ from src.api.tasks.service.generation_execution import (
 )
 from src.api.tasks.service.task_service import (
     get_task_file_store,
-    reset_field_draft_running,
     reset_task_file_store,
 )
 from src.app import create_app
@@ -197,12 +196,15 @@ def _read_golden(name: str) -> bytes:
 
 @pytest.fixture(autouse=True)
 def _reset_process_state(tmp_path):
-    """每用例后清空进程级状态：auth 频控/会话缓存 + 任务文件暂存 + 草稿在跑登记。"""
+    """每用例后清空进程级状态：auth 频控/会话缓存 + 任务文件暂存。
+
+    草稿在跑登记不再需要清理：登记随 GenerationExecutionService 实例（app 级）
+    存亡，每用例的 tasks_app 各建新实例，天然隔离（审查修复 L3）。
+    """
     yield
     auth_service.reset_rate_limiter()
     auth_service.reset_auth_session_cache()
     reset_task_file_store(tmp_path / "task-files")
-    reset_field_draft_running()
 
 
 @pytest.fixture
@@ -576,6 +578,49 @@ class TestFieldDraftAcceptance:
 
 
 # ============================================================================
+# 场景 3b：草稿长度截断（审查修复 L4：真实模型超字段上限时服务端确定性截断）
+# ============================================================================
+
+
+class TestFieldDraftMaxLengthTruncation:
+    def test_over_length_model_draft_truncated_to_field_max_length(
+        self, client, token, tasks_app, monkeypatch
+    ):
+        """模型面输出超字段 max_length → 信封组装处截断（与 Mock 口径一致）；
+        未声明 max_length 时维持 2000 全局上限不截。"""
+
+        def _long_stream(self, *, operation, payload, response_schema):
+            yield StreamFinal(
+                result=response_schema.model_validate(
+                    {"draft_text": "这是一段远超字段上限的超长模型草稿文本" * 3}
+                )
+            )
+
+        monkeypatch.setattr(MockProvider, "structured_generate_stream", _long_stream)
+        task_id = _prepared_analyzed_task(client, token)
+
+        first = _field_draft(
+            client,
+            token,
+            task_id,
+            field_id="field_name",
+            request_value={"field_id": "field_name", "max_length": 10},
+        )
+        assert first.status_code == 202, first.get_json()
+        frames = _collect_until_terminal(_open_stream(tasks_app, token, task_id))
+        assert frames[-1]["event"] == "done"
+        result = frames[-1]["data"]["result"]
+        assert len(result["draft_text"]) == 10
+        assert result["draft_text"] == ("这是一段远超字段上限的超长模型草稿文本" * 3)[:10]
+
+        second = _field_draft(client, token, task_id, field_id="field_name")
+        assert second.status_code == 202, second.get_json()
+        frames2 = _collect_until_terminal(_open_stream(tasks_app, token, task_id))
+        result2 = frames2[-1]["data"]["result"]
+        assert result2["draft_text"] == "这是一段远超字段上限的超长模型草稿文本" * 3
+
+
+# ============================================================================
 # 场景 3：并发仲裁（同字段幂等 / 异字段 409）
 # ============================================================================
 
@@ -627,6 +672,33 @@ class TestFieldDraftArbitration:
         terminal = _wait_draft_terminal(tasks_app, task_id)
         assert terminal.event == "done"
         assert _task_status(client, token, task_id)["status"] == "analyzed"
+
+    def test_claim_race_closed_by_atomic_claim(self, client, token, tasks_app):
+        """并发窗口闭合（审查修复 M1）：预置占用模拟"先到者已 claim、尚未 submit"
+        的窗口——同字段第二请求按既有占用幂等返回**占用方**的 request_id（不错接
+        流、不覆盖登记），异字段 409；释放占用后可正常受理（无永久占位）。
+        """
+        task_id = _prepared_analyzed_task(client, token)
+        execution = tasks_app.extensions[GENERATION_EXECUTION_EXTENSION_KEY]
+        preclaimed = ("field_name", "req-preclaimed-race-window")
+        assert execution.claim_field_draft(task_id, preclaimed) is True
+
+        # 同字段：幂等返回占用方的同一 202 载荷（绑定占用方流）
+        same = _field_draft(client, token, task_id, field_id="field_name")
+        assert same.status_code == 202, same.get_json()
+        assert same.get_json()["data"]["request_id"] == "req-preclaimed-race-window"
+
+        # 异字段：409（仲裁 reason 保留）
+        other = _field_draft(client, token, task_id, field_id="field_phone")
+        assert other.status_code == 409
+        assert _error_of(other)["details"]["reason"] == "field_draft_in_progress"
+
+        # 释放占用后正常受理：无永久占位残留
+        execution.release_field_draft(task_id, preclaimed)
+        normal = _field_draft(client, token, task_id, field_id="field_name")
+        assert normal.status_code == 202, normal.get_json()
+        assert normal.get_json()["data"]["request_id"] != "req-preclaimed-race-window"
+        assert _wait_draft_terminal(tasks_app, task_id).event == "done"
 
     def test_retrigger_after_completion_accepted(self, client, token, tasks_app):
         """完成后重复触发：可再次受理（无状态残留），总线整体替换为新流。"""

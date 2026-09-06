@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   TASK_PROMPT_MAX_LENGTH,
@@ -11,6 +13,7 @@ import {
 import type { FillTaskState, TaskFile } from '@shared/contracts/task'
 import { MOCK_GENERATION_PROMPT, MOCK_TIME, mockMarkdownArtifact } from '../mocks/mock-fixtures'
 import {
+  buildFieldDraft,
   GENERATION_MARKDOWN_MAX_LENGTH,
   analysisFailureForScenario,
   applyFileCollectionChanged,
@@ -356,5 +359,39 @@ describe('生成提示词与 markdown 产物夹具（mock-fixtures）', () => {
     // 引擎的产物文件名与夹具口径一致（版本号 + .md 后缀）。
     expect(generationArtifactFileName(1)).toBe('生成结果-v1.md')
     expect(generationArtifactFileName(2).endsWith('.md')).toBe(true)
+  })
+})
+
+// 双端草稿文本冻结夹具（AI 草稿批次审查修复 L1）：与 backend
+// build_field_draft_text 消费同一份 JSON 期望（backend/tests/fixtures/
+// field_draft_text_cases.json），模板或截断口径漂移时双侧同红。
+describe('buildFieldDraft 双端夹具一致性', () => {
+  const fixturePath = join(
+    import.meta.dirname,
+    '../../../../backend/tests/fixtures/field_draft_text_cases.json'
+  )
+
+  it('与 backend 共享夹具逐例一致（标签/份数/截断）', () => {
+    const cases = (
+      JSON.parse(readFileSync(fixturePath, 'utf8')) as Array<{ cases: Array<{
+        label: string
+        source_count: number
+        max_length: number | null
+        expected: string
+      }> }>
+    )[0]!.cases
+    expect(cases.length).toBeGreaterThanOrEqual(4)
+    for (const fixtureCase of cases) {
+      const sources = Array.from({ length: fixtureCase.source_count }, (_, index) => ({
+        id: `s-${index}`,
+        fileName: `来源${index}.txt`
+      })) as TaskFile[]
+      const got = buildFieldDraft(sources, {
+        id: 'field-fixture',
+        label: fixtureCase.label,
+        maxLength: fixtureCase.max_length ?? undefined
+      })
+      expect(got, `label=${fixtureCase.label}`).toBe(fixtureCase.expected)
+    }
   })
 })

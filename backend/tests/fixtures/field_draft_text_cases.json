@@ -1,0 +1,31 @@
+[
+  {
+    "comment": "双端草稿文本冻结夹具（AI 草稿批次审查修复 L1）：backend mock.py build_field_draft_text 与 frontend analysis-mock-engine.ts buildFieldDraft 共用同一份期望输出，两侧实现各自消费本文件做参数化断言——模板或截断口径漂移时双侧同红。",
+    "cases": [
+      {
+        "label": "个人简介（≤300字）",
+        "source_count": 5,
+        "max_length": null,
+        "expected": "依据5份来源材料整理的「个人简介（≤300字）」草稿（Mock 演示草稿，非真实模型归纳，请人工核对修改后保存）。"
+      },
+      {
+        "label": "证件号码*（18位）",
+        "source_count": 1,
+        "max_length": 18,
+        "expected": "依据1份来源材料整理的「证件号码*（"
+      },
+      {
+        "label": "选手组队形式",
+        "source_count": 3,
+        "max_length": 200,
+        "expected": "依据3份来源材料整理的「选手组队形式」草稿（Mock 演示草稿，非真实模型归纳，请人工核对修改后保存）。"
+      },
+      {
+        "label": "极短上限截断后非空兜底",
+        "source_count": 2,
+        "max_length": 1,
+        "expected": "依"
+      }
+    ]
+  }
+]

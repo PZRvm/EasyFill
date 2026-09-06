@@ -703,21 +703,13 @@ class FieldDraftContext:
     uploads: tuple[tuple[str, str, bytes], ...]
 
 
-# 进程级草稿在跑登记（并发仲裁的事实源）：task_id → (field_id, request_id)。
-# 为什么不读总线 meta：meta 载荷是冻结契约 GenerationStreamMeta（extra=forbid，
-# 无 field_id 键），计划契约点 B 明确"fieldId↔流的绑定来自 202 载荷与推送包装，
-# 不扩 meta"——在跑草稿的字段绑定只能在执行服务之外以进程级登记承载（与
-# _task_file_store 同模式的进程级状态；generation_execution 属冻结禁改文件）。
-# 生命周期：受理段 submit 前登记，执行段 finally 摘除（按 task_id + 值比对，
-# 防误删后续新草稿的登记）。
-_field_draft_running: dict[str, tuple[str, str]] = {}
-_field_draft_running_lock = threading.Lock()
-
-
-def reset_field_draft_running() -> None:
-    """清空草稿在跑登记（仅供测试隔离使用）。"""
-    with _field_draft_running_lock:
-        _field_draft_running.clear()
+# 草稿在跑登记说明（AI 草稿批次审查修复 L3，2026-09-06）：并发仲裁的事实源
+# 是 GenerationExecutionService 的 _field_drafts（task_id → (field_id, request_id)，
+# 原子 claim/release 原语）。为什么不读总线 meta：meta 载荷是冻结契约
+# GenerationStreamMeta（extra=forbid，无 field_id 键），计划契约点 B 明确
+# "fieldId↔流的绑定来自 202 载荷与推送包装，不扩 meta"——字段绑定只能以
+# 执行服务侧登记承载；归属 app 级实例（多 app 测试天然隔离，取代旧模块级
+# 全局 + reset 钩子）。
 
 
 # 总载荷护栏丢弃图片时的诚实标注行（与 generate_output / analyze_direct_context
@@ -1545,16 +1537,13 @@ class TaskService:
                 "（由 router 从 app.extensions 注入）"
             )
 
-        # 并发仲裁（计划 §10 首条风险控制）：在跑执行按登记字段分流。守卫链已
-        # 保证 form_fill + analyzed——该任务上唯一可能的在跑执行是另一场草稿
-        # （分析/生成在跑时状态必然不是 analyzed）；登记缺失属防御分支（理论
-        # 不可达），无法识别绑定流时如实拒绝，绝不错接流
-        if self._execution.is_running(task_id):
-            with _field_draft_running_lock:
-                running = _field_draft_running.get(task_id)
-            if running is not None and running[0] == request.field_id:
-                # 同字段幂等：返回在跑草稿的同一 202 载荷（同 request_id），不
-                # 派生新执行、不替换总线
+        # 并发仲裁·快路径（AI 草稿批次审查修复 M1）：已有占用按字段分流——
+        # 同字段幂等返回同一 202 载荷（同 request_id，不派生新执行），异字段
+        # 409。守卫链已保证 analyzed，占用只可能来自另一场草稿；快路径非原子，
+        # 只为把幂等/409 提前到材料校验前，并发窗口的最终裁决在下方原子 claim。
+        running = self._execution.field_draft_binding(task_id)
+        if running is not None:
+            if running[0] == request.field_id:
                 return _field_draft_accepted_payload(task, running[0], running[1])
             raise EasyFillError(
                 CODE_TASK_INVALID_STATE,
@@ -1597,16 +1586,33 @@ class TaskService:
             "provider": {"provider_id": task.provider_id, "model_id": task.model_id},
             "replayed": False,
         }
-        # 在跑登记先于 submit：并发请求在 is_running 变真时必能读到字段绑定，
-        # 不存在"在跑但不可仲裁"的窗口（submit 幂等分支不执行新段，登记错位
-        # 反而会让仲裁读到旧值——先登记后提交保证读到的必是本场草稿）
-        with _field_draft_running_lock:
-            _field_draft_running[task.id] = (request.field_id, request_id)
-        self._execution.submit(
-            task_id=task.id,
-            meta_payload=meta_payload,
-            segment=lambda bus: self._execute_field_draft_segment(bus, context=context),
-        )
+        # 原子占用（AI 草稿批次审查修复 M1）：claim 的 setdefault 语义闭合
+        # "校验通过→提交"窗口内的同字段并发——先占到的一方提交执行，另一方
+        # 按既有占用幂等返回同一 202（绑定同一条流），不再覆盖登记或错接流；
+        # 异字段占用 409。submit 自身异常回滚占用，防留下永久占位。
+        if not self._execution.claim_field_draft(task.id, (request.field_id, request_id)):
+            running = self._execution.field_draft_binding(task.id)
+            if running is not None and running[0] == request.field_id:
+                return _field_draft_accepted_payload(task, running[0], running[1])
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                FIELD_DRAFT_IN_PROGRESS_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "reason": "field_draft_in_progress",
+                    "field_id": request.field_id,
+                },
+            )
+        try:
+            self._execution.submit(
+                task_id=task.id,
+                meta_payload=meta_payload,
+                segment=lambda bus: self._execute_field_draft_segment(bus, context=context),
+            )
+        except BaseException:
+            self._execution.release_field_draft(task.id, (request.field_id, request_id))
+            raise
         return _field_draft_accepted_payload(task, request.field_id, request_id)
 
     def _find_field_decision(self, task: RemoteTask, field_id: str) -> AnalysisFieldDecision:
@@ -1681,12 +1687,9 @@ class TaskService:
             # 过境暂存清理（幂等）+ 在跑登记摘除：执行结束即弃，任务状态零触碰；
             # 登记按值比对摘除，防止误删后续新草稿在受理段写入的登记
             self._file_store.remove(context.task_id)
-            with _field_draft_running_lock:
-                if _field_draft_running.get(context.task_id) == (
-                    context.field_id,
-                    context.request_id,
-                ):
-                    del _field_draft_running[context.task_id]
+            self._execution.release_field_draft(
+                context.task_id, (context.field_id, context.request_id)
+            )
 
     def _build_field_draft_payload(
         self, context: FieldDraftContext, adapted: Sequence[AdaptedFile]
@@ -1826,11 +1829,18 @@ class TaskService:
                 retryable=False,
                 details={"reason": "stream_final_missing", "field_id": context.field_id},
             )
-        # 信封服务端组装（模型面输出不含 ID）：task_id/field_id 恒取执行上下文
+        # 信封服务端组装（模型面输出不含 ID）：task_id/field_id 恒取执行上下文。
+        # 字段级 max_length 在此确定性截断（AI 草稿批次审查修复 L4）：真实模型
+        # 对提示词里的长度约束只有自觉、可能超限，截断让 real 与 Mock 口径一致
+        # （Mock 构建侧已截断），也避免超限草稿进入人工输入框；max_length ≥ 1
+        # 保证截断后非空。
+        draft_text = model_final.draft_text
+        if context.max_length is not None and len(draft_text) > context.max_length:
+            draft_text = draft_text[: context.max_length]
         return FieldDraftResultData(
             task_id=context.task_id,
             field_id=context.field_id,
-            draft_text=model_final.draft_text,
+            draft_text=draft_text,
         )
 
     def _resolve_field_draft_provider(self, context: FieldDraftContext) -> LLMProvider:
