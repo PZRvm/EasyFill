@@ -443,6 +443,41 @@ describe('EasyFillService 场景注入（与 mock 时代等价）', () => {
     expect(recovered).toMatchObject({ status: 'draft' })
     expect(recovered.sourceFiles?.every((file) => file.status === 'ready')).toBe(true)
   })
+
+  it('write_failure：确认抛 EXCEL_WRITE_FAILED（spec §4.13 收敛码），failed 态持久且重启后 retryable 还原', async () => {
+    // 错误码收敛【阶段 7 步骤 6】：mock write_failure 场景的旧自造码已退役，场景
+    // 语义（failed 态、文案、可重试）零漂移，仅码字符串对齐 spec 清单。
+    const ws = await setup({ scenario: 'write_failure' })
+    const taskId = await driveToReview(ws.service)
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+
+    const error = await tryCallAsync(() => ws.service.confirmTask(taskId))
+    expectError(error)
+    expect(error).toMatchObject({
+      code: 'EXCEL_WRITE_FAILED',
+      message: 'Mock 写入失败，原始目标文件未被修改',
+      retryable: true
+    })
+    // failed 态与错误一起落库，无输出产物行（演示链路失败零产物语义不变；
+    // original_excel 原件行在 prepare 已登记，不计入输出产物口径）
+    expect(ws.service.getTask(taskId)).toMatchObject({
+      status: 'failed',
+      error: { code: 'EXCEL_WRITE_FAILED', retryable: true }
+    })
+    expect(
+      ws.service
+        .getTask(taskId)
+        .artifacts?.filter((artifact) => artifact.artifactType === 'output_excel')
+    ).toHaveLength(0)
+
+    // 重启读回：retryable 按收敛后的码还原（RETRYABLE_ERROR_CODES 表同批更新）
+    ws.service.close()
+    const restarted = ws.reopen()
+    expect(restarted.getTask(taskId)).toMatchObject({
+      status: 'failed',
+      error: { code: 'EXCEL_WRITE_FAILED', retryable: true }
+    })
+  })
 })
 
 describe('EasyFillService 全链路与状态机', () => {

@@ -41,7 +41,8 @@ import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from 
 import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
 import { createTaskApi, mapAnalysisResult, mapRemoteTaskError } from '../apis/task-api'
-import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
+import type { ResumeFieldSubmission } from '../apis/task-api'
+import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase, toStoredTime } from '../database'
 import { getOrCreateInstallId } from '../database/repositories/app-meta-repository'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
@@ -108,6 +109,11 @@ import type { LibraryFileStore } from './library-file-store'
 // form-schema 模块【阶段 6 步骤 3】（只读复用）：目标 Excel 真实读取与 Form Schema
 // 构建。别名导入避免与 mock 引擎的同名夹具构造（buildFormSchema(taskId, name, version)）混淆。
 import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form-schema'
+// excel-writer 写入器【阶段 7 步骤 2 交付，本层只消费不修改】：real 确认链路的
+// 白名单写入与输出命名纯函数（OUT-001/OUT-002 的执行方在写入器，编排时序在服务层）。
+import { writeFilledWorkbook } from './excel-writer/write-filled-workbook'
+import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
+import { buildFilledOutputFileName } from './excel-writer/output-naming'
 import {
   GenerationStreamSessions,
   type GenerationStreamListener,
@@ -225,6 +231,34 @@ const LIBRARY_SOURCE_LINKED_EVENT = 'library_source_linked'
 /** 物理副本缺失的文件级错误码（组装态装饰写入，不升级为任务级错误）。 */
 const FILE_MISSING_ERROR_CODE = 'FILE_MISSING'
 
+/**
+ * 契约活动动作枚举【阶段 7 步骤 6】：taskActivitySchema 的 action 四值字面量。
+ * user_action 表允许更宽的审计动作（如 overwrite_confirmed，DDL 无 CHECK 约束），
+ * 但 fillTaskStateSchema 在 IPC 出口校验 activities——契约外动作行必须从组装态
+ * 过滤掉（审计事实保留在 user_action 表内，按任务查询仍可见）。
+ */
+const CONTRACT_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
+  'review_saved',
+  'review_reopened',
+  'result_generated',
+  'exported'
+])
+
+/**
+ * 覆盖确认审计行的 user_action 直写语句【阶段 7 步骤 6】：
+ * 列清单与 task-record-repository 的 USER_ACTION_COLUMN_WHITELIST 逐列一致（白名单
+ * 即实际写入列），仅由服务层组装 action/detail_json 形态——既有仓储方法
+ * appendTaskActivity 固定收窄为契约活动（action 四值枚举 + detail_json 仅 summary），
+ * 无法承载 overwrite_confirmed/{fields} 审计形态；新增仓储方法待主会话裁决前，
+ * 按步骤 6 约定在服务层以同一白名单模式直写（值全部参数化绑定）。
+ */
+const INSERT_OVERWRITE_CONFIRM_ACTION_SQL = `INSERT INTO user_action (
+  id, task_id, analysis_version_id, field_id, action, detail_json, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)`
+
+/** 覆盖确认审计登记失败降级的 task_event 类型（审计尽力而为，不阻断已完成的确认）。 */
+const OVERWRITE_AUDIT_FAILED_EVENT = 'overwrite_confirm_audit_failed'
+
 /** 产物正文读取上限（1MiB = 1_048_576 字节）：超出截断并置 truncated=true
  *  （契约 taskArtifactContentSchema）。system.ts 的 COPY_TEXT_MAX_LENGTH 与本上限
  *  数值对齐（字符数 ≥ 字节数口径），保证读到的正文总能走 system.copyText 复制。 */
@@ -251,6 +285,11 @@ function isNodeErrorWithCode(error: unknown, code: string): boolean {
     'code' in error &&
     (error as { code?: unknown }).code === code
   )
+}
+
+/** 缓冲区 SHA-256（产物事实指纹；与 writeTaskTextFile 的文本哈希同构造）。 */
+function sha256Bytes(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 function nowIso(): string {
@@ -505,6 +544,15 @@ function repairStateFidelity(state: FillTaskState): FillTaskState {
   }
   if (legacy.status === 'checking_context') {
     state.status = 'draft'
+  }
+  // 契约外 user_action 审计行（如 overwrite_confirmed）不进入组装态 activities：
+  // taskActivitySchema 的 action 是四值枚举，IPC 出口的 fillTaskStateSchema 校验会
+  // 拒绝整份状态（阶段 7 步骤 6）。审计事实仍完整保留在 user_action 表——
+  // 服务层直写、服务层读回过滤，两侧动作集合以 CONTRACT_ACTIVITY_ACTIONS 对齐。
+  if (state.activities) {
+    state.activities = state.activities.filter((activity) =>
+      CONTRACT_ACTIVITY_ACTIONS.has(activity.action)
+    )
   }
   return state
 }
@@ -1448,13 +1496,12 @@ export class EasyFillService {
         }
       })
       await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
-      const nextState: FillTaskState = {
-        ...prepared,
-        progress: 24,
-        steps: stepsAt('prepare-files', 'completed'),
-        updatedAt: now
-      }
-      this.saveTaskState(nextState)
+      // 登记原件产物【阶段 7 步骤 6，mock 对等补齐】：real 填表链路此前缺 original_excel
+      // 产物行（mock prepare 既有登记）——确认写入的字节来源（findOriginalPathRef 按
+      // 当前活动版本定位）与结果页产物列表均依赖该行；同版本重复 prepare 幂等跳过
+      // （registerOriginalArtifact 内置 alreadyRegistered 门禁）。
+      const { state, fact } = await this.registerOriginalArtifact(prepared, now)
+      this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
       return this.loadTaskState(taskId)
     } catch (error) {
       // 失败落库口径与生成路径共用：错误映射 + 元凶文件标记（prepare 侧无点名时
@@ -1788,21 +1835,18 @@ export class EasyFillService {
     if (blocked) {
       throw taskError('TASK_REVIEW_BLOCKED', `“${blocked.label}”尚未完成，不能生成结果`, false)
     }
-    // 阶段 6 诚实过渡【real 模式填表确认】：Excel 写入在阶段 7 接入——本确认不
-    // 执行写入、不伪造成功，也不静默无反应：抛不可重试的信息型错误码由审核页
-    // 呈现为过渡提示。本地 final_value 冻结已由 submitReview 落库（field_decision
-    // 五表），任务停留在 awaiting_confirmation（可返回风险页继续修改或等待阶段 7）；
-    // mock 模式既有写入演示链路不受影响（下方原路径）。
+    // real 模式真实写入链路【阶段 7 步骤 6，替代阶段 6 的过渡拦断】：门禁复核通过后
+    // 进入 写入 → resume 上送 → 产物登记 → completed 的同步序列；写入与提交失败
+    // 均停留 awaiting_confirmation（用户输入与已写输出保留、可重试），不伪造成功。
+    // mock 模式既有写入演示链路不受影响（下方原路径，错误码已收敛至 spec §4.13）。
     if (this.isRealBackend) {
-      throw taskError(
-        'WRITE_PENDING_PHASE7',
-        'Excel 写入将在阶段 7 接入：审核结果已在本地冻结，任务保留在最终审核状态',
-        false
-      )
+      return this.confirmRemoteFillTask(current)
     }
     const now = nowIso()
     if (this.scenario === 'write_failure') {
-      const error = taskError('TASK_WRITE_FAILED', 'Mock 写入失败，原始目标文件未被修改', true)
+      // 错误码收敛【阶段 7 步骤 6】：场景语义、文案与 retryable 不变，仅码字符串
+      // 对齐 spec §4.13 的 EXCEL_WRITE_FAILED（旧自造码退役）。
+      const error = taskError('EXCEL_WRITE_FAILED', 'Mock 写入失败，原始目标文件未被修改', true)
       this.saveTaskState({ ...current, status: 'failed', error, updatedAt: now })
       throw error
     }
@@ -1818,15 +1862,16 @@ export class EasyFillService {
     const outputFileName = resultBaseName.replace(/\.xlsx$/i, `_已填写${suffix}.xlsx`)
     const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
 
-    // 输出 xlsx 占位：复制当前版本原件字节（真实 Excel 写入属阶段 5）。
-    // 优先取原件产物的存储引用，无产物行时按目标文件行回查副本位置。
+    // 输出 xlsx 占位：复制当前版本原件字节（mock 演示链路保持占位形态；real 模式的
+    // 真实写入已由上方 confirmRemoteFillTask 接线）。优先取原件产物的存储引用，无产物
+    // 行时按目标文件行回查副本位置。
     const originalRef =
       this.findOriginalPathRef(taskId) ??
       (current.targetFile
         ? (getTaskFilePathRef(this.db, taskId, current.targetFile.id) ?? null)
         : null)
     if (!originalRef) {
-      throw taskError('TASK_WRITE_FAILED', '找不到可用的原件副本，无法生成结果', true)
+      throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果', true)
     }
     const outputCopy = await this.store.copyIntoTask(
       taskId,
@@ -1896,6 +1941,323 @@ export class EasyFillService {
     return this.loadTaskState(taskId)
   }
 
+  // ===== 内部：real 模式填表确认真实写入链路【阶段 7 步骤 6】 =====
+  //
+  // 时序（单次 confirm IPC 内同步完成，无中间态落库——落库 filling 会引入崩溃后
+  // "填写中"卡死的恢复洞，filling 枚举保留给未来异步写入）：
+  // 1. 门禁复核已由 confirmTask 入口完成（必填/Conflict 阻断）；
+  // 2. findOriginalPathRef 定位当前活动版本原件副本并读字节（原件不可变，OUT-002）；
+  // 3. 按 Form Schema 白名单组装字段终值清单（空值/keep_empty 交写入器跳过）；
+  // 4. writeFilledWorkbook 在内存产出新字节 → 确定性路径幂等落盘；
+  // 5. resumeTask 上送服务端收口（analyzed → completed，幂等/append 由服务端保证）；
+  // 6. 成功后一次性保存：产物两行（output_excel + report）+ 覆盖确认 user_action
+  //    留痕 + completed/progress 100。
+  // 失败语义（任何一步失败都不保存任务状态、不伪造 completed）：
+  // - 写入器/原件读取失败 → EXCEL_WRITE_FAILED（retryable，停留 awaiting_confirmation）；
+  // - 白名单违规 → WRITE_RANGE_FORBIDDEN（retryable=false，文案提示检查目标表）；
+  // - resume 失败 → 同停留态，已写输出文件保留，错误信息说明可重试；
+  //   同版本重试复用确定性路径与已写文件（白名单目标格等价即跳过重写）。
+
+  private async confirmRemoteFillTask(current: FillTaskState): Promise<FillTaskState> {
+    const taskId = current.taskId
+    const remoteTaskId = getTaskById(this.db, taskId).remoteTaskId
+    if (!remoteTaskId) {
+      throw taskError(
+        'TASK_STATE_MISMATCH',
+        '任务尚未在真实后端登记，请重新准备文件后再确认',
+        false
+      )
+    }
+    // 原件副本：输出字节的唯一来源（当前活动版本的 original_excel 产物行）。
+    const originalRef = this.findOriginalPathRef(taskId)
+    if (!originalRef) {
+      throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果，请重试', true)
+    }
+    let originalBuffer: Buffer
+    try {
+      originalBuffer = await readFile(this.store.resolve(originalRef))
+    } catch {
+      // 副本物理缺失/读取失败：文件级写入失败（retryable），不暴露底层路径细节。
+      throw taskError('EXCEL_WRITE_FAILED', '原件副本读取失败，无法生成结果，请重试', true)
+    }
+
+    // 字段终值清单：Form Schema 的 (sheet, targetRange) 即白名单本体，决策只提供
+    // 终值与留痕事实；决策字段缺失对应 Schema 位置属白名单不变量破坏，拒绝整次。
+    const writeFields = this.assembleFilledFields(current)
+
+    // 确定性输出路径：tasks/<taskId>/outputs/filled_v<analysisVersion>_<outputVersion>.xlsx。
+    // outputVersion = 既有 output_excel 产物行数 + 1——失败重试不递增（无产物行），
+    // 重开再确认自然递增（vN+1），同版本重试恒命中同一路径。
+    const analysisVersion = current.analysisVersion ?? 1
+    const outputVersion =
+      listTaskArtifacts(this.db, taskId).filter(
+        (artifact) => artifact.artifactType === 'output_excel'
+      ).length + 1
+    const resultBaseName =
+      current.originalFileName ?? current.targetFile?.fileName ?? '任务结果.xlsx'
+    const outputFileName = buildFilledOutputFileName(resultBaseName, outputVersion)
+    const outputPathRef = posix.join(
+      'tasks',
+      taskId,
+      'outputs',
+      `filled_v${analysisVersion}_${outputVersion}.xlsx`
+    )
+
+    // 写入器纯内存产出（两阶段复核：任一字段失败零写入副作用）→ 幂等落盘。
+    const resultBuffer = await writeFilledWorkbook({ originalBuffer, fields: writeFields })
+    const outputFact = await this.materializeFilledOutput(outputPathRef, resultBuffer, writeFields)
+
+    // resume 上送：服务端复核字段集合后收口 completed；失败停留 awaiting_confirmation
+    // （已写输出保留），传输类失败统一改写为"可重试"口径的错误信息。
+    try {
+      await createTaskApi({ client: this.backendClient() }).resumeTask(remoteTaskId, {
+        analysisVersion,
+        fields: this.buildResumeFields(current.decisions),
+        output: { fileName: outputFileName, contentHash: outputFact.contentHash }
+      })
+    } catch (error) {
+      const mapped = mapRemoteTaskError(error)
+      if (mapped.retryable || mapped.code.startsWith('BACKEND_')) {
+        throw taskError(
+          mapped.code,
+          `Excel 已生成，提交服务端确认失败（${mapped.message}），可重试`,
+          true
+        )
+      }
+      // 服务端守卫拒绝（状态/版本/字段集合不一致）：服务端 message 已带可读原因，
+      // 直传呈现并停留审核态（task-api 注释区登记的直传口径）。
+      throw mapped
+    }
+
+    // 服务端已收口：本地一次性落 completed（此前任何失败都不产生产物行）。
+    const now = nowIso()
+    const suffix = outputVersion === 1 ? '' : `_v${outputVersion}`
+    const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
+    // 校验问题清单如实为空：确定性校验器属阶段 8（计划 §2.2 明确不做），
+    // 本阶段 report 沿用 deriveFillReport 既有口径、issues 不虚构。
+    const issues: FillTaskState['validationIssues'] = []
+    const report = deriveFillReport(taskId, current.decisions, issues)
+    const reportCopy = await this.writeTaskTextFile(
+      taskId,
+      JSON.stringify(report, null, 2),
+      '.json'
+    )
+    const outputDto = {
+      artifactId: `${taskId}-artifact-${outputVersion}`,
+      artifactType: 'output_excel' as const,
+      version: outputVersion,
+      fileName: outputFileName,
+      createdAt: now
+    }
+    const reportDto = {
+      artifactId: `${taskId}-report-${outputVersion}`,
+      artifactType: 'report' as const,
+      version: outputVersion,
+      fileName: reportFileName,
+      createdAt: now
+    }
+    let next: FillTaskState = {
+      ...current,
+      status: 'completed',
+      progress: 100,
+      steps: completedAnalysisSteps(),
+      validationIssues: issues,
+      artifacts: [...(current.artifacts ?? []), outputDto, reportDto],
+      updatedAt: now
+    }
+    delete next.error
+    next = appendActivity(
+      next,
+      'result_generated',
+      `已生成结果文件 v${outputVersion}`,
+      undefined,
+      now
+    )
+    this.saveTaskState(next, new Map(), {
+      artifactFacts: [
+        {
+          artifactId: outputDto.artifactId,
+          pathRef: outputFact.pathRef,
+          artifactType: 'output_excel',
+          contentHash: outputFact.contentHash
+        },
+        {
+          artifactId: reportDto.artifactId,
+          pathRef: reportCopy.pathRef,
+          artifactType: 'report',
+          contentHash: reportCopy.contentHash
+        }
+      ]
+    })
+    // 覆盖确认留痕：completed 已落库后尽力登记（失败降级 task_event，不阻断确认）。
+    this.recordOverwriteConfirmation(current, now)
+    return this.loadTaskState(taskId)
+  }
+
+  /**
+   * 组装写入器字段清单：决策终值 + Form Schema 白名单位置/类型/标签。
+   * 决策字段在 Form Schema 中无对应位置（或位置缺失）时按白名单违规拒绝整次
+   * （OUT-001：未知 field_id 不猜测位置、不部分写入）。
+   */
+  private assembleFilledFields(current: FillTaskState): FilledFieldWrite[] {
+    const schemaFields = current.formSchema?.fields ?? []
+    return current.decisions.map((decision) => {
+      const schemaField = schemaFields.find((field) => field.id === decision.fieldId)
+      if (!schemaField || !schemaField.sheet || !schemaField.targetRange) {
+        throw taskError(
+          'WRITE_RANGE_FORBIDDEN',
+          `字段“${decision.label}”不在目标表白名单内，已取消本次全部写入，请检查目标表`,
+          false
+        )
+      }
+      return {
+        fieldId: decision.fieldId,
+        label: schemaField.label,
+        sheet: schemaField.sheet,
+        targetRange: schemaField.targetRange,
+        dataType: schemaField.dataType,
+        // 空值/keep_empty 交由写入器跳过（finalValue 缺省归一为 null）
+        finalValue: decision.finalValue ?? null
+      }
+    })
+  }
+
+  /**
+   * resume 上送字段组装：与该版本 analyzed 检查点决策集合一致的最小字段集
+   * （field_id/action/final_value?/user_modified）。action 由冻结事实回推：
+   * 无终值 → keep_empty；人工改过 → manual_input；Conflict 已选备选 →
+   * select_candidate；其余 → accept。空串终值归一为 keep_empty（不发空字符串）。
+   */
+  private buildResumeFields(decisions: readonly FieldDecision[]): ResumeFieldSubmission[] {
+    return decisions.map((decision) => {
+      const finalValue = decision.finalValue?.trim() ? decision.finalValue : undefined
+      if (finalValue === undefined) {
+        return {
+          fieldId: decision.fieldId,
+          action: 'keep_empty',
+          userModified: decision.userModified
+        }
+      }
+      if (decision.userModified) {
+        return {
+          fieldId: decision.fieldId,
+          action: 'manual_input',
+          finalValue,
+          userModified: true
+        }
+      }
+      const selected =
+        decision.selectedAlternativeIndex ?? decision.selectedCandidateIndex ?? undefined
+      if (decision.status === 'Conflict' && selected !== undefined) {
+        return {
+          fieldId: decision.fieldId,
+          action: 'select_candidate',
+          finalValue,
+          userModified: false
+        }
+      }
+      return { fieldId: decision.fieldId, action: 'accept', finalValue, userModified: false }
+    })
+  }
+
+  /**
+   * 输出文件幂等落盘：确定性路径已存在且与本次将写结果在白名单目标格上等价 →
+   * 跳过重写复用既有字节（同版本重试，resume 是唯一失败点时的优化路径）；
+   * 其余情形（首写/决策已变化/既有文件不可读）覆盖写入新字节。
+   * 说明：exceljs 产出字节含 zip 时间戳、跨运行不确定，无法按字节 Hash 直接比对，
+   * 故按"写入语义面"（白名单左上格值）判定等价——两侧同为写入器产物、经同一
+   * readWorkbook 归一化，keep_empty 字段两侧均保持原件值，可检测"上次写过、本次
+   * 改为保持为空"的陈旧值形态。
+   */
+  private async materializeFilledOutput(
+    outputPathRef: string,
+    resultBuffer: Buffer,
+    fields: readonly FilledFieldWrite[]
+  ): Promise<{ pathRef: string; contentHash: string }> {
+    const absolute = this.store.resolve(outputPathRef)
+    const existing = await readFile(absolute).catch(() => null)
+    if (
+      existing !== null &&
+      (await this.filledOutputAlreadyMaterialized(existing, resultBuffer, fields))
+    ) {
+      return { pathRef: outputPathRef, contentHash: sha256Bytes(existing) }
+    }
+    await mkdir(dirname(absolute), { recursive: true })
+    await writeFile(absolute, resultBuffer)
+    return { pathRef: outputPathRef, contentHash: sha256Bytes(resultBuffer) }
+  }
+
+  /** 白名单目标格等价判定（复用判定专用，见 materializeFilledOutput 注释）。 */
+  private async filledOutputAlreadyMaterialized(
+    existing: Buffer,
+    result: Buffer,
+    fields: readonly FilledFieldWrite[]
+  ): Promise<boolean> {
+    try {
+      const existingBook = await readWorkbook(existing, 'pending-output')
+      const resultBook = await readWorkbook(result, 'pending-result')
+      return fields.every((field) => {
+        // 写入只发生在 targetRange 左上格：比较面与写入面严格一致
+        const address = field.targetRange.split(':')[0]!.toUpperCase()
+        const valueOf = (book: typeof existingBook): string => {
+          const sheet = book.sheets.find((item) => item.name === field.sheet)
+          return sheet?.cells.find((cell) => cell.address === address)?.value ?? ''
+        }
+        return valueOf(existingBook) === valueOf(resultBook)
+      })
+    } catch {
+      // 既有输出不可读（损坏/被占用）：按未物化处理，覆盖重写（安全默认）
+      return false
+    }
+  }
+
+  /**
+   * 覆盖确认留痕【FRM-005】：确认成功时若存在"已有值被覆盖"字段（existingValue
+   * 非空且 ≠ finalValue 且 finalValue 非空），按 user_action 白名单直写一行
+   * action=overwrite_confirmed、detail_json={fields:[fieldId...]} 的审计行
+   * （见 INSERT_OVERWRITE_CONFIRM_ACTION_SQL 注释：既有仓储方法无法承载该形态，
+   * 服务层组装、待主会话裁决是否下沉为仓储方法）。id 用 UUID 避开契约活动的
+   * "-activity-N" 序号空间（读回过滤后序号推算不漂移）。
+   */
+  private recordOverwriteConfirmation(state: FillTaskState, now: string): void {
+    const schemaFields = state.formSchema?.fields ?? []
+    const overwritten = state.decisions.filter((decision) => {
+      const schemaField = schemaFields.find((field) => field.id === decision.fieldId)
+      const existingValue = schemaField?.existingValue?.trim()
+      const finalValue = decision.finalValue?.trim()
+      return (
+        existingValue !== undefined &&
+        existingValue !== '' &&
+        !!finalValue &&
+        existingValue !== finalValue
+      )
+    })
+    if (overwritten.length === 0) return
+    const versionId = getActiveAnalysisVersion(this.db, state.taskId)?.id ?? null
+    try {
+      this.db
+        .prepare(INSERT_OVERWRITE_CONFIRM_ACTION_SQL)
+        .run(
+          randomUUID(),
+          state.taskId,
+          versionId,
+          null,
+          'overwrite_confirmed',
+          JSON.stringify({ fields: overwritten.map((decision) => decision.fieldId) }),
+          toStoredTime(now)
+        )
+    } catch (error) {
+      // 审计尽力而为：completed 已落库，登记失败不回滚确认（导出活动同型先例），
+      // 降级为 task_event 供排查，字段清单不进事件（控制敏感面）。
+      appendTaskEvent(this.db, {
+        taskId: state.taskId,
+        eventType: OVERWRITE_AUDIT_FAILED_EVENT,
+        errorCode: 'OVERWRITE_AUDIT_WRITE_FAILED',
+        detail: { message: error instanceof Error ? error.message : String(error) }
+      })
+    }
+  }
+
   reopenTaskReview(taskId: string): FillTaskState {
     this.assertSession()
     const current = this.loadTaskState(taskId)
@@ -1907,6 +2269,10 @@ export class EasyFillService {
     if (current.status !== 'completed') {
       throw taskError('TASK_STATE_MISMATCH', '只有已完成任务可以返回审核', false)
     }
+    // real 模式对齐【阶段 7 步骤 6】：completed → awaiting_confirmation 后改值再确认，
+    // confirmRemoteFillTask 的 outputVersion 按 output_excel 产物行数 +1 自然递增
+    // （vN+1 确定性路径），resume 上送由服务端幂等 append 语义收口（completed 再确认
+    // 不需要本地额外分支，与 mock 链路同一编排）。
     const now = nowIso()
     const next = appendActivity(
       { ...current, status: 'awaiting_confirmation', progress: 88, updatedAt: now },

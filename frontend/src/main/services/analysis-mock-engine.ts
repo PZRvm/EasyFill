@@ -322,7 +322,9 @@ const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   // 重启读回的 retryable 还原必须覆盖（旧表只有 Mock 本地码 PROVIDER_OUTPUT_INVALID）
   'PROVIDER_INVALID_OUTPUT',
   'GENERATION_OUTPUT_INVALID',
-  'TASK_WRITE_FAILED',
+  // 错误码收敛【阶段 7 步骤 6】：mock write_failure 场景旧自造码已退役，重启读回的
+  // retryable 还原改按 spec §4.13 的 EXCEL_WRITE_FAILED 覆盖（场景语义不变）。
+  'EXCEL_WRITE_FAILED',
   'EXPORT_FILE_BUSY'
 ])
 

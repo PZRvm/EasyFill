@@ -282,9 +282,6 @@ export function TaskReviewView(): React.JSX.Element {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<EasyFillError | null>(null)
-  // 阶段 6 诚实过渡【real 模式】：确认后服务端返回 WRITE_PENDING_PHASE7（Excel 写入
-  // 阶段 7 接入），以信息提示呈现而非红色错误面板；任务保留在最终审核状态。
-  const [writePending, setWritePending] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
@@ -365,16 +362,12 @@ export function TaskReviewView(): React.JSX.Element {
     setSubmitting(true)
     setError(null)
     try {
+      // 阶段 7 起确认即真实链路：Main 侧完成 写入 → resume 上送 → completed，
+      // 失败（EXCEL_WRITE_FAILED 等）以错误面板呈现且任务保留在审核态可重试。
       const completedTask = await easyfillApi.tasks.confirm(taskId)
       navigate(`/tasks/${encodeURIComponent(completedTask.taskId)}/result`)
     } catch (caughtError) {
-      const normalized = handleApiError(caughtError)
-      if (normalized.code === 'WRITE_PENDING_PHASE7') {
-        // 诚实过渡：信息态提示（不进红色错误面板），页面保留在审核态可继续操作
-        setWritePending(true)
-      } else {
-        setError(normalized)
-      }
+      setError(handleApiError(caughtError))
     } finally {
       setSubmitting(false)
     }
@@ -444,7 +437,7 @@ export function TaskReviewView(): React.JSX.Element {
     : 100
   // 不可识别区域【FRM-006】：分析阶段标记为无法安全识别的区域，写入前提示不会触碰
   const unrecognizedRegions = task.formSchema?.unrecognizedRegions ?? []
-  // 输出文件名沿用既有命名口径：<原名>_已填写.xlsx（vN 版本后缀由写入链路在阶段 7 步骤 6 决定）
+  // 输出文件名沿用既有命名口径：<原名>_已填写.xlsx（重开再确认时由写入链路追加 _vN 后缀）
   const baseFileName = task.originalFileName ?? task.targetFile?.fileName ?? '任务结果.xlsx'
   const outputFileName = baseFileName.replace(/\.xlsx$/i, '_已填写.xlsx')
 
@@ -565,22 +558,6 @@ export function TaskReviewView(): React.JSX.Element {
           </p>
         </div>
       </aside>
-
-      {writePending ? (
-        // 诚实过渡提示【real 模式确认后】：复用通知条样式，role=status 表达非错误语义
-        <aside className="task-review__notice" role="status">
-          <span className="task-review__notice-mark" aria-hidden="true">
-            <FileCheck2 size={19} strokeWidth={2} />
-          </span>
-          <div>
-            <p className="task-review__notice-title">Excel 写入将在阶段 7 接入</p>
-            <p className="task-review__notice-copy">
-              本次确认的审核结果已在本地冻结，任务保留在最终审核状态（可返回修改风险字段）； Excel
-              文件写入将在阶段 7 接入，届时可直接基于已冻结的审核值生成结果文件。
-            </p>
-          </div>
-        </aside>
-      ) : null}
 
       <footer className="task-review__footer">
         <p className="task-review__footer-copy">

@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LoginInput } from '@shared/contracts/auth'
 import type { FieldDraftStreamEvent } from '@shared/contracts/generation-stream'
-import { fieldDraftStreamPushSchema } from '@shared/contracts/task'
+import { fieldDraftStreamPushSchema, fillTaskStateSchema } from '@shared/contracts/task'
 import { closeDatabase, openDatabase } from '../database'
 import { getTaskById } from '../database/repositories/task-repository'
 import type { SafeStorageAdapter } from './backend-client/credential-store'
@@ -29,7 +30,7 @@ import { buildFormSchema, readWorkbook } from './form-schema'
 // 5. 填表任务 real 全链路【阶段 6 步骤 11】：prepare 远程登记（form_fill + 目标表在
 //    前整批上传）→ analyze（真实读取目标表构建 Form Schema 随请求提交）→ 分析泵
 //    SSE（status 推进步骤条、done 决策写五表）→ awaiting_user_input/awaiting_confirmation；
-//    恢复对账、取消优先、审核确认诚实过渡（WRITE_PENDING_PHASE7）。
+//    恢复对账、取消优先、审核确认真实写入链路（写入 → resume → 产物登记 → completed）。
 //
 // 填表链路的目标表为入库的场景1夹具（真实 xlsx，readWorkbook 真实解析）。
 
@@ -189,6 +190,18 @@ class StubBackend {
   eventsGate: Promise<void> | null = null
   /** /events 已返回响应的次数（等待泵体收束的观察点）。 */
   eventsResponded = 0
+  // ---- 审核确认 resume 链路开关【阶段 7 步骤 6】 ----
+  /** 服务端守卫拒绝（POST /resume 回失败信封，confirmTask 停留审核态路径）。 */
+  resumeError: {
+    code: string
+    message: string
+    status: number
+    retryable: boolean
+  } | null = null
+  /** 传输层失败（fetch 直接 reject，映射 BACKEND_* 可重试口径）。 */
+  resumeTransportFailure = false
+  /** 已受理的 resume 次数（幂等/append 用例的调用计数观察点）。 */
+  resumeAcceptCount = 0
   // ---- 字段草稿链路开关【风险字段 AI 草稿批次·步骤 4】 ----
   /** 触发失败（POST /field-draft 回失败信封，generateFieldDraft 拒绝路径）。 */
   fieldDraftError: {
@@ -316,6 +329,28 @@ class StubBackend {
         status: 'analyzing',
         stream_path: '/api/tasks/remote-task-1/events',
         analysis_version: 1
+      })
+    }
+    if (url.pathname === '/api/tasks/remote-task-1/resume' && method === 'POST') {
+      // 传输层失败：fetch 直接 reject（BackendClient 归一为 BACKEND_* 可重试口径）
+      if (this.resumeTransportFailure) {
+        throw new TypeError('fetch failed')
+      }
+      if (this.resumeError) {
+        return this.error(
+          this.resumeError,
+          this.resumeError.status,
+          undefined,
+          this.resumeError.retryable
+        )
+      }
+      // 200 收口载荷（幂等重发与 completed 再确认 append 同形状；analysis_version 回显请求值）
+      this.resumeAcceptCount += 1
+      const body = JSON.parse(String(init?.body)) as { analysis_version: number }
+      return this.json({
+        task_id: 'remote-task-1',
+        status: 'completed',
+        analysis_version: body.analysis_version
       })
     }
     if (url.pathname === '/api/tasks/remote-task-1/field-draft' && method === 'POST') {
@@ -744,6 +779,72 @@ async function goldenFormSchema(): Promise<{
 }> {
   const workbook = await readWorkbook(await readFile(TARGET_FIXTURE_PATH), '目标表.xlsx')
   return buildFormSchema('golden-expect', workbook)
+}
+
+/**
+ * 驱动填表链路至 awaiting_confirmation【阶段 7 步骤 6】：按 golden 字段 id 注入
+ * Confirmed 服务端决策（proposed_value='张明远'），直达最终审核态。
+ */
+async function driveToConfirmation(
+  fieldIds: string[]
+): Promise<RealWorkspace & { taskId: string }> {
+  const workspace = await setupFormFillWorkspace()
+  const golden = await goldenFormSchema()
+  const byId = new Map(golden.fields.map((field) => [field.id, field]))
+  workspace.backend.analysisFields = fieldIds.map((fieldId) => {
+    const field = byId.get(fieldId)
+    if (!field) throw new Error(`golden 夹具字段不存在：${fieldId}`)
+    return confirmedServerDecision(field.id, field.label)
+  })
+  await workspace.service.prepareTaskFiles(workspace.taskId)
+  await workspace.service.analyzeTask(workspace.taskId)
+  await waitForTaskStatus(workspace.service, workspace.taskId, 'awaiting_confirmation')
+  return { ...workspace, taskId: workspace.taskId }
+}
+
+/** 经第二连接读取指定类型产物的 path_ref 列表（输出/报告文件定位用）。 */
+function readArtifactPathRefsOf(dbPath: string, taskId: string, artifactType: string): string[] {
+  const db = openDatabase(dbPath)
+  try {
+    const rows = db
+      .prepare('SELECT path_ref FROM task_artifact WHERE task_id = ? AND artifact_type = ?')
+      .all(taskId, artifactType) as Array<{ path_ref: string }>
+    return rows.map((row) => row.path_ref)
+  } finally {
+    closeDatabase(db)
+  }
+}
+
+/** 经第二连接读取 user_action 行（overwrite_confirmed 审计断言用，按时间序）。 */
+function readUserActionsOf(
+  dbPath: string,
+  taskId: string
+): Array<{ action: string; detail_json: string | null; analysis_version_id: string | null }> {
+  const db = openDatabase(dbPath)
+  try {
+    return db
+      .prepare(
+        'SELECT action, detail_json, analysis_version_id FROM user_action WHERE task_id = ? ORDER BY created_at ASC, rowid ASC'
+      )
+      .all(taskId) as Array<{
+      action: string
+      detail_json: string | null
+      analysis_version_id: string | null
+    }>
+  } finally {
+    closeDatabase(db)
+  }
+}
+
+/** 已记录 resume 请求的解析后请求体（载荷断言用）。 */
+function resumeBodies(backend: StubBackend): Array<{
+  analysis_version: number
+  fields: Array<{ field_id: string; action: string; final_value?: string; user_modified: boolean }>
+  output: { file_name: string; content_hash: string }
+}> {
+  return backend
+    .callsWith('POST', '/api/tasks/remote-task-1/resume')
+    .map((call) => JSON.parse(String(call.body)))
 }
 
 /** 经第二连接统计五表行数（决策/候选/来源/表单字段，按任务聚合跨版本全量）。 */
@@ -1557,33 +1658,317 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
     expect(service.getTask(taskId).decisions).toHaveLength(0)
   })
 
-  it('审核确认诚实过渡：submitReview 冻结 final_value；confirm 抛 WRITE_PENDING_PHASE7 且状态停留 awaiting_confirmation', async () => {
-    const { service, backend, taskId } = await setupFormFillWorkspace()
-    const golden = await goldenFormSchema()
-    backend.analysisFields = [inferredServerDecision(golden.fields[0]!.id, golden.fields[0]!.label)]
-    await service.prepareTaskFiles(taskId)
-    await service.analyzeTask(taskId)
-    await waitForTaskStatus(service, taskId, 'awaiting_user_input')
-
+  it('审核确认真实写入：submitReview 冻结 final_value 后确认产出真实 xlsx 并 completed', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir } = workspace
     // 风险处理交互正常生效：人工补值冻结本地 final_value（field_decision 五表）
-    const fieldId = golden.fields[0]!.id
     const reviewed = service.submitReview(taskId, {
-      decisions: [{ fieldId, action: 'manual_input', value: '人工核定的值' }]
+      decisions: [{ fieldId: GOLDEN_FIELD_B3, action: 'manual_input', value: '人工核定的值' }]
     })
     expect(reviewed).toMatchObject({ status: 'awaiting_confirmation' })
     expect(reviewed.decisions[0]).toMatchObject({ finalValue: '人工核定的值', userModified: true })
 
-    // 确认动作：显式提示阶段 7 接入（不伪造写入成功、不静默无反应）
-    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
-      code: 'WRITE_PENDING_PHASE7',
-      retryable: false
+    // 原件副本字节快照（OUT-002：写入前后原件不可变断言的对照基准）
+    const originalPath = join(
+      rootDir,
+      readArtifactPathRefsOf(workspace.dbPath, taskId, 'original_excel')[0]!
+    )
+    const originalBefore = await readFile(originalPath)
+
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+
+    // 原件字节前后不变；输出是确定性路径上的真实新文件且值已落位
+    expect(await readFile(originalPath)).toEqual(originalBefore)
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+    const outputBytes = await readFile(outputPath)
+    const outputBook = await readWorkbook(outputBytes, '目标表_已填写.xlsx')
+    const cellC3 = outputBook.sheets
+      .find((sheet) => sheet.name === '申请表')
+      ?.cells.find((cell) => cell.address === 'C3')
+    expect(cellC3?.value).toBe('人工核定的值')
+
+    // 产物登记两行：output_excel（buildFilledOutputFileName 命名）+ report（issues 如实为空）
+    expect(confirmed.artifacts?.map((artifact) => artifact.artifactType)).toEqual([
+      'original_excel',
+      'output_excel',
+      'report'
+    ])
+    expect(confirmed.outputFileName).toBe('目标表_已填写.xlsx')
+    const reportArtifact = confirmed.artifacts?.find(
+      (artifact) => artifact.artifactType === 'report'
+    )
+    const reportText = await readFile(
+      join(rootDir, readArtifactPathRefsOf(workspace.dbPath, taskId, 'report')[0]!),
+      'utf8'
+    )
+    expect(reportArtifact?.fileName).toBe('目标表_报告.json')
+    expect((JSON.parse(reportText) as { issues: unknown[] }).issues).toEqual([])
+  })
+})
+
+// ===== 阶段 7 步骤 6：real 模式审核确认真实链路（写入 → resume → 产物登记 → completed） =====
+describe('real 模式：审核确认真实写入链路', () => {
+  it('确认成功：resume 上送最小字段集与输出事实（accept 形态），产物登记 output_excel + report 两行', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, backend, taskId, rootDir, dbPath } = workspace
+    const confirmed = await service.confirmTask(taskId)
+
+    expect(confirmed).toMatchObject({ status: 'completed', analysisVersion: 3 })
+    // resume 载荷：analysis_version 对齐任务当前版本；fields 只带最小字段集（无
+    // label/candidates/sources 等展示事实）；output 携带文件名与内容指纹
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+    const outputHash = createHash('sha256')
+      .update(await readFile(outputPath))
+      .digest('hex')
+    expect(resumeBodies(backend)).toEqual([
+      {
+        analysis_version: 3,
+        fields: [
+          {
+            field_id: GOLDEN_FIELD_B3,
+            action: 'accept',
+            final_value: '张明远',
+            user_modified: false
+          }
+        ],
+        output: { file_name: '目标表_已填写.xlsx', content_hash: outputHash }
+      }
+    ])
+    // 产物行与内容指纹一致（output_excel 的登记 Hash = 磁盘文件 SHA-256）
+    expect(readArtifactPathRefsOf(dbPath, taskId, 'output_excel')).toEqual([
+      `tasks/${taskId}/outputs/filled_v3_1.xlsx`
+    ])
+    const artifactHash = (() => {
+      const db = openDatabase(dbPath)
+      try {
+        const row = db
+          .prepare(
+            "SELECT content_hash FROM task_artifact WHERE task_id = ? AND artifact_type = 'output_excel'"
+          )
+          .get(taskId) as { content_hash: string }
+        return row.content_hash
+      } finally {
+        closeDatabase(db)
+      }
+    })()
+    expect(artifactHash).toBe(outputHash)
+    expect(backend.resumeAcceptCount).toBe(1)
+  })
+
+  it('resume 字段组装：人工修改回传 manual_input，空终值回传 keep_empty（不发空字符串）', async () => {
+    const workspace = await setupFormFillWorkspace()
+    const golden = await goldenFormSchema()
+    // B3（必填）人工补值、B6（选填、已有值）保持为空 → awaiting_confirmation
+    workspace.backend.analysisFields = [
+      inferredServerDecision(GOLDEN_FIELD_B3, golden.fields[0]!.label),
+      // B6（证件类型）为选填字段：决策 required=false 才允许 keep_empty 通过门禁
+      { ...inferredServerDecision('field-申请表-B6', '证件类型'), required: false }
+    ]
+    await workspace.service.prepareTaskFiles(workspace.taskId)
+    await workspace.service.analyzeTask(workspace.taskId)
+    await waitForTaskStatus(workspace.service, workspace.taskId, 'awaiting_user_input')
+    workspace.service.submitReview(workspace.taskId, {
+      decisions: [
+        { fieldId: GOLDEN_FIELD_B3, action: 'manual_input', value: '人工核定的值' },
+        { fieldId: 'field-申请表-B6', action: 'keep_empty' }
+      ]
     })
-    // 任务停留在 awaiting_confirmation；final_value 已冻结不回退
+    const confirmed = await workspace.service.confirmTask(workspace.taskId)
+    expect(confirmed.status).toBe('completed')
+
+    const [body] = resumeBodies(workspace.backend)
+    expect(body?.fields).toEqual([
+      {
+        field_id: GOLDEN_FIELD_B3,
+        action: 'manual_input',
+        final_value: '人工核定的值',
+        user_modified: true
+      },
+      { field_id: 'field-申请表-B6', action: 'keep_empty', user_modified: true }
+    ])
+    // keep_empty 条目不携带 final_value 键（extra=forbid 服务端冻结口径）
+    expect('final_value' in (body?.fields[1] ?? {})).toBe(false)
+  })
+
+  it('覆盖确认留痕：已有值被覆盖字段落 user_action（overwrite_confirmed + fields 清单 + 版本关联）', async () => {
+    // B6 模板已有值“居民身份证”，Confirmed 终值“张明远”≠旧值 → 覆盖留痕
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3, 'field-申请表-B6'])
+    const { service, taskId, dbPath } = workspace
+    await service.confirmTask(taskId)
+
+    const auditRows = readUserActionsOf(dbPath, taskId).filter(
+      (row) => row.action === 'overwrite_confirmed'
+    )
+    expect(auditRows).toHaveLength(1)
+    expect(JSON.parse(auditRows[0]!.detail_json!)).toEqual({ fields: ['field-申请表-B6'] })
+    expect(auditRows[0]!.analysis_version_id).not.toBeNull()
+  })
+
+  it('无覆盖字段不落审计行；覆盖留痕后状态快照仍通过契约 Schema（activities 过滤契约外动作）', async () => {
+    // B3 无模板已有值 → 确认成功但零 overwrite_confirmed 行
+    const noOverwrite = await driveToConfirmation([GOLDEN_FIELD_B3])
+    await noOverwrite.service.confirmTask(noOverwrite.taskId)
+    expect(
+      readUserActionsOf(noOverwrite.dbPath, noOverwrite.taskId).filter(
+        (row) => row.action === 'overwrite_confirmed'
+      )
+    ).toHaveLength(0)
+
+    // 覆盖场景：审计行存在，但组装态 activities 只含契约动作、整态可过 IPC 边界校验
+    const overwrite = await driveToConfirmation([GOLDEN_FIELD_B3, 'field-申请表-B6'])
+    const confirmed = await overwrite.service.confirmTask(overwrite.taskId)
+    expect(confirmed.activities?.map((activity) => activity.action)).toEqual(['result_generated'])
+    expect(() => fillTaskStateSchema.parse(confirmed)).not.toThrow()
+    // 审计行保留在 user_action 表（不被读回过滤抹除）
+    expect(
+      readUserActionsOf(overwrite.dbPath, overwrite.taskId).filter(
+        (row) => row.action === 'overwrite_confirmed'
+      )
+    ).toHaveLength(1)
+  })
+
+  it('写入失败停留态：原件副本损坏 → EXCEL_WRITE_FAILED（可重试）、任务停留 awaiting_confirmation、无产物行、不触发 resume', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir, dbPath, backend } = workspace
+    // 直接破坏原件产物物理副本（写入器的字节来源），制造文件级写入失败
+    const originalPath = join(rootDir, readArtifactPathRefsOf(dbPath, taskId, 'original_excel')[0]!)
+    await writeFile(originalPath, 'not-a-zip-bytes')
+
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
+      code: 'EXCEL_WRITE_FAILED',
+      retryable: true
+    })
+    // 停留审核态：决策冻结不回退、无产物行、未伪造 completed、未上送 resume
     const after = service.getTask(taskId)
-    expect(after.status).toBe('awaiting_confirmation')
-    expect(after.decisions[0]).toMatchObject({ finalValue: '人工核定的值' })
-    // real 模式不登记任何输出产物（写入属阶段 7）
-    expect(after.artifacts ?? []).toHaveLength(0)
+    expect(after).toMatchObject({ status: 'awaiting_confirmation' })
+    expect(after.decisions[0]).toMatchObject({ finalValue: '张明远' })
+    expect(
+      after.artifacts?.filter((artifact) => artifact.artifactType === 'output_excel')
+    ).toHaveLength(0)
+    expect(readArtifactPathRefsOf(dbPath, taskId, 'output_excel')).toHaveLength(0)
+    expect(backend.callsWith('POST', '/api/tasks/remote-task-1/resume')).toHaveLength(0)
+  })
+
+  it('resume 传输失败停留态：Excel 已生成并保留在确定性路径，错误信息说明可重试', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir, dbPath, backend } = workspace
+    backend.resumeTransportFailure = true
+
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
+      code: 'BACKEND_UNREACHABLE',
+      retryable: true,
+      message: expect.stringContaining('Excel 已生成，提交服务端确认失败')
+    })
+    // 任务停留 awaiting_confirmation、无产物行；已写输出文件保留（OUT-002 失败保留语义）
+    expect(service.getTask(taskId)).toMatchObject({ status: 'awaiting_confirmation' })
+    expect(readArtifactPathRefsOf(dbPath, taskId, 'output_excel')).toHaveLength(0)
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+    const retained = await readFile(outputPath)
+    // 输出是真实写入产物：值已落位（readWorkbook 归一化读回 C3）
+    const book = await readWorkbook(retained, '目标表_已填写.xlsx')
+    expect(
+      book.sheets.find((sheet) => sheet.name === '申请表')?.cells.find((c) => c.address === 'C3')
+        ?.value
+    ).toBe('张明远')
+  })
+
+  it('同版本重试复用：resume 失败后重试成功，已写输出文件字节不变（跳过重写）且产物 Hash 与磁盘一致', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir, dbPath, backend } = workspace
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+
+    // 第一次：传输失败（输出已写、未收口）
+    backend.resumeTransportFailure = true
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({ retryable: true })
+    const firstBytes = await readFile(outputPath)
+
+    // 第二次：恢复网络重试确认 → completed
+    backend.resumeTransportFailure = false
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed' })
+
+    // 幂等复用：输出文件未被重写（exceljs zip 时间戳会导致重写字节漂移，逐字节
+    // 相等即证明跳过重写），产物登记的 Hash 与磁盘文件一致
+    const secondBytes = await readFile(outputPath)
+    expect(secondBytes.equals(firstBytes)).toBe(true)
+    const outputArtifact = confirmed.artifacts?.find(
+      (artifact) => artifact.artifactType === 'output_excel'
+    )
+    const db = openDatabase(dbPath)
+    let registeredHash = ''
+    try {
+      const row = db
+        .prepare(
+          "SELECT content_hash FROM task_artifact WHERE task_id = ? AND artifact_type = 'output_excel'"
+        )
+        .get(taskId) as { content_hash: string }
+      registeredHash = row.content_hash
+    } finally {
+      closeDatabase(db)
+    }
+    expect(registeredHash).toBe(createHash('sha256').update(secondBytes).digest('hex'))
+    expect(outputArtifact?.fileName).toBe('目标表_已填写.xlsx')
+    expect(backend.resumeAcceptCount).toBe(1)
+  })
+
+  it('服务端守卫拒绝直传：409 TASK_INVALID_STATE 原码原消息穿透，停留审核态且输出保留', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir, backend } = workspace
+    backend.resumeError = {
+      code: 'TASK_INVALID_STATE',
+      message: '任务状态不允许确认',
+      status: 409,
+      retryable: false
+    }
+
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({
+      code: 'TASK_INVALID_STATE',
+      retryable: false,
+      message: '任务状态不允许确认'
+    })
+    expect(service.getTask(taskId)).toMatchObject({ status: 'awaiting_confirmation' })
+    // 输出已写保留；未伪造 completed
+    expect(existsSync(join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx'))).toBe(true)
+    expect(
+      service
+        .getTask(taskId)
+        .artifacts?.filter((artifact) => artifact.artifactType === 'output_excel')
+    ).toHaveLength(0)
+  })
+
+  it('重开 v2：completed → awaiting_confirmation → 改值再确认 → 新版本产物（确定性路径递增）+ 二次 resume', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, taskId, rootDir, backend } = workspace
+    await service.confirmTask(taskId)
+
+    // 重开审核：回到 awaiting_confirmation，改值再确认
+    const reopened = service.reopenTaskReview(taskId)
+    expect(reopened).toMatchObject({ status: 'awaiting_confirmation', progress: 88 })
+    service.submitReview(taskId, {
+      decisions: [{ fieldId: GOLDEN_FIELD_B3, action: 'manual_input', value: '第二版值' }]
+    })
+    const confirmedV2 = await service.confirmTask(taskId)
+
+    // 新产物版本 v2：命名带 _v2、确定性路径 filled_v3_2.xlsx、二次 resume（append 语义）
+    expect(confirmedV2).toMatchObject({ status: 'completed' })
+    expect(confirmedV2.outputFileName).toBe('目标表_已填写_v2.xlsx')
+    const v2Path = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_2.xlsx')
+    const book = await readWorkbook(await readFile(v2Path), '目标表_已填写_v2.xlsx')
+    expect(
+      book.sheets.find((sheet) => sheet.name === '申请表')?.cells.find((c) => c.address === 'C3')
+        ?.value
+    ).toBe('第二版值')
+    const bodies = resumeBodies(backend)
+    expect(bodies).toHaveLength(2)
+    expect(bodies[1]?.fields[0]).toMatchObject({
+      field_id: GOLDEN_FIELD_B3,
+      action: 'manual_input',
+      final_value: '第二版值'
+    })
+    expect(backend.resumeAcceptCount).toBe(2)
+    // 旧版本产物保留（版本只增不改）：v1 与 v2 输出并存
+    expect(confirmedV2.artifacts?.filter((a) => a.artifactType === 'output_excel')).toHaveLength(2)
   })
 })
 

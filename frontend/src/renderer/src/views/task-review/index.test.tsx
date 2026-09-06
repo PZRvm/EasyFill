@@ -284,14 +284,11 @@ describe('填写审核 SourceReference 工作台', () => {
     expect(await screen.findByText('风险字段页')).toBeInTheDocument()
   })
 
-  it('real 模式诚实过渡：确认返回 WRITE_PENDING_PHASE7 时呈现阶段 7 信息提示且不离开审核页', async () => {
-    // 阶段 6 步骤 11：real 模式填表确认不执行 Excel 写入（阶段 7 接入）——
-    // 页面以信息提示呈现而非红色错误面板，也不导航去结果页（任务停留在审核态）。
-    apiMocks.tasks.confirm.mockRejectedValue({
-      code: 'WRITE_PENDING_PHASE7',
-      message: 'Excel 写入将在阶段 7 接入：审核结果已在本地冻结，任务保留在最终审核状态',
-      retryable: false
-    })
+  it('real 模式真实链路：确认成功进入结果页', async () => {
+    // 阶段 7 步骤 6：WRITE_PENDING 过渡拦断已退役——real 模式确认经 Main 完成真实
+    // 写入与服务端收口后返回 completed，页面导航去结果页。
+    apiMocks.settings.get.mockResolvedValue({ ...mockSettings, backendConnection: 'real' })
+    apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
     const user = userEvent.setup()
     renderReviewView()
 
@@ -299,13 +296,36 @@ describe('填写审核 SourceReference 工作台', () => {
     await user.click(screen.getByRole('checkbox', { name: /我确认 备注 等 1 个选填字段保持为空/ }))
     await user.click(confirmButton)
     expect(apiMocks.tasks.confirm).toHaveBeenCalledWith('task-review')
+    expect(await screen.findByText('填写结果页')).toBeInTheDocument()
+  })
 
-    // 过渡信息提示出现（信息态通知条），页面保留在审核工作台
-    expect(await screen.findByText('Excel 写入将在阶段 7 接入')).toBeInTheDocument()
-    expect(screen.getByText(/审核结果已在本地冻结，任务保留在最终审核状态/)).toBeInTheDocument()
+  it('确认失败（Excel 写入失败）呈现错误面板且不离开审核页，可再次确认', async () => {
+    // 真实链路失败语义：写入/提交失败停留审核态（任务与用户输入不丢失），
+    // 错误面板如实呈现错误码与"可重试"事实，页面不导航去结果页。
+    apiMocks.tasks.confirm.mockRejectedValue({
+      code: 'EXCEL_WRITE_FAILED',
+      message: 'Excel 已生成，提交服务端确认失败（无法连接到后端服务），可重试',
+      retryable: true
+    })
+    const user = userEvent.setup()
+    renderReviewView()
+
+    const confirmButton = await screen.findByRole('button', { name: '确认并生成结果' })
+    await user.click(screen.getByRole('checkbox', { name: /我确认 备注 等 1 个选填字段保持为空/ }))
+    await user.click(confirmButton)
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledTimes(1)
+
+    // 错误面板呈现（"错误码："前缀 + 码值分属相邻节点，分别断言），页面保留在审核工作台
+    expect(await screen.findByText(/错误码：/)).toBeInTheDocument()
+    expect(screen.getByText('EXCEL_WRITE_FAILED')).toBeInTheDocument()
+    expect(screen.getByText(/Excel 已生成，提交服务端确认失败/)).toBeInTheDocument()
     expect(screen.queryByText('填写结果页')).not.toBeInTheDocument()
-    // 不进红色错误面板（错误面板会渲染"错误码："前缀）
-    expect(screen.queryByText(/^错误码：/)).not.toBeInTheDocument()
+
+    // 可重试：修复后再次确认成功导航结果页
+    apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
+    await user.click(confirmButton)
+    expect(apiMocks.tasks.confirm).toHaveBeenCalledTimes(2)
+    expect(await screen.findByText('填写结果页')).toBeInTheDocument()
   })
 })
 
