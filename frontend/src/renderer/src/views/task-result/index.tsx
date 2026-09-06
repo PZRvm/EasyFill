@@ -841,11 +841,13 @@ export function TaskResultView(): React.JSX.Element {
             继续编辑
           </Button>
         ) : null}
-        {viewMode === 'completed' ? (
-          // 完成态的重新执行为次级动作（§13 文案"重新执行"），主操作仍是导出。
-          // 入口曾按用户反馈整体移除（2026-09-06），阶段 7 步骤 7 按计划收窄恢复：
-          // 仅 completed 解锁（阶段 6 偏离⑪收口——此前 real 任务止步审核态，成功
-          // 版本后无重跑入口）；failed 终态不恢复，继续走进度页"重试失败阶段"。
+        {viewMode === 'completed' && !isGenerationTask ? (
+          // 填表完成态的重新执行为次级动作（§13 文案"重新执行"），主操作仍是导出。
+          // 入口曾按用户反馈整体移除（2026-09-06），阶段 7 步骤 7 按计划收窄恢复且
+          // 仅限填表任务：填表链路需要 completed 后的完整重跑入口（阶段 6 偏离⑪收口
+          // ——此前 real 任务止步审核态，成功版本后无重跑路径；REX-002）；生成任务的
+          // 入口维持用户要求的移除状态（generation-flow E2E 锁定），failed 终态不恢复，
+          // 继续走进度页"重试失败阶段"。
           <Button
             variant="outlined"
             isLoading={rerunning}

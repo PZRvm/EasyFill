@@ -202,6 +202,10 @@ class StubBackend {
   resumeTransportFailure = false
   /** 已受理的 resume 次数（幂等/append 用例的调用计数观察点）。 */
   resumeAcceptCount = 0
+  /** 服务端 analysis_version 计数器（GET 状态与 analysis_result 的权威来源）。 */
+  serverAnalysisVersion = 1
+  /** create 调用计数：>1 且指纹变化 = restart_version（服务端版本 +1）。 */
+  private createCount = 0
   // ---- 字段草稿链路开关【风险字段 AI 草稿批次·步骤 4】 ----
   /** 触发失败（POST /field-draft 回失败信封，generateFieldDraft 拒绝路径）。 */
   fieldDraftError: {
@@ -254,12 +258,16 @@ class StubBackend {
       const fingerprint = `${body.client_task_id}|${body.file_set_hash}|${body.prompt ?? ''}`
       const idempotent = this.seenFingerprints.has(fingerprint)
       this.seenFingerprints.add(fingerprint)
+      // 服务端版本计数器（resume 权威来源）：仅 restart（重复 create 且指纹变化）
+      // 时递增——与真实后端 restart_version 语义对齐；首次 create 保持 1。
+      this.createCount += 1
+      if (!idempotent && this.createCount > 1) this.serverAnalysisVersion += 1
       return this.json({
         task_id: 'remote-task-1',
         client_task_id: body.client_task_id,
         status: 'created',
         task_type: taskType,
-        analysis_version: 1,
+        analysis_version: this.serverAnalysisVersion,
         file_set_hash: body.file_set_hash,
         prompt_hash: HASH_64,
         provider_binding: BINDING_PAYLOAD,
@@ -290,12 +298,16 @@ class StubBackend {
           analysis_result: {
             task_id: 'remote-task-1',
             status: 'analyzed',
-            analysis_version: 1,
+            analysis_version: this.serverAnalysisVersion,
             fields: this.analysisStatusResult.fields
           }
         })
       }
-      return this.json({ ...STATUS_PAYLOAD, task_type: this.createdTaskType })
+      return this.json({
+        ...STATUS_PAYLOAD,
+        task_type: this.createdTaskType,
+        analysis_version: this.serverAnalysisVersion
+      })
     }
     if (url.pathname === '/api/tasks/remote-task-1/generate' && method === 'POST') {
       if (this.generateError) {
@@ -1715,7 +1727,8 @@ describe('real 模式：审核确认真实写入链路', () => {
     const confirmed = await service.confirmTask(taskId)
 
     expect(confirmed).toMatchObject({ status: 'completed', analysisVersion: 3 })
-    // resume 载荷：analysis_version 对齐任务当前版本；fields 只带最小字段集（无
+    // resume 载荷：analysis_version 为服务端计数器当前值（GET 状态权威来源，
+    // 与本地"输入集合语义"版本 3 解耦）；fields 只带最小字段集（无
     // label/candidates/sources 等展示事实）；output 携带文件名与内容指纹
     const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
     const outputHash = createHash('sha256')
@@ -1723,7 +1736,7 @@ describe('real 模式：审核确认真实写入链路', () => {
       .digest('hex')
     expect(resumeBodies(backend)).toEqual([
       {
-        analysis_version: 3,
+        analysis_version: 1,
         fields: [
           {
             field_id: GOLDEN_FIELD_B3,
@@ -2019,7 +2032,9 @@ describe('real 模式：审核确认真实写入链路', () => {
     expect(existsSync(join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx'))).toBe(true)
     expect(existsSync(join(rootDir, 'tasks', taskId, 'outputs', 'filled_v4_2.xlsx'))).toBe(true)
     expect(confirmedV2.artifacts?.filter((a) => a.artifactType === 'report')).toHaveLength(2)
-    expect(resumeBodies(backend).map((body) => body.analysis_version)).toEqual([3, 4])
+    // resume 版本序列为服务端计数器（首轮 1；改提示词重跑后 restart_version=2），
+    // 与本地版本序列 [3, 4] 解耦——analysis_version 权威来源的回归锁定。
+    expect(resumeBodies(backend).map((body) => body.analysis_version)).toEqual([1, 2])
   })
 })
 

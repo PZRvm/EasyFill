@@ -2009,9 +2009,15 @@ export class EasyFillService {
 
     // resume 上送：服务端复核字段集合后收口 completed；失败停留 awaiting_confirmation
     // （已写输出保留），传输类失败统一改写为"可重试"口径的错误信息。
+    // analysis_version 的权威来源是服务端计数器：本地 analysisVersion 按"输入集合
+    // 语义变化"计数（建稿/加文件/改提示词各 +1），与服务端 restart 计数不一致
+    //（E2E 真实链路实测曾因此 409 analysis_version_mismatch）；确认前 GET 一次
+    // 服务端状态取当前值，重开再确认与重跑后的版本漂移自然自愈。
     try {
-      await createTaskApi({ client: this.backendClient() }).resumeTask(remoteTaskId, {
-        analysisVersion,
+      const taskApi = createTaskApi({ client: this.backendClient() })
+      const remoteStatus = await taskApi.getTaskStatus(remoteTaskId)
+      await taskApi.resumeTask(remoteTaskId, {
+        analysisVersion: remoteStatus.analysisVersion,
         fields: this.buildResumeFields(current.decisions),
         output: { fileName: outputFileName, contentHash: outputFact.contentHash }
       })

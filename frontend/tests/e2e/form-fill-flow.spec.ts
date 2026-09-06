@@ -5,25 +5,30 @@ import {
   type ElectronApplication,
   type Page
 } from '@playwright/test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import ExcelJS from 'exceljs'
 import {
   FLASK_TEST_BASE_URL,
   startFlaskBackend,
   type FlaskTestBackend
 } from './helpers/flask-backend'
 
-// 阶段 6 E2E：填表任务真实链路（Flask 子进程 + Mock Provider + 真实 Electron）。
-// 三项用例（计划 §5 步骤 12）：
-// 1. 填表闭环：场景1目标表 + 五类来源（pdf/docx/txt/xlsx/png——适配与多模态
-//    通道全覆盖）→ 真实 analyze 202 + SSE → 风险处理页四状态与来源定位渲染 →
-//    填写审核 → 确认后"Excel 写入将在阶段 7 接入"诚实过渡（不伪造写入）。
-// 2. 失败阻断：来源含"模拟AI超时"标记 → 真实链路 PROVIDER_TIMEOUT → 进度页
-//    失败态可重试、无部分决策（tasks.get 断言 decisions 为空）。
-// 3. 重新执行新版本：失败重试 → 改提示词（新指纹 → 服务端 restart_version）→
-//    完整重跑 → 本地 analysisVersion +1（本地版本按输入集合语义变化计数）且
-//    失败态无部分决策。
+// 阶段 6 E2E + 阶段 7 步骤 9 扩展：填表任务真实链路（Flask 子进程 + Mock Provider +
+// 真实 Electron）。四项用例：
+// 1. 填表闭环至真实写入：场景1目标表 + 五类来源 → 真实 analyze 202 + SSE → 风险处理
+//    四状态与来源定位 → 审核（敏感徽标/覆盖确认）→ 确认后 exceljs 真实写入 + 服务端
+//    resume 收口 completed → 结果页真实产物 → 导出读回断言（写入一致性/Merge 保留/
+//    原件不变量）。阶段 6 的"阶段 7 接入"诚实过渡已随真实链路退役。
+// 2. 失败阻断：来源含"模拟AI超时"标记 → 真实链路 PROVIDER_TIMEOUT → 进度页失败态
+//    可重试、无部分决策。
+// 3. 重新执行新版本（failed 起点）：失败重试 → 改提示词（新指纹 → 服务端
+//    restart_version）→ 完整重跑 → 本地版本 +1 且失败态无部分决策。
+// 4. 重新执行新版本（completed 起点，阶段 6 偏离⑪收口）：完整闭环到 completed →
+//    结果页"重新执行"入口 → 改提示词 → 完整重跑新版本（旧版本产物保留由 service
+//    单测锁定，此处断言版本推进与重跑语义）。
 // mock 模式回归由 core-flow 承担（场景注入链路不变），本文件全部 real 模式。
 
 const fixturesDir = join(__dirname, 'fixtures')
@@ -117,12 +122,18 @@ function taskIdFromUrl(page: Page): string {
   return match![1]
 }
 
-// Renderer 侧读取任务状态（真实 Preload 入口）：analysisVersion 与 decisions
-// 的权威断言来源，不依赖界面是否展示版本号。
+// Renderer 侧读取任务状态（真实 Preload 入口）：analysisVersion/decisions 的权威
+// 断言来源；阶段 7 起额外携带 decisions 的 fieldId/finalValue 与 formSchema——
+// 导出读回的"写入一致性"断言据此逐字段比对（finalValue 必须落在白名单目标格）。
 async function readTaskState(
   page: Page,
   taskId: string
-): Promise<{ analysisVersion?: number; status: string; decisions: unknown[] }> {
+): Promise<{
+  analysisVersion?: number
+  status: string
+  decisions: unknown[]
+  writeTargets: Array<{ sheet: string; range: string; finalValue: string }>
+}> {
   return page.evaluate(async (id) => {
     const api = (
       window as unknown as {
@@ -132,10 +143,32 @@ async function readTaskState(
       }
     ).easyfill
     const state = await api.tasks.get(id)
+    const decisions = (state.decisions as Array<Record<string, unknown>>) ?? []
+    const schemaFields =
+      ((state.formSchema as Record<string, unknown> | undefined)?.fields as Array<
+        Record<string, unknown>
+      >) ?? []
+    const rangeByFieldId = new Map(schemaFields.map((field) => [field.id as string, field]))
+    const writeTargets = decisions
+      .map((decision) => {
+        const field = rangeByFieldId.get(decision.fieldId as string)
+        if (!field) return null
+        const finalValue = (decision.finalValue as string | null) ?? ''
+        if (!finalValue) return null
+        return {
+          sheet: field.sheet as string,
+          range: field.targetRange as string,
+          finalValue
+        }
+      })
+      .filter((entry): entry is { sheet: string; range: string; finalValue: string } =>
+        Boolean(entry)
+      )
     return {
       analysisVersion: state.analysisVersion as number | undefined,
       status: state.status as string,
-      decisions: (state.decisions as unknown[]) ?? []
+      decisions: decisions as unknown[],
+      writeTargets
     }
   }, taskId)
 }
@@ -234,12 +267,63 @@ test('填表真实链路闭环：五类来源、风险字段与来源定位、�
       timeout: 15_000
     })
 
-    // 审核确认的诚实过渡【阶段 6 冻结】：real 模式确认后不伪造写入——出现
-    // "阶段 7 接入"信息提示，页面停留在填写审核（不进结果页）。
+    // 审核页阶段 7 增强：敏感字段徽标（保守关键词判定，证件号码等字段恒显）。
+    await expect(page.getByText('敏感字段').first()).toBeVisible()
+
+    // 确认前置门禁（宽容处理——以 Mock 决策实际映射为准）：选填空值确认与
+    // 已有值覆盖确认两类页级勾选框存在则逐一勾选（FRM-005/DEC-004 页级门禁）。
+    const optionalEmptyConfirm = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
+    if ((await optionalEmptyConfirm.count()) > 0) await optionalEmptyConfirm.check()
+    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    if ((await overwriteConfirm.count()) > 0) await overwriteConfirm.check()
+
+    // 确认并生成结果【阶段 7 真实链路】：exceljs 写入新文件（白名单左上格）→ 服务端
+    // resume 收口 completed → 结果页。阶段 6 的"阶段 7 接入"过渡已退役，不再出现。
+    const targetFixture = fixture('scenario1-target.xlsx')
+    const originalHashBefore = createHash('sha256')
+      .update(readFileSync(targetFixture))
+      .digest('hex')
+    const reviewTaskId = taskIdFromUrl(page)
+    const { writeTargets } = await readTaskState(page, reviewTaskId)
     await page.getByRole('button', { name: '确认并生成结果' }).click()
-    await expect(page.getByText('Excel 写入将在阶段 7 接入')).toBeVisible()
-    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
-    await expect(page.getByRole('heading', { name: '填写结果' })).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible({
+      timeout: 30_000
+    })
+    await expect((await readTaskState(page, reviewTaskId)).status).toBe('completed')
+
+    // 真实产物与导出：结果页出现《scenario1-target_已填写.xlsx》→ 导出经 stub 保存
+    // 对话框真实写盘 → 反馈不声称本地路径。
+    await expect(page.getByTitle('scenario1-target_已填写.xlsx')).toBeVisible()
+    await page.getByRole('button', { name: /^导出结果 v1$/ }).click()
+    await expect(page.getByText(/导出完成/)).toBeVisible()
+    await expect(page.getByText(/文件已保存到您选择的位置/)).toBeVisible()
+
+    // 导出读回（写入一致性 + 样式保留 + 原件不变量，OUT-001/OUT-002/OUT-003）：
+    const exportPath = join(dataDir, 'e2e-fill-export.xlsx')
+    const exportWorkbook = new ExcelJS.Workbook()
+    await exportWorkbook.xlsx.readFile(exportPath)
+    const exportSheet = exportWorkbook.getWorksheet('申请表')
+    expect(exportSheet, '导出文件应含目标 Sheet「申请表」').toBeTruthy()
+    // ① 写入一致性：每个非空 finalValue 精确落在其白名单目标格左上位（merge 区域
+    //    targetRange 为单地址，直接取该格）。
+    for (const target of writeTargets) {
+      expect(
+        String(exportSheet!.getCell(target.range).value),
+        `字段 ${target.sheet}!${target.range} 的最终值应写入导出文件`
+      ).toBe(target.finalValue)
+    }
+    // ② Merge 保留：导出文件与原模板的合并区域集合一致（样式/Merge/行列尺寸经
+    //    exceljs round-trip 自然保留，合并区是最易受损的结构面）。
+    const fixtureWorkbook = new ExcelJS.Workbook()
+    await fixtureWorkbook.xlsx.readFile(targetFixture)
+    const mergeKeys = (sheet: ExcelJS.Worksheet): string[] => {
+      const merges = (sheet.model.merges ?? []) as unknown as string[]
+      return [...merges].sort()
+    }
+    expect(mergeKeys(exportSheet!)).toEqual(mergeKeys(fixtureWorkbook.getWorksheet('申请表')!))
+    // ③ 原件不变量：确认写入全程未触碰仓库夹具原件（Hash 前后一致）。
+    const originalHashAfter = createHash('sha256').update(readFileSync(targetFixture)).digest('hex')
+    expect(originalHashAfter).toBe(originalHashBefore)
 
     expect(runtimeErrors).toEqual([])
   } finally {
@@ -324,6 +408,127 @@ test('重新执行新版本：失败重试改提示词后完整重跑为 v2', as
     expect(state.analysisVersion).toBe(versionAfterFirstFailure! + 1)
     expect(state.status).toBe('failed')
     expect(state.decisions).toEqual([])
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('completed 起点重新执行：结果页入口改提示词后完整重跑新版本', async () => {
+  // 阶段 6 偏离⑪收口【阶段 7】：real 填表任务确认收口 completed 后，"直接重跑"
+  // 入口解锁（仅填表，生成任务维持用户反馈的移除状态）——入口经 startRerun 回
+  // draft 编辑态，改提示词派生新版本后经幂等 createTask 指纹变化触发服务端
+  // restart_version 完整重跑；旧版本产物由 service 单测锁定保留可查。
+  const { app, page, dataDir } = await launchApp()
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('scenario1-target.xlsx')], FIVE_TYPE_SOURCES],
+      join(dataDir, 'e2e-fill-rerun-completed.xlsx')
+    )
+    await login(page)
+
+    // 第一轮：完整闭环到 completed（风险处理走最短路径：Conflict 选首个候选、
+    // Missing 直接手填保存、Inferred×2 接受推断——AI 草稿链路已由用例 1 覆盖）。
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E completed 重跑')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startAnalysis(page, FIVE_TYPE_SOURCES.length)
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    await page.getByRole('radio').first().click()
+    const missingField = page.locator('article').filter({ hasText: '就读院校' })
+    await missingField.locator('input').first().fill('测试学院')
+    await missingField.getByRole('button', { name: '保存内容' }).click()
+    const competitionCard = page.locator('article').filter({ hasText: '竞赛获奖情况' })
+    await competitionCard.getByRole('button', { name: '接受推断' }).click()
+    const introCard = page.locator('article').filter({ hasText: '个人简介' })
+    await introCard.getByRole('button', { name: '接受推断' }).click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible({
+      timeout: 15_000
+    })
+    const optionalEmptyConfirm = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
+    if ((await optionalEmptyConfirm.count()) > 0) await optionalEmptyConfirm.check()
+    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    if ((await overwriteConfirm.count()) > 0) await overwriteConfirm.check()
+    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible({
+      timeout: 30_000
+    })
+    const taskId = taskIdFromUrl(page)
+    expect((await readTaskState(page, taskId)).status).toBe('completed')
+    const versionAtCompleted = (await readTaskState(page, taskId)).analysisVersion
+
+    // 第二轮：结果页"重新执行"入口（completed 解锁）→ 创建页编辑态 → 改提示词 →
+    // 保存并重新执行 → 新指纹 → 完整重跑回风险处理（版本 +1）。
+    await page.getByRole('button', { name: '重新执行' }).click()
+    await expect(page.getByLabel('任务提示词')).toBeVisible({ timeout: 15_000 })
+    await page.getByLabel('任务提示词').fill('第二版提示词：completed 重跑口径')
+    const privacyConfirmation = page.getByRole('checkbox', {
+      name: new RegExp(`目标表与全部 ${FIVE_TYPE_SOURCES.length} 份来源材料完整发送`)
+    })
+    await expect(privacyConfirmation).toBeEnabled()
+    await privacyConfirmation.click()
+    await page.getByRole('button', { name: '保存并重新执行' }).click()
+
+    // 完整重跑：再次进入风险处理页，且本地 Analysis Version 较 completed 基线 +1
+    //（提示词变化派生新版本）；决策为新一轮完整产物（非旧版本残留）。
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    const rerunState = await readTaskState(page, taskId)
+    expect(rerunState.analysisVersion).toBe(versionAtCompleted! + 1)
+    expect(['awaiting_user_input', 'awaiting_confirmation']).toContain(rerunState.status)
+    expect(rerunState.decisions.length).toBeGreaterThan(0)
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('覆盖确认门禁：未勾选阻断确认，勾选后放行（FRM-005）', async () => {
+  // 页级门禁的 E2E 级锁定（组件测试已覆盖渲染逻辑，此处验证真实链路决策数据
+  // 驱动的门禁：Mock 对"证件类型"的 Confirmed 值与模板已有值"居民身份证"不同
+  // → 进入"将覆盖已有值"清单 → 未勾选时确认按钮禁用，勾选后放行）。为聚焦门禁
+  // 语义，本用例止步于"确认按钮可点击"，不再执行写入（写入闭环由用例 1/4 覆盖）。
+  const { app, page, dataDir } = await launchApp()
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('scenario1-target.xlsx')], FIVE_TYPE_SOURCES],
+      join(dataDir, 'e2e-fill-overwrite-gate.xlsx')
+    )
+    await login(page)
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 覆盖确认门禁')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startAnalysis(page, FIVE_TYPE_SOURCES.length)
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    await page.getByRole('radio').first().click()
+    const missingField = page.locator('article').filter({ hasText: '就读院校' })
+    await missingField.locator('input').first().fill('测试学院')
+    await missingField.getByRole('button', { name: '保存内容' }).click()
+    const competitionCard = page.locator('article').filter({ hasText: '竞赛获奖情况' })
+    await competitionCard.getByRole('button', { name: '接受推断' }).click()
+    const introCard = page.locator('article').filter({ hasText: '个人简介' })
+    await introCard.getByRole('button', { name: '接受推断' }).click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible({
+      timeout: 15_000
+    })
+
+    // 门禁负向：覆盖清单存在（证件类型），未勾选时确认按钮禁用。
+    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    await expect(overwriteConfirm).toBeVisible()
+    const confirmButton = page.getByRole('button', { name: '确认并生成结果' })
+    await expect(confirmButton).toBeDisabled()
+    // 门禁正向：勾选后放行（本用例不点击——写入链路由用例 1/4 锁定）。
+    await overwriteConfirm.check()
+    await expect(confirmButton).toBeEnabled()
   } finally {
     await app.close()
     rmSync(dataDir, { recursive: true, force: true })

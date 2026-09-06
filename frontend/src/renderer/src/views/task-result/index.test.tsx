@@ -660,13 +660,13 @@ describe('生成任务结果页（Markdown 形态）', () => {
 })
 
 // ===== 阶段 4 步骤 9：重新执行入口与终态视图（PRD §5.15）=====
-// 入口门控【阶段 7 步骤 7 收窄恢复】：仅 completed 终态提供"重新执行"（此前曾按
-// 用户反馈于 2026-09-06 整体移除；阶段 6 偏离⑪登记"成功版本后直接重跑"待阶段 7
-// confirm 落地后补全，本步骤按计划恢复 completed 入口，real 填表与生成一致）。
-// failed 终态不恢复——既有路径是进度页"重试失败阶段"（retry 回 draft → 创建页编辑）；
-// 执行中任务走恢复引导分支。编辑态实现：入口调用 startRerun 后按共享状态路由
-// （draft → /tasks/new?taskId=）交给创建页既有编辑能力；失败终态与放弃编辑后的
-// draft 态旧产物仍只读可查。
+// 入口门控【阶段 7 步骤 7 恢复 + 步骤 9 主会话裁决】：仅填表任务的 completed 终态
+// 提供"重新执行"（REX-002 完整重跑入口、阶段 6 偏离⑪收口，正向用例见"填写审核与
+// 结果形态"describe）；生成任务维持 2026-09-06 按用户反馈的移除状态（本 describe
+// 以生成夹具锁定负向）。failed 终态不恢复——既有路径是进度页"重试失败阶段"
+//（retry 回 draft → 创建页编辑）；执行中任务走恢复引导分支。编辑态实现：入口调用
+// startRerun 后按共享状态路由（draft → /tasks/new?taskId=）交给创建页既有编辑能力；
+// 失败终态与放弃编辑后的 draft 态旧产物仍只读可查。
 describe('重新执行入口与终态视图', () => {
   // 与生成形态 describe 同源的 v1/v2 markdown 产物：跨版本全量读出（旧版本保留可查）。
   const markdownArtifacts = [
@@ -758,19 +758,17 @@ describe('重新执行入口与终态视图', () => {
 
   afterEach(() => cleanup())
 
-  it('已完成任务提供重新执行入口：点击调用 startRerun 并进入创建页编辑态', async () => {
+  it('已完成生成任务不提供重新执行入口（用户反馈移除维持；填表专属恢复见上组用例）', async () => {
     apiMocks.tasks.get.mockResolvedValue(createGenerationSnapshot({ status: 'completed' }))
-    apiMocks.tasks.startRerun.mockResolvedValue(
-      // startRerun 语义：completed → draft（编辑态），旧产物保留在快照中。
-      createGenerationSnapshot({ status: 'draft', progress: 0 })
-    )
     await renderRerunResultView()
 
-    // completed 终态解锁"直接重跑"入口【阶段 7 步骤 7】：startRerun 后按共享状态
-    // 路由进入创建页 resume 形态（getTaskRoute 对 draft 的固定映射）。
-    await userEvent.setup().click(await screen.findByRole('button', { name: '重新执行' }))
-    expect(apiMocks.tasks.startRerun).toHaveBeenCalledWith('task-rerun')
-    expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+    // 重新执行入口的阶段 7 裁决【主会话，步骤 9】：仅填表任务恢复（REX-002 完整
+    // 重跑入口，偏离⑪收口）；生成任务维持 2026-09-06 按用户反馈的移除状态
+    //（generation-flow E2E 同口径锁定），不因填表侧恢复而连带回归。
+    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+    // 生成形态主操作不受影响：Markdown 正文与导出入口照常渲染。
+    expect(await screen.findByText('旧版本正文')).toBeInTheDocument()
   })
 
   it('已失败任务如实展示失败原因与旧版本产物，不提供结果页重新执行入口', async () => {
