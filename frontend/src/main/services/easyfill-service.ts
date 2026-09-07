@@ -42,7 +42,7 @@ import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
 import { createTaskApi, mapAnalysisResult, mapRemoteTaskError } from '../apis/task-api'
 import type { ResumeFieldSubmission } from '../apis/task-api'
-import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase, toStoredTime } from '../database'
+import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
 import { getOrCreateInstallId } from '../database/repositories/app-meta-repository'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
@@ -70,6 +70,7 @@ import type {
 } from '../database/repositories/task-repository'
 import { getTaskFiles, getTaskFilePathRef } from '../database/repositories/task-file-repository'
 import {
+  appendAuditAction,
   appendTaskEvent,
   getArtifactPathRef,
   listTaskArtifacts,
@@ -111,9 +112,9 @@ import type { LibraryFileStore } from './library-file-store'
 import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form-schema'
 // excel-writer 写入器【阶段 7 步骤 2 交付，本层只消费不修改】：real 确认链路的
 // 白名单写入与输出命名纯函数（OUT-001/OUT-002 的执行方在写入器，编排时序在服务层）。
-import { writeFilledWorkbook } from './excel-writer/write-filled-workbook'
+import { topLeftAddressOf, writeFilledWorkbook } from './excel-writer/write-filled-workbook'
 import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
-import { buildFilledOutputFileName } from './excel-writer/output-naming'
+import { buildFilledOutputFileName, buildFilledReportFileName } from './excel-writer/output-naming'
 import {
   GenerationStreamSessions,
   type GenerationStreamListener,
@@ -230,31 +231,6 @@ const LIBRARY_SOURCE_LINKED_EVENT = 'library_source_linked'
 
 /** 物理副本缺失的文件级错误码（组装态装饰写入，不升级为任务级错误）。 */
 const FILE_MISSING_ERROR_CODE = 'FILE_MISSING'
-
-/**
- * 契约活动动作枚举【阶段 7 步骤 6】：taskActivitySchema 的 action 四值字面量。
- * user_action 表允许更宽的审计动作（如 overwrite_confirmed，DDL 无 CHECK 约束），
- * 但 fillTaskStateSchema 在 IPC 出口校验 activities——契约外动作行必须从组装态
- * 过滤掉（审计事实保留在 user_action 表内，按任务查询仍可见）。
- */
-const CONTRACT_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
-  'review_saved',
-  'review_reopened',
-  'result_generated',
-  'exported'
-])
-
-/**
- * 覆盖确认审计行的 user_action 直写语句【阶段 7 步骤 6】：
- * 列清单与 task-record-repository 的 USER_ACTION_COLUMN_WHITELIST 逐列一致（白名单
- * 即实际写入列），仅由服务层组装 action/detail_json 形态——既有仓储方法
- * appendTaskActivity 固定收窄为契约活动（action 四值枚举 + detail_json 仅 summary），
- * 无法承载 overwrite_confirmed/{fields} 审计形态；新增仓储方法待主会话裁决前，
- * 按步骤 6 约定在服务层以同一白名单模式直写（值全部参数化绑定）。
- */
-const INSERT_OVERWRITE_CONFIRM_ACTION_SQL = `INSERT INTO user_action (
-  id, task_id, analysis_version_id, field_id, action, detail_json, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?)`
 
 /** 覆盖确认审计登记失败降级的 task_event 类型（审计尽力而为，不阻断已完成的确认）。 */
 const OVERWRITE_AUDIT_FAILED_EVENT = 'overwrite_confirm_audit_failed'
@@ -547,13 +523,9 @@ function repairStateFidelity(state: FillTaskState): FillTaskState {
   }
   // 契约外 user_action 审计行（如 overwrite_confirmed）不进入组装态 activities：
   // taskActivitySchema 的 action 是四值枚举，IPC 出口的 fillTaskStateSchema 校验会
-  // 拒绝整份状态（阶段 7 步骤 6）。审计事实仍完整保留在 user_action 表——
-  // 服务层直写、服务层读回过滤，两侧动作集合以 CONTRACT_ACTIVITY_ACTIONS 对齐。
-  if (state.activities) {
-    state.activities = state.activities.filter((activity) =>
-      CONTRACT_ACTIVITY_ACTIONS.has(activity.action)
-    )
-  }
+  // 拒绝整份状态（阶段 7 步骤 6）。该过滤已下沉到仓储读侧——loadAggregate 经
+  // listTaskActivities 映射时排除契约外动作（审计事实仍完整保留在 user_action 表），
+  // 服务层不再二次过滤。
   return state
 }
 
@@ -1855,12 +1827,12 @@ export class EasyFillService {
     const storedArtifacts = listTaskArtifacts(this.db, taskId)
     const artifactVersion =
       storedArtifacts.filter((artifact) => artifact.artifactType === 'output_excel').length + 1
-    const suffix = artifactVersion === 1 ? '' : `_v${artifactVersion}`
     // 填表完成路径置信目标已选定：originalFileName 缺省时回落目标文件名（契约放宽兜底）。
     const resultBaseName =
       current.originalFileName ?? current.targetFile?.fileName ?? '任务结果.xlsx'
-    const outputFileName = resultBaseName.replace(/\.xlsx$/i, `_已填写${suffix}.xlsx`)
-    const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
+    // 输出与报告命名统一走 excel-writer 的命名模块（与 real 链路同口径，产物名不漂移）。
+    const outputFileName = buildFilledOutputFileName(resultBaseName, artifactVersion)
+    const reportFileName = buildFilledReportFileName(resultBaseName, artifactVersion)
 
     // 输出 xlsx 占位：复制当前版本原件字节（mock 演示链路保持占位形态；real 模式的
     // 真实写入已由下方 confirmRemoteFillTask 接线）。原件来源经 locateOriginalRef
@@ -2041,8 +2013,8 @@ export class EasyFillService {
 
     // 服务端已收口：本地一次性落 completed（此前任何失败都不产生产物行）。
     const now = nowIso()
-    const suffix = outputVersion === 1 ? '' : `_v${outputVersion}`
-    const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
+    // 报告命名统一走 excel-writer 的命名模块（与 mock 链路同口径，产物名不漂移）。
+    const reportFileName = buildFilledReportFileName(resultBaseName, outputVersion)
     // 校验问题清单如实为空：确定性校验器属阶段 8（计划 §2.2 明确不做），
     // 本阶段 report 沿用 deriveFillReport 既有口径、issues 不虚构。
     const issues: FillTaskState['validationIssues'] = []
@@ -2207,8 +2179,9 @@ export class EasyFillService {
       const existingBook = await readWorkbook(existing, 'pending-output')
       const resultBook = await readWorkbook(result, 'pending-result')
       return fields.every((field) => {
-        // 写入只发生在 targetRange 左上格：比较面与写入面严格一致
-        const address = field.targetRange.split(':')[0]!.toUpperCase()
+        // 写入只发生在 targetRange 左上格：比较面与写入面严格一致（地址大写归一
+        // 口径收敛在 excel-writer 的 topLeftAddressOf，与写入器共用 A1 编解码）。
+        const address = topLeftAddressOf(field.targetRange)
         const valueOf = (book: typeof existingBook): string => {
           const sheet = book.sheets.find((item) => item.name === field.sheet)
           return sheet?.cells.find((cell) => cell.address === address)?.value ?? ''
@@ -2223,11 +2196,10 @@ export class EasyFillService {
 
   /**
    * 覆盖确认留痕【FRM-005】：确认成功时若存在"已有值被覆盖"字段（existingValue
-   * 非空且 ≠ finalValue 且 finalValue 非空），按 user_action 白名单直写一行
+   * 非空且 ≠ finalValue 且 finalValue 非空），经仓储 appendAuditAction 落一行
    * action=overwrite_confirmed、detail_json={fields:[fieldId...]} 的审计行
-   * （见 INSERT_OVERWRITE_CONFIRM_ACTION_SQL 注释：既有仓储方法无法承载该形态，
-   * 服务层组装、待主会话裁决是否下沉为仓储方法）。id 用 UUID 避开契约活动的
-   * "-activity-N" 序号空间（读回过滤后序号推算不漂移）。
+   * （SQL 与列白名单归 task-record-repository，本层只组装审计语义）。id 由仓储
+   * 生成 UUID，避开契约活动的 "-activity-N" 序号空间（读侧过滤后序号推算不漂移）。
    */
   private recordOverwriteConfirmation(state: FillTaskState, now: string): void {
     const schemaFields = state.formSchema?.fields ?? []
@@ -2245,17 +2217,12 @@ export class EasyFillService {
     if (overwritten.length === 0) return
     const versionId = getActiveAnalysisVersion(this.db, state.taskId)?.id ?? null
     try {
-      this.db
-        .prepare(INSERT_OVERWRITE_CONFIRM_ACTION_SQL)
-        .run(
-          randomUUID(),
-          state.taskId,
-          versionId,
-          null,
-          'overwrite_confirmed',
-          JSON.stringify({ fields: overwritten.map((decision) => decision.fieldId) }),
-          toStoredTime(now)
-        )
+      appendAuditAction(this.db, state.taskId, {
+        analysisVersionId: versionId,
+        action: 'overwrite_confirmed',
+        detailJson: { fields: overwritten.map((decision) => decision.fieldId) },
+        createdAt: now
+      })
     } catch (error) {
       // 审计尽力而为：completed 已落库，登记失败不回滚确认（导出活动同型先例），
       // 降级为 task_event 供排查，字段清单不进事件（控制敏感面）。

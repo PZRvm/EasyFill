@@ -1,12 +1,13 @@
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { nowStoredTime } from '../index'
+import { nowStoredTime, toStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
 import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import { insertAnalysisVersion } from './analysis-version-repository'
 import {
   USER_ACTION_COLUMN_WHITELIST,
+  appendAuditAction,
   appendTaskActivity,
   appendTaskEvent,
   appendValidationIssue,
@@ -170,6 +171,81 @@ describe('user_action ↔ TaskActivity', () => {
         createdAt: '2026-09-02T12:00:00.000+08:00'
       }
     ])
+  })
+})
+
+describe('appendAuditAction：契约外审计行', () => {
+  /** 直查 user_action 表取该任务首行（绕过 listTaskActivities 的读侧映射过滤）。 */
+  function readRawUserAction(taskId: string): Record<string, unknown> {
+    return db
+      .prepare('SELECT * FROM user_action WHERE task_id = ? ORDER BY rowid ASC')
+      .get(taskId) as Record<string, unknown>
+  }
+
+  it('写入后直查表 round-trip：列集合即白名单、值逐项还原（UUID id + detail 形态）', () => {
+    insertTaskWithVersion('task-1', 'version-1')
+    appendAuditAction(db, 'task-1', {
+      analysisVersionId: 'version-1',
+      action: 'overwrite_confirmed',
+      fieldId: 'field-申请表-B6',
+      detailJson: { fields: ['field-申请表-B6'] },
+      createdAt: '2026-09-02T12:00:00.000+08:00'
+    })
+
+    const row = readRawUserAction('task-1')
+    // 白名单即实际写入列（含顺序）：仓储外不可能出现白名单外的列被写入
+    expect(Object.keys(row)).toEqual([...USER_ACTION_COLUMN_WHITELIST])
+    // id 由仓储生成 UUID：避开契约活动的 "-activity-N" 序号空间
+    expect(row.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+    expect(row.task_id).toBe('task-1')
+    expect(row.analysis_version_id).toBe('version-1')
+    expect(row.field_id).toBe('field-申请表-B6')
+    expect(row.action).toBe('overwrite_confirmed')
+    // detailJson 由仓储统一 JSON 序列化，形态由调用方定义（如覆盖确认的 fields 清单）
+    expect(row.detail_json).toBe(JSON.stringify({ fields: ['field-申请表-B6'] }))
+    expect(row.created_at).toBe(toStoredTime('2026-09-02T12:00:00.000+08:00'))
+  })
+
+  it('无版本关联与缺省 fieldId：analysis_version_id/field_id 落 NULL', () => {
+    insertTaskRow('task-1')
+    appendAuditAction(db, 'task-1', {
+      analysisVersionId: null,
+      action: 'overwrite_confirmed',
+      detailJson: { fields: [] },
+      createdAt: '2026-09-02T12:00:00.000+08:00'
+    })
+
+    const row = readRawUserAction('task-1')
+    expect(row.analysis_version_id).toBeNull()
+    expect(row.field_id).toBeNull()
+  })
+
+  it('契约外动作经 listTaskActivities 读侧被排除，原始审计行仍保留在表内', () => {
+    insertTaskRow('task-1')
+    appendTaskActivity(db, 'task-1', {
+      activityId: 'task-1-activity-1',
+      action: 'result_generated',
+      summary: '已生成结果文件 v1',
+      createdAt: '2026-09-02T12:00:00.000+08:00'
+    })
+    appendAuditAction(db, 'task-1', {
+      analysisVersionId: null,
+      action: 'overwrite_confirmed',
+      detailJson: { fields: ['field-1'] },
+      createdAt: '2026-09-02T12:01:00.000+08:00'
+    })
+
+    // 读侧映射只保留契约动作闭集：审计行不进入 TaskActivity 形状
+    expect(listTaskActivities(db, 'task-1').map((activity) => activity.activityId)).toEqual([
+      'task-1-activity-1'
+    ])
+    // 原始行仍完整保留在 user_action 表（审计事实不丢，按任务直查仍可见）
+    const rawRows = db
+      .prepare('SELECT id, action FROM user_action WHERE task_id = ? ORDER BY rowid ASC')
+      .all('task-1') as Array<{ id: string; action: string }>
+    expect(rawRows.map((row) => row.action)).toEqual(['result_generated', 'overwrite_confirmed'])
+    // 审计行 id 是 UUID，不占用契约活动的序号空间（后续 appendActivity 序号不漂移）
+    expect(rawRows[1]!.id).not.toMatch(/-activity-\d+$/)
   })
 })
 

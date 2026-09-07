@@ -10,7 +10,10 @@ import { fromStoredTime, nowStoredTime, toStoredTime } from '../index'
 // 映射决策与安全规则：
 // - user_action ↔ 契约 TaskActivity：写入固定只触碰 USER_ACTION_COLUMN_WHITELIST
 //   列，summary 存入 detail_json（JSON 文本列）且不落任何凭据类字段；
-//   analysis_version_id 契约不携带，固定写 NULL；
+//   analysis_version_id 契约不携带，固定写 NULL；契约外审计动作（如
+//   overwrite_confirmed）经 appendAuditAction 写入（detail 形态由调用方定义），
+//   读侧 listTaskActivities 只映射契约动作闭集——映射不了的行在映射层排除，
+//   审计事实原样保留在表内；
 // - validation_issue ↔ 契约 ValidationIssue（report.ts）：analysis_version_id 与
 //   artifact_version 契约不携带，固定写 NULL，id 由仓储生成；
 // - task_artifact ↔ 契约 TaskArtifact + Main 内部超集 StoredTaskArtifact：
@@ -32,6 +35,19 @@ export const USER_ACTION_COLUMN_WHITELIST = [
   'detail_json',
   'created_at'
 ] as const
+
+/**
+ * 契约活动动作闭集（taskActivitySchema 的 action 字面量集合）。
+ * user_action 表的 action 列无 CHECK 约束，允许更宽的审计动作（如
+ * overwrite_confirmed）；listTaskActivities 是 user_action ↔ 契约 TaskActivity
+ * 的映射层，映射不了契约形状的动作行在读侧排除（审计事实仍完整保留在表内）。
+ */
+const CONTRACT_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
+  'review_saved',
+  'review_reopened',
+  'result_generated',
+  'exported'
+])
 
 /** 产物类型枚举，与 DDL CHECK 约束一致（002 起 markdown 用于生成任务产物）。 */
 export type TaskArtifactType = 'original_excel' | 'output_excel' | 'report' | 'preview' | 'markdown'
@@ -142,7 +158,46 @@ export function appendTaskActivity(
   )
 }
 
-/** 按任务时间序读取活动历史；detail_json 损坏时 summary 降级为空串而非抛错。 */
+/** 追加一条用户操作记录（活动历史）的输入形态：审计行由仓储生成 UUID id。 */
+export type NewAuditAction = {
+  /** 关联分析版本行 id；无版本关联时传 null（DDL 允许 NULL）。 */
+  analysisVersionId: string | null
+  /** 审计动作（契约外字面量，如 overwrite_confirmed；表列无 CHECK 约束）。 */
+  action: string
+  fieldId?: string
+  /** 审计明细（可序列化对象，如 { fields: [...] }）；由仓储统一 JSON 序列化。 */
+  detailJson: Record<string, unknown>
+  createdAt: string
+}
+
+/**
+ * 追加一条契约外审计行（如 overwrite_confirmed 覆盖确认留痕）。
+ * 与 appendTaskActivity 共用同一条白名单 INSERT 语句（列集合同构，值全部参数化
+ * 绑定）；id 由仓储生成 UUID，刻意避开契约活动的 "-activity-N" 序号空间——
+ * listTaskActivities 读侧排除契约外动作后，序号推算不因审计行漂移。
+ * detailJson 形态由调用方定义（仓储只负责序列化落 detail_json 列）。
+ */
+export function appendAuditAction(
+  db: Database.Database,
+  taskId: string,
+  audit: NewAuditAction
+): void {
+  db.prepare(INSERT_USER_ACTION_SQL).run(
+    randomUUID(),
+    taskId,
+    audit.analysisVersionId,
+    audit.fieldId ?? null,
+    audit.action,
+    JSON.stringify(audit.detailJson),
+    toStoredTime(audit.createdAt)
+  )
+}
+
+/**
+ * 按任务时间序读取活动历史；detail_json 损坏时 summary 降级为空串而非抛错。
+ * 契约外动作行（如审计动作）在映射层排除：taskActivitySchema 的 action 是四值
+ * 枚举，映射不了的行不进入契约形状（原始行仍保留在 user_action 表内）。
+ */
 export function listTaskActivities(db: Database.Database, taskId: string): TaskActivity[] {
   const rows = db
     .prepare(
@@ -150,16 +205,18 @@ export function listTaskActivities(db: Database.Database, taskId: string): TaskA
        WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`
     )
     .all(taskId) as UserActionRow[]
-  return rows.map((row) => {
-    const activity: TaskActivity = {
-      activityId: row.id,
-      action: row.action,
-      summary: readSummary(row.detail_json),
-      createdAt: fromStoredTime(row.created_at) as string
-    }
-    if (row.field_id !== null) activity.fieldId = row.field_id
-    return activity
-  })
+  return rows
+    .filter((row) => CONTRACT_ACTIVITY_ACTIONS.has(row.action))
+    .map((row) => {
+      const activity: TaskActivity = {
+        activityId: row.id,
+        action: row.action,
+        summary: readSummary(row.detail_json),
+        createdAt: fromStoredTime(row.created_at) as string
+      }
+      if (row.field_id !== null) activity.fieldId = row.field_id
+      return activity
+    })
 }
 
 /** 追加一条校验问题记录；id 由仓储生成，type/severity 非法值由 DDL CHECK 拒绝。 */

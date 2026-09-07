@@ -4,7 +4,11 @@ import { join } from 'node:path'
 import ExcelJS from 'exceljs'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { buildFormSchema, readWorkbook } from '../form-schema'
-import { writeFilledWorkbook, type FilledFieldWrite } from './write-filled-workbook'
+import {
+  writeFilledWorkbook,
+  topLeftAddressOf,
+  type FilledFieldWrite
+} from './write-filled-workbook'
 
 // Excel 写入器单测【阶段 7 步骤 2】
 //
@@ -32,6 +36,16 @@ const scenario1FixturePath = join(
 const captureAsyncError = async (promise: Promise<unknown>): Promise<unknown> => {
   try {
     await promise
+  } catch (error) {
+    return error
+  }
+  return undefined
+}
+
+/** 捕获同步抛出的错误对象（同上，纯函数入参错误用）。 */
+const captureSyncError = (fn: () => unknown): unknown => {
+  try {
+    fn()
   } catch (error) {
     return error
   }
@@ -556,6 +570,27 @@ describe('writeFilledWorkbook：原件不变量', () => {
     expect(sha256(richOriginal)).toBe(beforeHash)
     // 产物是写入了值的新字节，而非原件的引用或副本
     expect(output.equals(richOriginal)).toBe(false)
+  })
+})
+
+describe('topLeftAddressOf：targetRange 左上格口径', () => {
+  it('单地址形态（Form Schema 常规形态）：原样返回（大写归一）', () => {
+    expect(topLeftAddressOf('C3')).toBe('C3')
+    expect(topLeftAddressOf('AB12')).toBe('AB12')
+  })
+
+  it('小写地址归一为大写（与旧内联 split+toUpperCase 同口径）', () => {
+    expect(topLeftAddressOf('c3')).toBe('C3')
+  })
+
+  it('区域串形态取冒号前段左上格（与写入面严格一致）', () => {
+    expect(topLeftAddressOf('C11:E14')).toBe('C11')
+  })
+
+  it('非法形态 → INTERNAL_ERROR（调用方按安全默认处理）', () => {
+    expect(captureSyncError(() => topLeftAddressOf('not-a-range'))).toMatchObject({
+      code: 'INTERNAL_ERROR'
+    })
   })
 })
 

@@ -36,8 +36,11 @@
   的字段集合复核（field_id 集合完全一致，不信任客户端自述）通过后，落
   resumed 检查点（``user_input_json`` 列的首个写入方：fields 裸列表 +
   output 产物事实，不含来源正文/提示词/完整决策快照）并经状态机唯一新增
-  边 analyzed → completed 收口；幂等重发同载荷零写入直接返回同一 200，
-  completed 携新输入再确认 append 新检查点仍 200。Excel 写入在客户端完成
+  边 analyzed → completed 收口（检查点与状态更新同一事务原子提交，事务内
+  重读任务行防并发取消被覆盖）；幂等重发同载荷零写入直接返回同一 200（短路
+  不依赖任务行状态，同时覆盖"检查点已落、状态未更"的崩溃窗口残留），
+  completed 携新输入再确认 append 新检查点仍 200，并发撞检查点唯一约束时
+  按等价短路/重算序号容错、不以裸 500 收场。Excel 写入在客户端完成
   （PRD §3.3），本链路不触碰 Provider 与执行服务、无 markdown 产物语义，
   日志与 request_summary 只落计数与标识、不落字段值。
 """
@@ -54,6 +57,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.agent.adaptation.embedded_images import (
@@ -111,7 +115,8 @@ from src.errors import (
     INTERNAL_ERROR_MESSAGE,
     EasyFillError,
 )
-from src.persistence.models import RemoteTask, beijing_now
+from src.persistence.db import with_transaction
+from src.persistence.models import RemoteTask, WorkflowCheckpoint, beijing_now
 from src.persistence.repositories import RemoteTaskRepository, WorkflowCheckpointRepository
 
 _logger = logging.getLogger(__name__)
@@ -163,6 +168,16 @@ RESUME_FIELDS_MISMATCH_MESSAGE = "提交的字段集合与分析决策不一致�
 # output 产物事实）。与 graph.py 的 CHECKPOINT_ANALYZED 同口径以字面量 +
 # 注释锚定（graph 只读复用本模块的协议与常量，反向 import 会成环）。
 RESUME_CHECKPOINT_STATE = "resumed"
+
+# resume 追加写入的最大尝试次数（M1 并发容错）：并发 resume 撞检查点唯一约束
+# uq_workflow_checkpoint_task_version_step（MySQL 1062）时——等价载荷按幂等
+# 短路收尾、异载荷按当前最大序号重算 +1 重试。本地单用户后端下双发已是
+# 极端场景，连续 3 次撞号视为异常并发密度，IntegrityError 如实上抛。
+_RESUME_APPEND_MAX_ATTEMPTS = 3
+
+# MySQL 重复键错误码（pymysql IntegrityError.orig.args 首元素）：用于把
+# "检查点唯一约束撞号"与其他完整性异常（外键等）区分开，后者不做容错吞并
+_MYSQL_DUPLICATE_ENTRY_CODE = 1062
 
 
 # ============================================================================
@@ -1938,14 +1953,22 @@ class TaskService:
 
         通过后写 resumed 检查点（``user_input_json`` 列的首个写入方：fields
         裸列表 + output 产物事实；不含来源正文、提示词与完整决策快照），再经
-        状态机唯一新增边 analyzed → completed 收口。
+        状态机唯一新增边 analyzed → completed 收口。两步写入在同一 session
+        事务内原子提交（M1：消除"检查点已落、状态未更"的崩溃半写窗口），
+        且事务内先重读任务行校验状态仍为 analyzed|completed——并发取消等
+        流转 → 409 整笔回滚零写入。
 
-        幂等与再确认（阶段 7 契约点 2）：
-        - completed 且该版本最近检查点为 resumed 且存储的 user_input_json 与
-          本次载荷等价（fields 按 field_id 排序的规范化形态比对，字段重排视为
-          等价）→ 直接返回同一 200，不写新检查点；
-        - completed 但载荷不同（重开审核改值再确认）→ append 新 resumed 检查点
-          （version = 该（任务，分析版本）既有最大序号 + 1），仍 200。
+        幂等与再确认（阶段 7 契约点 2 + M1 放宽）：
+        - 该版本最近检查点为 resumed 且存储的 user_input_json 与本次载荷
+          等价（fields 按 field_id 排序的规范化形态比对，字段重排视为等价）
+          → 直接返回同一 200，不写新检查点。短路不依赖任务行状态——同时
+          覆盖"completed 后重发同载荷"与"检查点已落、状态未更"的崩溃窗口
+          残留（后者顺带把 analyzed 补收口为 completed，返回载荷不说谎）；
+        - completed 但载荷不同（重开审核改值再确认）→ append 新 resumed
+          检查点（version = 该（任务，分析版本）既有最大序号 + 1），仍 200；
+        - 并发同载荷双提交时后到事务撞检查点唯一约束 → 重读做等价判定：
+          等价按幂等短路收尾、真不同输入按当前最大序号重算 +1 重新 append，
+          绝不以 IntegrityError 裸 500 收场。
 
         本链路不触碰 Provider 与执行服务（Excel 写入在客户端完成，服务端只
         收口与留痕）：无 markdown 产物语义、不发布任何总线事件，日志与
@@ -2020,30 +2043,30 @@ class TaskService:
         }
 
         checkpoints = self._checkpoints.list_by_task_version(task.id, task.analysis_version)
-        # 幂等短路：completed + 该版本最近检查点即本次等价确认 → 同一 200 零写入
-        # （仓储按 version 升序返回，末位即最近检查点）
-        if task.status == STATUS_COMPLETED and checkpoints:
-            latest = checkpoints[-1]
-            if (
-                latest.workflow_state == RESUME_CHECKPOINT_STATE
-                and latest.user_input_json == user_input
-            ):
-                return _resume_accepted_payload(task)
+        # 幂等短路（M1 放宽口径，不依赖任务行状态）：该（任务，分析版本）最近
+        # 检查点（仓储按 version 升序返回，末位即最大序号行）为 resumed 且存储
+        # 的 user_input_json 与本次载荷等价（fields 已按 field_id 排序的规范化
+        # 形态比对，字段重排视为等价）→ 直接返回同一 200，不追加检查点行。
+        # 除既有"completed 后重发同载荷"场景外，重点覆盖崩溃窗口残留：检查点
+        # 已落而状态未更（单事务化之前的历史半写）时重试同样短路，不再追加
+        # 重复行；completed 且载荷不同 → append 语义照旧（走下方写路径）。
+        if checkpoints and self._is_equivalent_resumed(checkpoints[-1], user_input):
+            # 状态自愈：短路命中但任务行仍处 analyzed（崩溃窗口残留）时，补走
+            # 唯一前进边 analyzed → completed——检查点已证明该次确认被受理，
+            # 返回载荷的 status=completed 不对数据库说谎；自愈事务内同样重读
+            # 校验状态（并发取消 → 409，与写路径同口径）
+            if task.status == STATUS_ANALYZED:
+                self._heal_resume_status(task.id)
+            return _resume_accepted_payload(task)
 
-        # 检查点先行落库（version = 既有最大序号 + 1，仓储 save 纯插入语义）：
-        # 并发同 (task, analysis_version, version) 的重复保存由唯一约束拒绝
-        # （IntegrityError 如实上抛，客户端重试即命中上方幂等短路），不做覆盖
-        next_version = max((row.version for row in checkpoints), default=0) + 1
-        self._checkpoints.save(
-            remote_task_id=task.id,
-            analysis_version=task.analysis_version,
-            version=next_version,
-            workflow_state=RESUME_CHECKPOINT_STATE,
-            user_input_json=user_input,
-            # 请求摘要只落标识（request_id），字段值禁入（纯度负向断言约束）
-            request_summary_json={"request_id": request_id},
-        )
+        # 写路径（M1 单事务原子提交）：resumed 检查点落库与 analyzed →
+        # completed 状态收口合并到同一 session 事务（仓储方法均传入该
+        # session，提交/回滚由本层 with_transaction 统一裁决），任一步失败
+        # 整体回滚，消除"检查点已落、状态未更"的崩溃窗口；并发同载荷双
+        # 提交时后到者撞唯一约束，由 _append_resumed_with_retry 容错收尾。
+        next_version = self._append_resumed_with_retry(task, user_input, request_id)
         # 日志只落标识与计数：任务/版本/字段数/检查点序号，不落任何字段值
+        # （置于事务提交之后，避免回滚路径留下虚假的"收口完成"日志）
         _logger.info(
             "resume 收口完成：task=%s analysis_version=%s fields=%d checkpoint_version=%d",
             task.id,
@@ -2051,14 +2074,150 @@ class TaskService:
             len(payload.fields),
             next_version,
         )
-
-        # 状态收口：首次确认经状态机唯一新增边 analyzed → completed（显式过
-        # 转移表守卫，防转移表未来变更悄悄放过非法方向）；completed 再确认
-        # 已是终态，幂等/追加语义不经转移表（终态封闭，不重复写状态行）
-        if task.status == STATUS_ANALYZED:
-            ensure_transition(task.status, STATUS_COMPLETED)
-            self._tasks.update_status(task.id, status=STATUS_COMPLETED, error_code=None)
         return _resume_accepted_payload(task)
+
+    # ---- resume 收口内部工具（M1：事务边界、幂等与并发容错） -----------------
+
+    @staticmethod
+    def _is_equivalent_resumed(checkpoint: WorkflowCheckpoint, user_input: dict[str, Any]) -> bool:
+        """判定检查点是否为"与本次载荷等价的 resumed 确认"（幂等短路条件）。
+
+        user_input 双方都是规范化形态（存储侧由本链路写入时按 field_id 排序，
+        本次侧刚完成同样规范化），字典等值比较与键序无关——字段重排视为等价。
+        """
+        return (
+            checkpoint.workflow_state == RESUME_CHECKPOINT_STATE
+            and checkpoint.user_input_json == user_input
+        )
+
+    def _heal_resume_status(self, task_id: str) -> None:
+        """幂等短路命中且任务行仍处 analyzed 时的状态补收口（崩溃窗口自愈）。
+
+        单独开一个事务只做状态更新（不追加检查点——等价行已存在）：事务内
+        先重读任务行，状态已被并发流转出 analyzed|completed（如取消）→ 409
+        零写入；仍是 analyzed → 补走状态机唯一前进边；已 completed → 幂等
+        跳过（不重复写状态行）。
+        """
+        with self._session_factory() as session, with_transaction(session):
+            fresh = self._tasks.find_by_id(task_id, session=session)
+            if fresh is None:
+                raise EasyFillError(
+                    CODE_TASK_NOT_FOUND,
+                    TASK_NOT_FOUND_MESSAGE,
+                    status_code=404,
+                    retryable=False,
+                )
+            if fresh.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
+                raise EasyFillError(
+                    CODE_TASK_INVALID_STATE,
+                    RESUME_STATE_MESSAGE,
+                    status_code=409,
+                    retryable=False,
+                    details={
+                        "current_status": fresh.status,
+                        "reason": "resume_requires_analyzed_or_completed",
+                    },
+                )
+            if fresh.status == STATUS_ANALYZED:
+                ensure_transition(fresh.status, STATUS_COMPLETED)
+                self._tasks.update_status(
+                    task_id, status=STATUS_COMPLETED, error_code=None, session=session
+                )
+
+    def _append_resumed_with_retry(
+        self,
+        task: RemoteTask,
+        user_input: dict[str, Any],
+        request_id: str,
+    ) -> int:
+        """resumed 检查点 + 状态收口的追加写入（含唯一约束撞号容错），返回序号。
+
+        并发容错语义（M1）：并发 resume 使后提交事务撞
+        uq_workflow_checkpoint_task_version_step（事务已被 with_transaction
+        整笔回滚）→ 重读最近检查点做等价判定：
+        - 等价（并发同载荷）→ 按幂等短路收尾（200，零追加；analyzed 残留时
+          自愈状态），绝不让并发同载荷以 IntegrityError 裸 500 收场；
+        - 不等价（真不同输入并发撞号）→ 下一轮按事务内当前最大序号重算 +1
+          重新 append；连续 _RESUME_APPEND_MAX_ATTEMPTS 次撞号或非重复键类
+          完整性异常（外键等）→ 如实上抛。
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._append_resumed_once(task, user_input, request_id)
+            except IntegrityError as error:
+                if not _is_duplicate_entry_error(error) or attempt >= _RESUME_APPEND_MAX_ATTEMPTS:
+                    raise
+                latest_rows = self._checkpoints.list_by_task_version(task.id, task.analysis_version)
+                if latest_rows and self._is_equivalent_resumed(latest_rows[-1], user_input):
+                    # 并发同载荷：先提交方已落等价检查点，后到者短路收尾
+                    if task.status == STATUS_ANALYZED:
+                        self._heal_resume_status(task.id)
+                    return latest_rows[-1].version
+                # 真不同输入撞号：进入下一轮（重读当前最大序号后重新 append）
+
+    def _append_resumed_once(
+        self,
+        task: RemoteTask,
+        user_input: dict[str, Any],
+        request_id: str,
+    ) -> int:
+        """resumed 检查点与状态收口的单事务写入（一次尝试），返回检查点序号。
+
+        事务内顺序：重读任务行校验 → 检查点插入 → 状态更新，任一步失败整体
+        回滚（半写不落库）。version 在事务内重读该（任务，分析版本）当前
+        最大序号后 +1（纯插入语义，不做覆盖）——并发撞号由唯一约束暴露，
+        由调用方的重试/短路逻辑收尾。
+        """
+        with self._session_factory() as session, with_transaction(session):
+            # cancel 交错防线（写前重读，不复用请求开始时的内存快照）：任务
+            # 已被并发流转出 analyzed|completed（如取消）→ 409 整笔回滚，防止
+            # resume 把已取消任务覆盖为 completed。restart_version 派生新
+            # Analysis Version 必经 created 态重置，状态校验同时覆盖了分析
+            # 版本漂移（版本漂移时状态必不在合法集），无需重复比对版本列。
+            fresh = self._tasks.find_by_id(task.id, session=session)
+            if fresh is None:
+                raise EasyFillError(
+                    CODE_TASK_NOT_FOUND,
+                    TASK_NOT_FOUND_MESSAGE,
+                    status_code=404,
+                    retryable=False,
+                )
+            if fresh.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
+                raise EasyFillError(
+                    CODE_TASK_INVALID_STATE,
+                    RESUME_STATE_MESSAGE,
+                    status_code=409,
+                    retryable=False,
+                    details={
+                        "current_status": fresh.status,
+                        "reason": "resume_requires_analyzed_or_completed",
+                    },
+                )
+            existing = self._checkpoints.list_by_task_version(
+                task.id, task.analysis_version, session=session
+            )
+            next_version = max((row.version for row in existing), default=0) + 1
+            self._checkpoints.save(
+                remote_task_id=task.id,
+                analysis_version=task.analysis_version,
+                version=next_version,
+                workflow_state=RESUME_CHECKPOINT_STATE,
+                user_input_json=user_input,
+                # 请求摘要只落标识（request_id），字段值禁入（纯度负向断言约束）
+                request_summary_json={"request_id": request_id},
+                session=session,
+            )
+            # 状态收口：首次确认经状态机唯一新增边 analyzed → completed（显式过
+            # 转移表守卫，防转移表未来变更悄悄放过非法方向）；completed 再确认
+            # 已是终态，幂等/追加语义不经转移表（终态封闭，不重复写状态行）
+            if fresh.status == STATUS_ANALYZED:
+                ensure_transition(fresh.status, STATUS_COMPLETED)
+                self._tasks.update_status(
+                    task.id, status=STATUS_COMPLETED, error_code=None, session=session
+                )
+            return next_version
 
     # ---- 内部工具 -----------------------------------------------------------
 
@@ -2215,6 +2374,17 @@ def _field_draft_accepted_payload(
         "request_id": request_id,
         "stream_path": f"/api/tasks/{task.id}/events",
     }
+
+
+def _is_duplicate_entry_error(error: IntegrityError) -> bool:
+    """判定 IntegrityError 是否为 MySQL 重复键（1062）——检查点唯一约束撞号。
+
+    本写事务只插入 workflow_checkpoint 一张表，1062 即并发 resume 撞
+    uq_workflow_checkpoint_task_version_step 的可容错信号；其余完整性异常
+    （外键缺失等）返回 False，由调用方原样上抛，不做静默吞并。
+    """
+    args = getattr(error.orig, "args", ())
+    return bool(args) and args[0] == _MYSQL_DUPLICATE_ENTRY_CODE
 
 
 def _resume_accepted_payload(task: RemoteTask) -> dict[str, Any]:

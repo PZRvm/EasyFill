@@ -11,10 +11,20 @@
   markdown 产物语义；
 - 幂等与再确认：同载荷重发零写入；改值再确认 append 新行（version+1）；
   字段重排视为等价载荷（规范化比对）。
+
+M1 增补（resume 收口链路审查修复）：
+- 崩溃窗口幂等：检查点已落 resumed、状态仍 analyzed（直接经仓储 save 模拟
+  单事务化之前的历史半写）时重发同载荷 → 同一返回、零新增检查点行，任务行
+  被自愈补收口为 completed；
+- 并发同载荷：两个线程经真实 MySQL 并发 resume 同任务同载荷 → 两者均成功
+  返回同一收口载荷、检查点恰一行（唯一约束 + 等价短路容错，不裸抛）；
+- cancel 交错：请求开始后、写入前任务被并发取消（借 _load_analysis_result
+  读缝改库模拟）→ 写事务内重读校验命中 → 409 零写入。
 """
 
 import json
 import logging
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -23,6 +33,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.tasks.schema.resume import ResumeTriggerData
 from src.api.tasks.service.task_service import RESUME_CHECKPOINT_STATE, TaskService
+from src.errors import EasyFillError
 from src.persistence.db import create_database_engine, create_session_factory
 from src.persistence.models import ModelBase, RemoteTask
 from src.persistence.repositories import (
@@ -333,3 +344,169 @@ class TestResumedCheckpointIdempotency:
         )
         _resume(service, user_id, task_id, reordered)
         assert _row_views(_checkpoints(session_factory, task_id)) == _row_views(rows_after_first)
+
+
+# ============================================================================
+# M1 增补：崩溃窗口幂等 / 并发同载荷容错 / cancel 交错防线
+# ============================================================================
+
+
+def _normalized_user_input() -> dict:
+    """_payload() 默认载荷经服务端规范化后的存储形态（fields 按 field_id 排序
+    的四键条目 + output 事实）——用于经仓储直接落"半写"检查点行。"""
+    return {
+        "fields": [
+            {
+                "field_id": "field_name",
+                "action": "manual_input",
+                "final_value": FINAL_VALUE_NAME,
+                "user_modified": True,
+            },
+            {
+                "field_id": "field_phone",
+                "action": "keep_empty",
+                "final_value": None,
+                "user_modified": False,
+            },
+        ],
+        "output": {"file_name": OUTPUT_FILE_NAME, "content_hash": OUTPUT_CONTENT_HASH},
+    }
+
+
+class TestResumeCrashWindowIdempotency:
+    def test_half_written_checkpoint_retry_short_circuits(
+        self, service, session_factory, analyzed_seed
+    ):
+        """崩溃窗口幂等（M1-①）：检查点已落 resumed、状态仍 analyzed（直接经
+        仓储 save 一个 resumed 检查点，模拟单事务化之前"save 已提交、状态更新
+        未提交"的半写）后重发同载荷 resume → 同一返回、不追加检查点行，任务行
+        被自愈补收口为 completed（返回载荷的 status=completed 不对库说谎）。"""
+        user_id, task_id = analyzed_seed
+        WorkflowCheckpointRepository(session_factory).save(
+            remote_task_id=task_id,
+            analysis_version=1,
+            version=SEED_CHECKPOINT_VERSION + 1,
+            workflow_state=RESUME_CHECKPOINT_STATE,
+            user_input_json=_normalized_user_input(),
+        )
+        rows_before = _checkpoints(session_factory, task_id)
+        assert [row.workflow_state for row in rows_before] == ["analyzed", RESUME_CHECKPOINT_STATE]
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "analyzed"
+
+        result = _resume(service, user_id, task_id, _payload())
+
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+        # 幂等：检查点零新增（仍是种子 analyzed 行 + 半写 resumed 行）
+        assert _row_views(_checkpoints(session_factory, task_id)) == _row_views(rows_before)
+        # 状态自愈：任务行补走 analyzed → completed 收口
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "completed"
+
+    def test_half_written_checkpoint_different_payload_appends(
+        self, service, session_factory, analyzed_seed
+    ):
+        """崩溃窗口 + 新输入：状态仍 analyzed、最近 resumed 检查点与本次载荷
+        不等价 → 走普通 append 路径（version 按当前最大序号 +1），单事务内一并
+        完成状态收口。"""
+        user_id, task_id = analyzed_seed
+        WorkflowCheckpointRepository(session_factory).save(
+            remote_task_id=task_id,
+            analysis_version=1,
+            version=SEED_CHECKPOINT_VERSION + 1,
+            workflow_state=RESUME_CHECKPOINT_STATE,
+            user_input_json=_normalized_user_input(),
+        )
+
+        changed = _payload(
+            fields=[
+                {
+                    "field_id": "field_name",
+                    "action": "manual_input",
+                    "final_value": "崩溃窗口后改的新值",
+                    "user_modified": True,
+                },
+                {"field_id": "field_phone", "action": "keep_empty", "user_modified": False},
+            ]
+        )
+        result = _resume(service, user_id, task_id, changed)
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+
+        rows = _checkpoints(session_factory, task_id)
+        resumed = [row for row in rows if row.workflow_state == RESUME_CHECKPOINT_STATE]
+        assert len(resumed) == 2
+        assert resumed[1].version == SEED_CHECKPOINT_VERSION + 2
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "completed"
+
+
+class TestResumeConcurrentSamePayload:
+    def test_concurrent_same_payload_both_succeed_single_row(
+        self, service, session_factory, analyzed_seed
+    ):
+        """并发同载荷（M1-③）：两个线程经真实 MySQL 并发 resume 同任务同载荷 →
+        两者均成功返回同一收口载荷（不抛 IntegrityError 裸 500），检查点恰一行
+        ——无论并发交错落进"先提交 + 后到者等价短路"还是"两者顺序执行后命中
+        幂等短路"，结果保证一致。"""
+        user_id, task_id = analyzed_seed
+        payload = _payload()
+        barrier = threading.Barrier(2)
+        results: dict[int, dict] = {}
+        errors: dict[int, BaseException] = {}
+
+        def worker() -> None:
+            barrier.wait(timeout=10)
+            try:
+                results[threading.get_ident()] = _resume(service, user_id, task_id, payload)
+            except BaseException as error:  # noqa: BLE001 —— 任意异常都收集后统一断言失败
+                errors[threading.get_ident()] = error
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not threads[0].is_alive() and not threads[1].is_alive(), "并发线程应在超时内收尾"
+        assert not errors, f"并发同载荷 resume 不应抛错：{errors}"
+
+        accepted = {"task_id": task_id, "status": "completed", "analysis_version": 1}
+        assert list(results.values()) == [accepted, accepted]
+
+        rows = _checkpoints(session_factory, task_id)
+        resumed = [row for row in rows if row.workflow_state == RESUME_CHECKPOINT_STATE]
+        assert len(resumed) == 1, "并发同载荷应只落一行 resumed 检查点"
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "completed"
+
+
+class TestResumeCancelInterleave:
+    def test_cancelled_during_request_rejected_409_zero_write(
+        self, service, session_factory, analyzed_seed, monkeypatch
+    ):
+        """cancel 交错（M1-②）：请求开始读入 analyzed 快照后、写事务提交前任务
+        被并发取消（借字段复核的 _load_analysis_result 读缝改库，模拟真实交错）
+        → 写事务内重读任务行校验命中 → 409 整笔回滚：状态保持 cancelled、无
+        resumed 检查点（resume 绝不覆盖已取消任务为 completed）。"""
+        user_id, task_id = analyzed_seed
+        original_load = TaskService._load_analysis_result
+
+        def cancel_then_load(inner_self, task):
+            # 模拟并发 cancel：归属/状态守卫读入快照（analyzed）之后、写事务
+            # 之前，经独立会话把任务行流转为 cancelled
+            RemoteTaskRepository(session_factory).update_status(task.id, status="cancelled")
+            return original_load(inner_self, task)
+
+        monkeypatch.setattr(TaskService, "_load_analysis_result", cancel_then_load)
+
+        with pytest.raises(EasyFillError) as exc_info:
+            _resume(service, user_id, task_id, _payload())
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == "TASK_INVALID_STATE"
+        assert exc_info.value.details["reason"] == "resume_requires_analyzed_or_completed"
+        assert exc_info.value.details["current_status"] == "cancelled"
+
+        # 零写入：状态保持 cancelled、检查点只有种子 analyzed 行
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "cancelled"
+        states_after = [row.workflow_state for row in _checkpoints(session_factory, task_id)]
+        assert states_after == ["analyzed"]

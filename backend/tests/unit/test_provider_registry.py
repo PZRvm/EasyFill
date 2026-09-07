@@ -10,7 +10,10 @@
 - School 占位 Provider 无法通过检查链（NotImplemented 短路）；
 - is_active 三值语义（2026-09-04 MySQL 基线冻结）：激活=True、失活/历史=NULL，
   (provider_id, is_active) 唯一索引忽略 NULL——activate→停用→再 activate
-  全周期不违反唯一约束。
+  全周期不违反唯一约束；
+- 同 Provider 版本漂移后重复激活（2026-09-07 修复回归）：激活行切换必须
+  "先腾位（旧行置 NULL 并 flush）、后占位（新行置 TRUE）"，与主键序无关，
+  否则按主键序 flush 时瞬时双 TRUE 行撞 uq_provider_config_active。
 
 测试环境：每用例独立 MySQL schema（mysql_schema fixture，create_all 建表，
 与迁移链同构），探针 Provider 注入 Registry 构造缝，零网络调用。
@@ -68,6 +71,13 @@ from src.persistence.repositories import (
 
 # 固定测试时钟：审计/检查时间确定性
 FIXED_NOW = datetime(2026, 9, 3, 12, 0, 0)
+
+# 主键字典序极值（合法 uuid4 形状：版本位 4、变体位 8）：用于把
+# provider_config 旧行/新行的 flush 排序钉死——SQLAlchemy 单元工作按主键
+# 升序下发 UPDATE，随机 uuid4 下"新行排在旧行之前"约一半概率命中，
+# 钉死极值后可确定性复现按主键序 flush 引发的唯一索引瞬时冲突。
+MAX_SORTING_CONFIG_ID = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+MIN_SORTING_CONFIG_ID = "00000000-0000-4000-8000-000000000000"
 
 
 class ProbeProvider:
@@ -182,6 +192,28 @@ class ProbeProvider:
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted_files.append(file_id)
+
+
+class DriftingProbeProvider(ProbeProvider):
+    """可制造版本漂移的探针：descriptor.model_id 可在两次激活之间切换。
+
+    等价于真实场景中 EASYFILL_BAILIAN_MODEL_ID 变更导致描述符漂移
+    （2026-09-06 阶段 7 Apifox 同步实测的触发条件）：Registry 按
+    (adapter_version, capability_version, model_id) 判定同 Provider 版本
+    漂移，走"插入新行 + 切换激活"路径。经构造缝注入漂移语义，保持本
+    文件零网络调用的测试口径。
+    """
+
+    def __init__(self, provider_id: str = "probe", *, model_id: str = "probe-model-v1") -> None:
+        super().__init__(provider_id)
+        self.current_model_id = model_id
+
+    def drift_model_id(self, model_id: str) -> None:
+        """切换描述符模型 ID，制造下一次激活的版本漂移。"""
+        self.current_model_id = model_id
+
+    def descriptor(self) -> ProviderDescriptor:
+        return super().descriptor().model_copy(update={"model_id": self.current_model_id})
 
 
 @pytest.fixture()
@@ -374,6 +406,48 @@ class TestActivation:
         mock_rows = [row for row in rows if row.provider_id == "mock"]
         assert len(mock_rows) == 2  # 一条 NULL 历史行 + 一条激活行
         assert all(row.is_active is None for row in mock_rows if row.id != active_rows[0].id)
+
+    def test_repeated_activation_after_version_drift_keeps_unique_index(
+        self, session_factory, monkeypatch
+    ):
+        """版本漂移后重复激活同 Provider：先腾位后占位，不撞 uq_provider_config_active。
+
+        缺陷背景（2026-09-07 审查裁决二）：_switch_active_row 对旧行 set_inactive
+        与新行 set_active 的两条 UPDATE 攒到 commit 时由 SQLAlchemy 单元工作
+        按主键序统一 flush——新行主键字典序在旧行之前时，"SET is_active=TRUE"
+        先于旧行"SET is_active=NULL"下发，MySQL 逐语句即时校验唯一索引
+        (provider_id, is_active)，瞬时出现两行 (provider_id, TRUE) 即撞
+        uq_provider_config_active（IntegrityError）。本用例把旧行/新行主键
+        钉死为字典序最大/最小，使新行必然先 flush，修复前稳定复现。
+        """
+        probe = DriftingProbeProvider()
+        registry = _registry(session_factory, {"probe": probe})
+        # 钉死两次插入的 provider_config 主键：旧行取字典序最大、漂移后的
+        # 新行取最小——新行 UPDATE 必然先于旧行 UPDATE 被 flush。
+        # 注意 CallableColumnDefault 会把零参可调用包装成单参（ctx）形式，
+        # 替换 arg 时必须保持单参签名
+        config_ids = iter((MAX_SORTING_CONFIG_ID, MIN_SORTING_CONFIG_ID))
+        monkeypatch.setattr(
+            ProviderConfig.__table__.columns["id"].default, "arg", lambda ctx: next(config_ids)
+        )
+        registry.activate("probe", operator="tester")
+        # 版本漂移（model_id 切换）后重复激活同 Provider：插入新行并切换激活
+        probe.drift_model_id("probe-model-v2")
+        status = registry.activate("probe", operator="tester")
+
+        # 激活成功且全局至多一条激活行，新行承载漂移后的模型 ID
+        assert status.provider_id == "probe"
+        assert status.model_id == "probe-model-v2"
+        rows = _config_rows(session_factory)
+        active_rows = [row for row in rows if row.is_active is True]
+        assert len(active_rows) == 1
+        assert active_rows[0].model_id == "probe-model-v2"
+        # 旧行保留为历史行（is_active=NULL，永不写 False），历史行恰好一条
+        assert len(rows) == 2
+        assert all(row.is_active is None for row in rows if row.id != active_rows[0].id)
+        # 审计：两次 activate 均成功落账
+        audits = [row for row in _audit_rows(session_factory) if row.action == "activate"]
+        assert [row.result_code for row in audits] == [AUDIT_OK, AUDIT_OK]
 
     def test_bailian_activation_without_key_fails_at_config(self, session_factory):
         # 未配置百炼 Key：config 检查失败，激活被拒且不落配置行

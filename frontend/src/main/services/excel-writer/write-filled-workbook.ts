@@ -1,6 +1,12 @@
 import ExcelJS from 'exceljs'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
-import { decodeA1Address, decodeA1Range, type A1Range } from '../form-schema/read-workbook'
+import { ISO_DATE_PATTERN } from '../form-schema/build-form-schema'
+import {
+  decodeA1Address,
+  decodeA1Range,
+  encodeA1Address,
+  type A1Range
+} from '../form-schema/read-workbook'
 
 // Excel 写入器模块【阶段 7 步骤 2】
 //
@@ -12,7 +18,8 @@ import { decodeA1Address, decodeA1Range, type A1Range } from '../form-schema/rea
 // 白名单口径（OUT-001/FRM-004）：fields 的 (sheet, targetRange) 集合即白名单本体，
 // 由调用方按 Form Schema 组装；写入只发生在每个 targetRange 的左上格（合并区只写
 // master 格），绝不动任何其他单元格。A1 编解码复用 form-schema/read-workbook 导出
-// 的 decodeA1Address/decodeA1Range（只读依赖，不修改该模块）。
+// 的 decodeA1Address/decodeA1Range/encodeA1Address，日期形态复用 build-form-schema
+// 导出的 ISO_DATE_PATTERN（只读依赖，不修改该模块）。
 //
 // 两阶段时序（拒绝整次、零写入副作用）：先对全部字段完成位置复核与类型转换，
 // 全部通过后才写任何单元格——任一字段失败即抛错、不产出输出字节，不会出现
@@ -85,10 +92,8 @@ interface PreparedWrite {
 // 泛型不兼容；运行时接口接受任意 Buffer 字节，用参数类型提取做受控收窄（read-workbook 同法）。
 type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
 
-// ISO 日期形态：YYYY-MM-DD，可选时间部分——与 build-form-schema 的 ISO_DATE_PATTERN
-// 同式（阶段 6 识别口径同源；该常量未从 form-schema 导出，按冻结口径在此复制）。
-const ISO_DATE_PATTERN =
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
+// ISO 日期形态已由 build-form-schema 导出（识别与写入同源，见该常量注释），
+// 此处直接复用，不再保留本地副本。
 
 /** 错误文案中的字段定位：优先标签，其次字段 ID，最后仅用位置；不含字段值（敏感值不进错误面板）。 */
 function describeField(field: FilledFieldWrite): string {
@@ -96,6 +101,18 @@ function describeField(field: FilledFieldWrite): string {
   const label = field.label?.trim()
   const name = label !== undefined && label !== '' ? label : field.fieldId?.trim()
   return name ? `字段“${name}”（${position}）` : `字段（${position}）`
+}
+
+/**
+ * 取 targetRange 的左上格 A1 单地址（大写归一）。口径：取冒号前段——Form Schema
+ * 的常规形态是单地址，区域串形态（如 'C11:E14'）的写入面即起始段左上格；经
+ * decodeA1Address/encodeA1Address 编解码归一为大写 A1，与 readWorkbook 读回的
+ * 单元格 address（exceljs 大写 A1）可直接比对。非法形态抛 INTERNAL_ERROR，
+ * 由调用方容错分支按安全默认处理。
+ */
+export function topLeftAddressOf(range: string): string {
+  const cell = decodeA1Address(range.split(':')[0]!)
+  return encodeA1Address(cell.row, cell.column)
 }
 
 /** 产出 WRITE_RANGE_FORBIDDEN（白名单违规：不可重试，整次拒绝零部分写入）。 */

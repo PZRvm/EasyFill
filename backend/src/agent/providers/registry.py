@@ -372,6 +372,16 @@ class ProviderRegistry:
 
         返回新激活行 ID。事务边界由 with_transaction 保证：任一写失败整体
         回滚，不会出现"旧行已停用、新行未激活"的空窗。
+
+        flush 时序约定（2026-09-07 修复，同 Provider 版本漂移重复激活撞
+        uq_provider_config_active）：必须"先腾位、后占位"——旧激活行
+        set_inactive 后立即 session.flush() 把 UPDATE is_active=NULL 下发到
+        数据库，再 set_active 新行。否则两条 UPDATE 会攒到 commit 时由
+        SQLAlchemy 单元工作按主键升序统一 flush：新行主键字典序在旧行
+        之前时，"SET is_active=TRUE"先于旧行"SET is_active=NULL"执行，而
+        MySQL 唯一索引是逐语句即时校验（无 PostgreSQL 式延迟约束），
+        瞬时出现两行 (provider_id, TRUE) 即撞索引报 1062。显式 flush 把
+        腾位固化在占位之前，正确性与主键序无关。
         """
         with self._session_factory() as session, with_transaction(session):
             existing = self._configs.find_active(provider_id, session=session)
@@ -397,6 +407,11 @@ class ProviderRegistry:
                 new_row_id = new_row.id
             for row in self._configs.list_active(session=session):
                 self._configs.set_inactive(row.id, session=session)
+            # 先腾位：立即下发旧行 UPDATE is_active=NULL（同版本复用路径下
+            # 旧行即新行，先置 NULL 再置 TRUE 亦安全——同一事务内可见）。
+            # 缺少这次 flush 时腾位与占位的执行顺序交由主键序决定，见上
+            session.flush()
+            # 后占位：新行 UPDATE is_active=TRUE 此时旧行已让出唯一索引位
             last = results[-1]
             self._configs.set_active(
                 new_row_id,

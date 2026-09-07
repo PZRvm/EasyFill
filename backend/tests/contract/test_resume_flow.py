@@ -15,6 +15,9 @@
   final_value 2001 字符、fields 501 条；
 - 幂等与再确认：重复相同 resume → 同一 200 且不新增检查点行；completed 携
   新输入再确认 → append 新 resumed 检查点（version+1）仍 200；
+- M1 增补（收口链路审查修复）：崩溃窗口幂等（检查点已落 resumed 而状态仍
+  analyzed 的半写后重发同载荷 → 200 零新增检查点行、状态自愈 completed）；
+  并发同载荷（两线程真实并发 resume → 均 200、检查点恰一行，不裸 500）；
 - 语义隔离（计划 2.1 / steps 3.9 对齐项）：form_fill 无提示词任务 resume
   正常（不触发提示词必填分支）；resume 链路不产生任何 markdown 产物语义
   （无 Provider/审计副作用行、检查点 JSON 无 markdown 键）。
@@ -780,3 +783,84 @@ class TestResumeSemanticIsolation:
         assert "artifact" not in dump
         assert SOURCE_TEXT not in dump
         assert SOURCE_TEXT not in json.dumps(response.get_json(), ensure_ascii=False)
+
+
+# ============================================================================
+# 场景 6（M1 增补）：崩溃窗口幂等恢复 / 并发同载荷容错
+# ============================================================================
+
+
+class TestResumeCrashWindowRecovery:
+    def test_half_written_state_retry_idempotent(self, client, token, tasks_app):
+        """崩溃窗口幂等（M1-①）：检查点已落 resumed 而状态未更（直连改库把
+        completed 回拨为 analyzed，模拟单事务化之前"save 已提交、状态更新未
+        提交"的半写）后重发同载荷 resume → 200 同一载荷、不新增检查点行，
+        状态被自愈重新收口 completed。"""
+        task_id, status_view = _analyzed_task(tasks_app, client, token)
+        body = _resume_body(status_view["analysis_result"])
+        first = _resume(client, token, task_id, body=body)
+        assert first.status_code == 200, first.get_json()
+        rows_after_first = _checkpoints(tasks_app, task_id)
+        assert _get_status(client, token, task_id)["status"] == "completed"
+
+        # 模拟崩溃窗口：resumed 检查点已提交、任务状态更新未提交（回拨状态）
+        updated = _execute(
+            tasks_app,
+            "UPDATE remote_task SET status = 'analyzed' WHERE id = :task_id",
+            {"task_id": task_id},
+        )
+        assert updated == 1
+
+        retry = _resume(client, token, task_id, body=body)
+        assert retry.status_code == 200, retry.get_json()
+        assert retry.get_json()["data"] == first.get_json()["data"]
+        # 幂等：检查点零新增（行集合与首次收口后完全一致）
+        assert _checkpoints(tasks_app, task_id) == rows_after_first
+        # 状态自愈：任务行重新收口 completed
+        assert _get_status(client, token, task_id)["status"] == "completed"
+
+
+class TestResumeConcurrentSamePayload:
+    def test_concurrent_same_payload_both_200_single_row(self, tasks_app, client, token):
+        """并发同载荷（M1-③）：两个线程经独立测试客户端并发 resume 同任务同
+        载荷（真实 MySQL 并发）→ 两者均 200 且载荷一致、resumed 检查点恰一行
+        ——无论交错命中"后到者撞唯一约束后等价短路"还是"顺序执行后幂等短路"，
+        结果保证一致，绝不 500。"""
+        task_id, status_view = _analyzed_task(tasks_app, client, token)
+        body = _resume_body(status_view["analysis_result"])
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[int, dict]] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            # Flask 测试客户端非线程安全，并发线程各自新建客户端共享同一 app
+            worker_client = tasks_app.test_client()
+            barrier.wait(timeout=10)
+            response = worker_client.post(
+                f"/api/tasks/{task_id}/resume", json=body, headers=_auth(token)
+            )
+            with lock:
+                outcomes.append((response.status_code, response.get_json()))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert not any(thread.is_alive() for thread in threads), "并发线程应在超时内收尾"
+
+        assert len(outcomes) == 2
+        for status_code, payload in outcomes:
+            assert status_code == 200, payload
+        assert outcomes[0][1]["data"] == outcomes[1][1]["data"]
+        assert outcomes[0][1]["data"] == {
+            "task_id": task_id,
+            "status": "completed",
+            "analysis_version": 1,
+        }
+
+        resumed = [
+            row for row in _checkpoints(tasks_app, task_id) if row["workflow_state"] == "resumed"
+        ]
+        assert len(resumed) == 1, "并发同载荷应只落一行 resumed 检查点"
+        assert _get_status(client, token, task_id)["status"] == "completed"

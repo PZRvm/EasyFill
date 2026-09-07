@@ -79,8 +79,9 @@ interface SheetContext {
 
 // 长度提示模式：全/半角括号 + 可选 ≤（或「不超过」）+ 数字 + 位/字
 const MAX_LENGTH_PATTERN = /[（(]\s*(?:≤|<=|不超过)?\s*(\d+)\s*(?:位|字)\s*[)）]/
-// ISO 日期形态：YYYY-MM-DD，可选时间部分（识别口径与后端 float/ISO 解析一致）
-const ISO_DATE_PATTERN =
+// ISO 日期形态：YYYY-MM-DD，可选时间部分（识别口径与后端 float/ISO 解析一致）。
+// 导出供 excel-writer 的 date 类型校验复用（写入与识别必须同源，防止两处正则漂移）。
+export const ISO_DATE_PATTERN =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
 // 不可识别大合并区固定原因（标题横幅形态；不虚构其他原因）
 const TITLE_REGION_REASON = '标题合并区，无可识别待填位'
