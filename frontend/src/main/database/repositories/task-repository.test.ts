@@ -397,6 +397,28 @@ const FIXTURE_BINDING = {
   capabilityVersion: 'direct-context-v1'
 }
 
+/**
+ * 阶段 8 报告上下文夹具：deriveFillReport 需要任务级 版本/来源清单/Provider 信息
+ * （spec §4.9）。loadAggregate 读回时按版本行真实版本号与真实来源文件重算，
+ * 夹具侧必须同源派生（版本取状态自身、来源清单取状态实际文件），否则
+ * round-trip 深度相等断言必挂。
+ */
+function reportContextOf(state: { analysisVersion?: number; sourceFiles?: TaskFile[] }): {
+  analysisVersion: number
+  sourceFiles: { sourceId: string; fileName: string; contentHash: string }[]
+  providerBinding: typeof FIXTURE_BINDING
+} {
+  return {
+    analysisVersion: state.analysisVersion ?? 1,
+    sourceFiles: (state.sourceFiles ?? []).flatMap((file) =>
+      file.sourceId
+        ? { sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }
+        : []
+    ),
+    providerBinding: { ...FIXTURE_BINDING }
+  }
+}
+
 interface CompleteFixture {
   state: FillTaskState
   files: Array<{ file: TaskFile; pathRef: string }>
@@ -450,7 +472,7 @@ function buildCompleteState(
     state.outputFileRef = outputFileRef
     state.reportRef = deriveReportRef(taskId, artifacts, CURRENT_VERSION)
     state.outputFileName = deriveOutputFileName(artifacts, CURRENT_VERSION)
-    state.report = deriveFillReport(taskId, decisions, issues)
+    state.report = deriveFillReport(taskId, decisions, issues, reportContextOf(state))
   }
   return { state, files: filesOf(targetFile, sourceFiles), facts: factsFor(artifacts) }
 }
@@ -702,7 +724,12 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
       ...state,
       decisions: updatedDecisions,
       // 报告是派生域：决策变化后必须用同一派生函数重建。
-      report: deriveFillReport(TASK_ID, updatedDecisions, state.validationIssues),
+      report: deriveFillReport(
+        TASK_ID,
+        updatedDecisions,
+        state.validationIssues,
+        reportContextOf(state)
+      ),
       updatedAt: '2026-09-02T12:00:00.000+08:00'
     }
 
@@ -888,7 +915,7 @@ describe('版本不可变与文件集合变化', () => {
       steps: structuredClone(COMPLETED_STEPS),
       formSchema: v4Schema,
       decisions: v4Decisions,
-      report: deriveFillReport(TASK_ID, v4Decisions, []),
+      report: deriveFillReport(TASK_ID, v4Decisions, [], reportContextOf(bumped)),
       outputFileRef: deriveOutputFileRef(allArtifacts, CURRENT_VERSION),
       reportRef: deriveReportRef(TASK_ID, allArtifacts, CURRENT_VERSION),
       outputFileName: deriveOutputFileName(allArtifacts, CURRENT_VERSION),

@@ -64,7 +64,9 @@ export function ResultMetrics({ report }: ResultMetricsProps): React.JSX.Element
   const metrics: ResultMetric[] = [
     { label: '填写完成率', value: `${report.completionRate}%`, icon: Gauge },
     { label: '来源覆盖率', value: `${report.sourceCoverageRate}%`, icon: ShieldCheck },
-    { label: '已确认字段', value: report.confirmed + report.userConfirmed, icon: CheckCircle2 },
+    // 阶段 8 契约定稿后的过渡口径：已确认 = suggested（建议被直接采纳）+ userModified
+    // （人工落值），数值与旧 confirmed 口径一致；步骤 5 将改造为报告统计全指标。
+    { label: '已确认字段', value: report.suggested + report.userModified, icon: CheckCircle2 },
     { label: 'AI 推断 / 缺失', value: `${report.inferred} / ${report.missing}`, icon: Sparkles }
   ]
 

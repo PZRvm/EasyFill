@@ -437,18 +437,26 @@ export function deriveReportRef(
 }
 
 /**
- * 由决策与校验问题计算报告摘要并组装 FillReport（语义逐条对齐 Mock 的 createReport）：
- * - recognized=决策总数；confirmed/inferred 按状态计数；userConfirmed 按 userModified 计数；
- * - missing=无有效 finalValue 的决策数；risks=Conflict|Missing 状态计数；
- * - completionRate / sourceCoverageRate 按 Mock 的 toFixed(1) 取整方式计算，
- *   空决策集合时两个比率均为 100；
+ * 由决策与校验问题计算报告摘要并组装 FillReport（统计口径【阶段 8 定稿，计划契约核对第 1 条】）：
+ * - recognized=决策总数；inferred 按状态计数；missing=无有效 finalValue 的决策数；
+ * - suggested=状态 Confirmed 且未被人工修改（模型建议被直接采纳）；
+ * - userModified=userModified=true 的决策数（人工修改与冲突候选选择均计入）；
+ * - conflicts=当前状态为 Conflict 的决策数；risks=校验 issues 总数（校验风险口径）；
+ * - completionRate / sourceCoverageRate 按既有取整方式计算，空决策集合时两个比率均为 100；
  * - sourceCoverageRate 只统计 SourceReference 来源：直接来源、带来源候选且已有终值、
- *   或 Conflict 决策已选择的备选带来源，三层任一命中即计入。
+ *   或 Conflict 决策已选择的备选带来源，三层任一命中即计入；
+ * - analysisVersion/sourceFiles/providerBinding 由调用方传入任务上下文（spec §4.9 要求
+ *   报告自带版本、来源清单与 Provider 信息；报告为读回派生，每次重算）。
  */
 export function deriveFillReport(
   taskId: string,
   decisions: readonly FieldDecision[],
-  issues: readonly ValidationIssue[]
+  issues: readonly ValidationIssue[],
+  context: {
+    analysisVersion: number
+    sourceFiles: ReadonlyArray<{ sourceId: string; fileName: string; contentHash: string }>
+    providerBinding: FillTaskState['providerBinding']
+  }
 ): FillReport {
   const total = decisions.length
   const missing = decisions.filter((decision) => !decision.finalValue?.trim()).length
@@ -463,12 +471,18 @@ export function deriveFillReport(
   ).length
   return {
     taskId,
+    analysisVersion: context.analysisVersion,
+    sourceFiles: context.sourceFiles.map((file) => ({ ...file })),
+    providerBinding: { ...context.providerBinding },
     recognized: total,
-    confirmed: decisions.filter((decision) => decision.status === 'Confirmed').length,
-    userConfirmed: decisions.filter((decision) => decision.userModified).length,
+    suggested: decisions.filter(
+      (decision) => decision.status === 'Confirmed' && !decision.userModified
+    ).length,
+    userModified: decisions.filter((decision) => decision.userModified).length,
     inferred: decisions.filter((decision) => decision.status === 'Inferred').length,
     missing,
-    risks: decisions.filter((decision) => ['Conflict', 'Missing'].includes(decision.status)).length,
+    conflicts: decisions.filter((decision) => decision.status === 'Conflict').length,
+    risks: issues.length,
     completionRate: total === 0 ? 100 : Number((((total - missing) / total) * 100).toFixed(1)),
     sourceCoverageRate: total === 0 ? 100 : Number(((sourced / total) * 100).toFixed(1)),
     fields: structuredClone(decisions as FieldDecision[]),
@@ -807,12 +821,21 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
 
   // 结果域四键联动：活动版本存在输出产物 ⇔ report/outputFileRef/reportRef/outputFileName
   // 同时出现（版本 +1 后旧产物保留为历史，结果域随之消失，对齐 Mock 语义）。
+  // 报告上下文（版本/来源清单/Provider）取自当前聚合态——读回派生，每次重算。
   const latestOutput = latestOutputArtifact(storedArtifacts, activeVersion.id)
   if (latestOutput) {
     state.outputFileRef = `artifact://${latestOutput.artifactId}`
     state.reportRef = `report://${taskId}-v${latestOutput.version}`
     state.outputFileName = latestOutput.fileName
-    state.report = deriveFillReport(taskId, decisions, validationIssues)
+    state.report = deriveFillReport(taskId, decisions, validationIssues, {
+      analysisVersion: activeVersion.version,
+      sourceFiles: sourceFiles.flatMap((file) =>
+        file.sourceId
+          ? [{ sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }]
+          : []
+      ),
+      providerBinding: state.providerBinding
+    })
   }
 
   if (storedArtifacts.length > 0) {

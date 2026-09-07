@@ -117,11 +117,19 @@ const completedTask: FillTaskState = {
   ],
   report: {
     taskId: 'task-completed',
+    analysisVersion: 1,
+    sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'hash-source-1' }],
+    providerBinding: {
+      providerId: 'mock',
+      modelId: 'mock-model',
+      adapterVersion: '1.0.0'
+    },
     recognized: 2,
-    confirmed: 1,
-    userConfirmed: 1,
+    suggested: 1,
+    userModified: 1,
     inferred: 0,
     missing: 1,
+    conflicts: 0,
     risks: 1,
     completionRate: 50,
     sourceCoverageRate: 50,

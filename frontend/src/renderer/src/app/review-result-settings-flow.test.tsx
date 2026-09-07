@@ -235,11 +235,19 @@ describe('审核、结果与设置流程', () => {
       ],
       report: {
         taskId: 'task-review',
+        analysisVersion: 1,
+        sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'hash-1' }],
+        providerBinding: {
+          providerId: 'mock',
+          modelId: 'mock-model',
+          adapterVersion: '1.0.0'
+        },
         recognized: 3,
-        confirmed: 1,
-        userConfirmed: 1,
+        suggested: 1,
+        userModified: 1,
         inferred: 1,
         missing: 0,
+        conflicts: 0,
         risks: 1,
         completionRate: 100,
         sourceCoverageRate: 66.7,

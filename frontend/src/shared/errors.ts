@@ -45,6 +45,12 @@ export type EasyFillError = z.infer<typeof easyFillErrorSchema>
 // - WRITE_RANGE_FORBIDDEN：写入目标位置在 Form Schema 白名单之外（OUT-001/FRM-004
 //   不变量破坏），retryable=false，写入器拒绝整次写入零部分写入。
 
+// 阶段 8 步骤 1 登记（校验、报告、历史与清理）——错误码零新增，复用既有清单：
+// - FILE_UNREADABLE：客户端侧追加"输出产物读回失败"场景（Excel 预览读输出文件、
+//   write_consistency 校验读回输出字节失败），retryable=false，文案按场景区分；
+//   与既有服务端映射（FILE_UNREADABLE → TASK_FILE_READ_FAILED，来源文件读取语境）
+//   不冲突——映射只作用于 task-api 的远端错误转换，客户端直发码不经映射。
+
 // 创建可结构化克隆的纯错误对象，禁止把 Error 实例或供应商原始响应跨 IPC 返回。
 export function createEasyFillError(
   code: string,

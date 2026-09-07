@@ -16,12 +16,14 @@ import { copyTextInputSchema, systemDiagnosticsSchema } from '@shared/contracts/
 import { generationWatchSnapshotSchema } from '@shared/contracts/generation-stream'
 import {
   addSourceFilesFromLibraryInputSchema,
+  cleanupSummarySchema,
   createTaskDraftInputSchema,
   fieldDraftStreamPushSchema,
   fieldDraftTriggerAckSchema,
   fieldDraftWatchSnapshotSchema,
   fillTaskStateSchema,
   generateFieldDraftInputSchema,
+  outputPreviewSchema,
   submitReviewInputSchema,
   taskArtifactContentSchema,
   taskArtifactIdInputSchema,
@@ -29,6 +31,9 @@ import {
   taskFileSchema,
   taskIdInputSchema,
   taskListQuerySchema,
+  taskVersionDetailSchema,
+  taskVersionInputSchema,
+  taskVersionSummarySchema,
   updateTaskPromptInputSchema,
   updateTaskNameInputSchema
 } from '@shared/contracts/task'
@@ -272,6 +277,33 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     taskIdInputSchema,
     fieldDraftWatchSnapshotSchema.nullable(),
     ({ taskId }) => service.watchFieldDraft(taskId)
+  )
+  // 阶段 8（校验、报告、历史与清理）追加四 handler：契约在计划步骤 1 冻结
+  // （contracts/task.ts 阶段 8 段）；service 侧实现随波次 2/3 落地（当前为
+  // 固定不可用占位，尚无 Renderer 调用方）。输入/输出均过冻结 zod 边界。
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.readOutputPreview,
+    taskArtifactIdInputSchema,
+    outputPreviewSchema,
+    ({ taskId, artifactId }) => service.readOutputPreview(taskId, artifactId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.getCleanupSummary,
+    taskIdInputSchema,
+    cleanupSummarySchema,
+    ({ taskId }) => service.getCleanupSummary(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.listVersions,
+    taskIdInputSchema,
+    z.array(taskVersionSummarySchema),
+    ({ taskId }) => service.listVersions(taskId)
+  )
+  registerValidatedHandler(
+    IPC_CHANNELS.tasks.getVersionDetail,
+    taskVersionInputSchema,
+    taskVersionDetailSchema,
+    ({ taskId, analysisVersion }) => service.getVersionDetail(taskId, analysisVersion)
   )
   // 生成流推送桥（Main→Renderer 单向）：service 的进程内事件出口 → 所有窗口。
   // 负载 { taskId, event }，event 为 SSE 事件 DTO 的契约校验产物；该 Channel

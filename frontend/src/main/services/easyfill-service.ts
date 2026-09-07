@@ -10,15 +10,19 @@ import { appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts/startup'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
+  CleanupSummary,
   CreateTaskDraftInput,
   FieldDraftTriggerAck,
   FieldDraftWatchSnapshot,
   FillTaskState,
+  OutputPreview,
   ReviewInput,
   TaskArtifactContent,
   TaskFile,
   TaskListQuery,
-  TaskStatus
+  TaskStatus,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from '@shared/contracts/task'
 import {
   addSourceFilesFromLibraryInputSchema,
@@ -1852,7 +1856,12 @@ export class EasyFillService {
       this.scenario === 'validation_failure'
         ? validationIssuesFor(current.analysisVersion ?? 1)
         : []
-    const report = deriveFillReport(taskId, current.decisions, issues)
+    const report = deriveFillReport(
+      taskId,
+      current.decisions,
+      issues,
+      this.reportContextFor(current)
+    )
     const reportCopy = await this.writeTaskTextFile(
       taskId,
       JSON.stringify(report, null, 2),
@@ -2015,10 +2024,15 @@ export class EasyFillService {
     const now = nowIso()
     // 报告命名统一走 excel-writer 的命名模块（与 mock 链路同口径，产物名不漂移）。
     const reportFileName = buildFilledReportFileName(resultBaseName, outputVersion)
-    // 校验问题清单如实为空：确定性校验器属阶段 8（计划 §2.2 明确不做），
-    // 本阶段 report 沿用 deriveFillReport 既有口径、issues 不虚构。
+    // 校验问题清单如实为空：确定性校验器在阶段 8 波次 2/3 接入本链路
+    // （fill-validator 模块），接入前不虚构校验结论。
     const issues: FillTaskState['validationIssues'] = []
-    const report = deriveFillReport(taskId, current.decisions, issues)
+    const report = deriveFillReport(
+      taskId,
+      current.decisions,
+      issues,
+      this.reportContextFor(current)
+    )
     const reportCopy = await this.writeTaskTextFile(
       taskId,
       JSON.stringify(report, null, 2),
@@ -3332,6 +3346,62 @@ export class EasyFillService {
       throw taskError('TASK_ARTIFACT_READ_FAILED', '产物正文文件读取失败，可能已被移动或删除', true)
     }
     return truncateUtf8Text(text, ARTIFACT_CONTENT_MAX_BYTES)
+  }
+
+  /**
+   * 报告上下文（阶段 8 契约核对第 1 条）：confirm 链路组装报告时补充任务级
+   * 版本/来源清单/Provider 信息，与仓储 loadAggregate 读回派生共用同一口径。
+   * 版本缺省回落 1 与 mock 场景注入的既有防御语义一致（confirm 时版本恒已设置）。
+   */
+  private reportContextFor(state: FillTaskState): {
+    analysisVersion: number
+    sourceFiles: { sourceId: string; fileName: string; contentHash: string }[]
+    providerBinding: FillTaskState['providerBinding']
+  } {
+    return {
+      analysisVersion: state.analysisVersion ?? 1,
+      sourceFiles: (state.sourceFiles ?? []).flatMap((file) =>
+        file.sourceId
+          ? {
+              sourceId: file.sourceId,
+              fileName: file.fileName,
+              contentHash: file.contentHash
+            }
+          : []
+      ),
+      providerBinding: state.providerBinding
+    }
+  }
+
+  // ===== 阶段 8 新 IPC 的服务方法（通道与契约已在计划步骤 1 冻结并注册 handler）=====
+  // 以下四个方法为契约冻结占位：真实实现分别落在计划步骤 3（getCleanupSummary）、
+  // 步骤 5（readOutputPreview）与步骤 6（listVersions/getVersionDetail）；实现接入前
+  // 抛固定不可用错误（当前无任何 Renderer 调用方，运行时不会触达），绝不返回伪造数据。
+
+  async readOutputPreview(taskId: string, artifactId: string): Promise<OutputPreview> {
+    void taskId
+    void artifactId
+    // TODO(阶段8-步骤5)：exceljs 读回输出产物 → 行列矩阵（200×40 截断如实标注）。
+    throw taskError('INTERNAL_ERROR', '输出预览将在阶段 8 后续波次接入', false)
+  }
+
+  async getCleanupSummary(taskId: string): Promise<CleanupSummary> {
+    void taskId
+    // TODO(阶段8-步骤3)：本地计数聚合 + real 模式远端 temporary_files 摘要。
+    throw taskError('INTERNAL_ERROR', '清理范围摘要将在阶段 8 后续波次接入', false)
+  }
+
+  async listVersions(taskId: string): Promise<TaskVersionSummary[]> {
+    void taskId
+    // TODO(阶段8-步骤6)：analysis_version 行摘要（版本号/时间/产物数/提示词片段）。
+    throw taskError('INTERNAL_ERROR', '历史版本查询将在阶段 8 后续波次接入', false)
+  }
+
+  async getVersionDetail(taskId: string, analysisVersion: number): Promise<TaskVersionDetail> {
+    void taskId
+    void analysisVersion
+    // TODO(阶段8-步骤6)：指定版本决策/issues/重算报告/产物只读快照。
+    throw taskError('INTERNAL_ERROR', '版本详情将在阶段 8 后续波次接入', false)
   }
 
   async deleteTask(taskId: string): Promise<void> {

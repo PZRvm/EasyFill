@@ -39,6 +39,13 @@ import {
   createTaskDraftInputSchema,
   directAnalysisInputSchema,
   fieldDecisionSchema,
+  fillReportSchema,
+  cleanupSummarySchema,
+  providerTemporaryFileSummarySchema,
+  outputPreviewSchema,
+  taskVersionSummarySchema,
+  taskVersionDetailSchema,
+  taskVersionInputSchema,
   REVIEW_INPUT_MAX_LENGTH,
   reviewInputSchema,
   addSourceFilesFromLibraryInputSchema,
@@ -56,6 +63,7 @@ import {
   taskTypeSchema,
   updateTaskPromptInputSchema
 } from './task'
+import { reportSummarySchema } from './report'
 
 // 契约测试验证 TypeScript 无法覆盖的运行时边界，非法输入不得进入 Main Service。
 describe('Shared 运行时契约', () => {
@@ -929,6 +937,256 @@ describe('风险字段 AI 草稿契约', () => {
         status: 'running',
         draftText: '',
         startedAt: '2026-09-06T18:00:00+08:00'
+      }).success
+    ).toBe(false)
+  })
+})
+
+// ===== 阶段 8：校验、报告、历史与清理——新契约运行时锁定 =====
+// 报告统计命名对齐 spec §4.9（suggested/userModified/conflicts），旧字段名
+// confirmed/userConfirmed 归零；四个新 IPC DTO（预览矩阵/清理摘要/版本摘要与详情）
+// 在此锁形状。样本决策与来源满足 fieldDecisionSchema 的 Confirmed 来源约束。
+describe('阶段 8 报告与新 IPC 契约', () => {
+  const sourcedDecision = {
+    fieldId: 'field-姓名-A2',
+    label: '姓名',
+    required: true,
+    status: 'Confirmed',
+    candidates: [],
+    proposedValue: '演示用户',
+    sources: [{ sourceId: 'source-1', fileName: '来源材料.pdf' }],
+    finalValue: '演示用户',
+    userModified: false,
+    requiresReview: false
+  }
+  const missingDecision = {
+    fieldId: 'field-证件号码-B2',
+    label: '证件号码',
+    required: true,
+    status: 'Missing',
+    candidates: [],
+    userModified: false,
+    requiresReview: true
+  }
+  const validSummary = {
+    recognized: 2,
+    suggested: 1,
+    userModified: 0,
+    inferred: 0,
+    missing: 1,
+    conflicts: 0,
+    risks: 1,
+    completionRate: 50,
+    sourceCoverageRate: 50
+  }
+
+  it('报告摘要：新命名（suggested/userModified/conflicts）通过，旧字段名拒绝', () => {
+    expect(reportSummarySchema.safeParse(validSummary).success).toBe(true)
+    // 旧字段名 confirmed/userConfirmed 已退役（阶段 8 契约核对第 1 条）。
+    expect(
+      reportSummarySchema.safeParse({
+        recognized: 2,
+        confirmed: 1,
+        userConfirmed: 0,
+        inferred: 0,
+        missing: 1,
+        risks: 1,
+        completionRate: 50,
+        sourceCoverageRate: 50
+      }).success
+    ).toBe(false)
+    // risks 语义为校验 issues 总数：非负整数即可，但缺 conflicts 键必须拒绝。
+    const withoutConflicts = { ...validSummary } as Record<string, unknown>
+    delete withoutConflicts.conflicts
+    expect(reportSummarySchema.safeParse(withoutConflicts).success).toBe(false)
+  })
+
+  it('报告完整形状：analysisVersion/sourceFiles/providerBinding 缺一不可', () => {
+    const reportBase = {
+      taskId: 'task-1',
+      ...validSummary,
+      fields: [sourcedDecision, missingDecision],
+      issues: [
+        {
+          fieldId: 'field-证件号码-B2',
+          type: 'required',
+          severity: 'error',
+          message: '必填字段未填写'
+        }
+      ]
+    }
+    const context = {
+      analysisVersion: 1,
+      sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'h-1' }],
+      providerBinding: { providerId: 'mock', modelId: 'mock-model', adapterVersion: '1.0.0' }
+    }
+    expect(fillReportSchema.safeParse({ ...reportBase, ...context }).success).toBe(true)
+    expect(fillReportSchema.safeParse(reportBase).success).toBe(false)
+    // providerBinding 四元组残缺（缺 adapterVersion）拒绝。
+    expect(
+      fillReportSchema.safeParse({
+        ...reportBase,
+        ...context,
+        providerBinding: { providerId: 'mock', modelId: 'mock-model' }
+      }).success
+    ).toBe(false)
+  })
+
+  it('临时文件摘要：cleanupStatus 四态枚举，未知状态拒绝', () => {
+    const file = {
+      fileName: '目标表.xlsx',
+      isTarget: true,
+      cleanupStatus: 'pending',
+      expiresAt: '2026-09-08T00:00:00+08:00'
+    }
+    for (const status of ['pending', 'deleted', 'expired', 'failed'] as const) {
+      expect(
+        providerTemporaryFileSummarySchema.safeParse({ ...file, cleanupStatus: status }).success
+      ).toBe(true)
+    }
+    expect(
+      providerTemporaryFileSummarySchema.safeParse({ ...file, cleanupStatus: 'cleaned' }).success
+    ).toBe(false)
+    // 脱敏最小集：混入 contentHash/providerFileId 必须拒绝（不暴露哈希与远端 ID）。
+    expect(
+      providerTemporaryFileSummarySchema.safeParse({ ...file, contentHash: 'h-1' }).success
+    ).toBe(false)
+  })
+
+  it('清理摘要：remoteFiles 可为 null（mock/不可达如实降级），本地计数非负', () => {
+    expect(
+      cleanupSummarySchema.safeParse({
+        localFileCount: 3,
+        localArtifactCount: 2,
+        remoteFiles: null
+      }).success
+    ).toBe(true)
+    expect(
+      cleanupSummarySchema.safeParse({
+        localFileCount: 3,
+        localArtifactCount: 2,
+        remoteFiles: [
+          {
+            fileName: '目标表.xlsx',
+            isTarget: true,
+            cleanupStatus: 'deleted',
+            expiresAt: '2026-09-08T00:00:00+08:00'
+          }
+        ]
+      }).success
+    ).toBe(true)
+    expect(
+      cleanupSummarySchema.safeParse({
+        localFileCount: -1,
+        localArtifactCount: 0,
+        remoteFiles: null
+      }).success
+    ).toBe(false)
+    // remoteFiles 缺省不可（三态语义必须显式表达，不允许 undefined 混入）。
+    expect(
+      cleanupSummarySchema.safeParse({ localFileCount: 1, localArtifactCount: 1 }).success
+    ).toBe(false)
+  })
+
+  it('输出预览矩阵：rows 为字符串二维数组，truncated 必填', () => {
+    const preview = {
+      fileName: '表格_已填写.xlsx',
+      sheetName: 'Sheet1',
+      rows: [
+        ['姓名', '演示用户'],
+        ['证件号码', '']
+      ],
+      truncated: false,
+      mergedRegionCount: 2
+    }
+    expect(outputPreviewSchema.safeParse(preview).success).toBe(true)
+    const withoutTruncated = { ...preview } as Record<string, unknown>
+    delete withoutTruncated.truncated
+    expect(outputPreviewSchema.safeParse(withoutTruncated).success).toBe(false)
+    // 单元格统一字符串呈现：数字单元格（未转换）拒绝。
+    expect(outputPreviewSchema.safeParse({ ...preview, rows: [['序号', 1]] }).success).toBe(false)
+  })
+
+  it('版本摘要与版本输入：版本号为正整数，promptSnippet 可缺省', () => {
+    expect(
+      taskVersionSummarySchema.safeParse({
+        analysisVersion: 2,
+        createdAt: '2026-09-07T10:00:00+08:00',
+        artifactCount: 3,
+        promptSnippet: '请按最新模板填写'
+      }).success
+    ).toBe(true)
+    expect(
+      taskVersionSummarySchema.safeParse({
+        analysisVersion: 2,
+        createdAt: '2026-09-07T10:00:00+08:00',
+        artifactCount: 0
+      }).success
+    ).toBe(true)
+    expect(taskVersionInputSchema.safeParse({ taskId: 'task-1', analysisVersion: 2 }).success).toBe(
+      true
+    )
+    expect(taskVersionInputSchema.safeParse({ taskId: 'task-1', analysisVersion: 0 }).success).toBe(
+      false
+    )
+  })
+
+  it('版本详情：决策/校验问题/重算报告/产物齐备通过，报告缺失拒绝', () => {
+    const report = {
+      taskId: 'task-1',
+      ...validSummary,
+      ...{
+        analysisVersion: 1,
+        sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'h-1' }],
+        providerBinding: { providerId: 'mock', modelId: 'mock-model', adapterVersion: '1.0.0' }
+      },
+      fields: [sourcedDecision, missingDecision],
+      issues: []
+    }
+    const artifact = {
+      artifactId: 'task-1-artifact-1',
+      artifactType: 'output_excel',
+      version: 1,
+      fileName: '表格_已填写.xlsx',
+      createdAt: '2026-09-07T10:00:00+08:00'
+    }
+    const detail = {
+      analysisVersion: 1,
+      decisions: [sourcedDecision, missingDecision],
+      issues: [],
+      report,
+      artifacts: [artifact]
+    }
+    expect(taskVersionDetailSchema.safeParse(detail).success).toBe(true)
+    const withoutReport = { ...detail } as Record<string, unknown>
+    delete withoutReport.report
+    expect(taskVersionDetailSchema.safeParse(withoutReport).success).toBe(false)
+  })
+
+  it('校验问题五类枚举锁定：write_consistency 通过，未知类型拒绝', () => {
+    expect(
+      fillReportSchema.safeParse({
+        taskId: 'task-1',
+        ...validSummary,
+        analysisVersion: 1,
+        sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'h-1' }],
+        providerBinding: { providerId: 'mock', modelId: 'mock-model', adapterVersion: '1.0.0' },
+        fields: [sourcedDecision, missingDecision],
+        issues: [
+          { type: 'write_consistency', severity: 'error', message: '写入位置与审核结果不一致' }
+        ]
+      }).success
+    ).toBe(true)
+    // 六类之外（如拼写错误 write_inconsistent）必须拒绝——校验器产物只走五类通道。
+    expect(
+      fillReportSchema.safeParse({
+        taskId: 'task-1',
+        ...validSummary,
+        analysisVersion: 1,
+        sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'h-1' }],
+        providerBinding: { providerId: 'mock', modelId: 'mock-model', adapterVersion: '1.0.0' },
+        fields: [sourcedDecision, missingDecision],
+        issues: [{ type: 'write_inconsistent', severity: 'error', message: '拼错类型' }]
       }).success
     ).toBe(false)
   })

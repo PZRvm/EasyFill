@@ -739,6 +739,8 @@ Provider 临时文件表：登记上传到 Provider 的每个临时对象（任�
 
 必须对 `(remote_task_id, analysis_version, provider_file_id)` 建立唯一约束。
 
+阶段 8 语义注记【2026-09-07，零结构变更】：本表首个生产写入方随阶段 8 落地——登记对象为服务端任务暂存文件（TaskFileStore；当前百炼 inline 传输无远端对象、Mock 空集语义），`provider_file_id = <file_name>#<content_hash 前 16 位>` 派生；`expired` = 超 `expires_at`（默认 24h TTL）且物理清理已确认，物理清理失败为 `failed`（可重试，启动扫描自动重试）。清理触发点与状态机详见 backend-structure §8 阶段 8 落地口径；列结构不变、无新增迁移。
+
 ### 3.7 `provider_config` 与激活审计
 
 `provider_config` 保存 Provider ID、适配器/能力版本、模型 ID、非敏感服务配置、Secret 引用、能力快照、健康/认证状态、是否激活和检查时间。表内保留历史配置行（当前 + 上一个可用），激活项靠 `is_active` 标记。

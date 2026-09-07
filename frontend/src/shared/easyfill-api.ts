@@ -16,14 +16,18 @@ import type { ProviderDescriptor } from './contracts/provider'
 import type { StartupCheckResult } from './contracts/startup'
 import type { SystemDiagnostics } from './contracts/system'
 import type {
+  CleanupSummary,
   CreateTaskDraftInput,
   FieldDraftTriggerAck,
   FieldDraftWatchSnapshot,
   FillTaskState,
+  OutputPreview,
   ReviewInput,
   TaskArtifactContent,
   TaskFile,
-  TaskListQuery
+  TaskListQuery,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from './contracts/task'
 
 // Renderer 可调用的能力必须在此显式声明，Preload 不暴露 ipcRenderer 或任意 Channel。
@@ -96,6 +100,18 @@ export interface EasyFillAPI {
     onFieldDraftStream(
       listener: (payload: { taskId: string; fieldId: string; event: FieldDraftStreamEvent }) => void
     ): () => void
+    // 阶段 8（校验、报告、历史与清理）：读取输出 Excel 产物的真实预览矩阵——
+    // Main 用 exceljs 读回产物文件，行列上限截断时 truncated=true 如实标注；
+    // Renderer 只消费字符串矩阵，不接触文件字节。
+    readOutputPreview(taskId: string, artifactId: string): Promise<OutputPreview>
+    // 阶段 8：删除任务前的清理范围摘要——本地副本/产物计数 + 服务端临时文件状态
+    // （real 查询成功时）；mock 或远端不可达返回 remoteFiles=null，由页面如实降级。
+    getCleanupSummary(taskId: string): Promise<CleanupSummary>
+    // 阶段 8：历史版本列表（版本号/时间/产物数/提示词摘要），只读查询。
+    listVersions(taskId: string): Promise<TaskVersionSummary[]>
+    // 阶段 8：指定版本详情（决策/校验问题/重算报告/产物/提示词快照），供版本对比；
+    // 只读复现路径，不产生新版本行。
+    getVersionDetail(taskId: string, analysisVersion: number): Promise<TaskVersionDetail>
   }
   library: {
     // 上传无 Renderer 入参：文件选择由 Main 掌控（阶段 1.5 为确定性 Mock）。

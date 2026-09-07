@@ -162,7 +162,8 @@ frontend/
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
 | `form-schema/` | 目标字段、约束、不可识别区域和写入白名单【阶段 6 落地：exceljs 读取目标工作簿（Sheet/Cell/Merge/公式/已有值）+ 识别启发式构建 `form-schema-v1`（标签+相邻待填位、已有值快照、必填/长度初判、不可识别区域如实列举不猜测）；黄金夹具为脚本生成的场景1目标表（`fixtures/scenario1-target.xlsx`，合成表单入库），真实测试材料只存 gitignore 的仓库根 `testdata/`（隐私红线：身份证影像等不入库，仅 MANIFEST.md 白名单例外）】 |
 | `context-budget/` | 【已移除，2026-09】容量门禁退役（1M 上下文模型 + 图片材料无法估算），目录与组件不再存在 |
-| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式【阶段 7 落地：exceljs `load(原件副本字节) → 仅对 Form Schema 白名单 (sheet, targetRange) 左上格写值 → writeBuffer()`——merge 区域只写 master 格、空值/keep_empty 跳过；类型转换按 formField.dataType（number=float、boolean ∈ {true,false}、date 按 ISO/YYYY-MM-DD 解析为 Date，string 直写，与阶段 6 校验器解析口径同源）；不触碰任何非目标单元格（字体/边框/背景/Merge/行列尺寸/公式经 exceljs round-trip 自然保留）；输出命名 `<原名>_已填写[_vN].xlsx`；防御：白名单外位置、多字段指向同一目标格（一字段一位置不变量）均 `WRITE_RANGE_FORBIDDEN`（不可重试，拒绝整次写入零部分写入）、损坏/加密 `EXCEL_WRITE_FAILED`；接口纯函数化（输入原件字节 + 字段终值清单，输出新 buffer，无路径写权限——结构上不可能覆盖原件）；已知限制登记：公式格被选为目标格时以值覆盖公式，图表/图片等 exceljs 不支持元素不承诺保留（目标表为表单类场景）】 |
+| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式【阶段 7 落地：exceljs `load(原件副本字节) → 仅对 Form Schema 白名单 (sheet, targetRange) 左上格写值 → writeBuffer()`——merge 区域只写 master 格、空值/keep_empty 跳过；类型转换按 formField.dataType（number=float、boolean ∈ {true,false}、date 按 ISO/YYYY-MM-DD 解析为 Date，string 直写，与阶段 6 校验器解析口径同源）；不触碰任何非目标单元格（字体/边框/背景/Merge/行列尺寸/公式经 exceljs round-trip 自然保留）；输出命名 `<原名>_已填写[_vN].xlsx`；防御：白名单外位置、多字段指向同一目标格（一字段一位置不变量）均 `WRITE_RANGE_FORBIDDEN`（不可重试，拒绝整次写入零部分写入）、损坏/加密 `EXCEL_WRITE_FAILED`；接口纯函数化（输入原件字节 + 字段终值清单，输出新 buffer，无路径写权限——结构上不可能覆盖原件）；已知限制登记：公式格被选为目标格时以值覆盖公式，图表/图片等 exceljs 不支持元素不承诺保留（目标表为表单类场景）】【阶段 8 追加 `compare-cell-value.ts`：值语义等价判定公共纯函数——同版本重试的幂等复用判定与写一致性校验（write_consistency）同源消费，两侧共享一套语义】 |
+| `fill-validator/` | 【阶段 8 落地】确定性校验器纯函数模块（零 IPC/零文件写权限）：五类规则——required（必填空，error）、format（dataType 违反=error 与 `convertFinalValue` 同源口径 + 标签启发式电话/邮箱=warning，保守关键词清单）、length（maxLength 超限，error）、logic（开始/结束时间对 start>end，warning）、write_consistency（读回输出文件白名单目标格与审核终值按 `compare-cell-value` 语义等价核对，error；读回失败映射 FILE_UNREADABLE）。校验时序=confirm 链路写入成功后、产物登记前；`validating` 不落库（与 `filling` 同理：同步快速序列，崩溃一致性优先）；校验 issue 只进报告不阻断完成（启发式规则恒 warning，不完美识别不构成缺陷口径） |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
 
 来源文件的完整内容适配（原 `document-adapters/` 职责）已迁移至 Flask 后端，客户端不再包含任何来源文件内容解析模块【3.3 变更】。
@@ -201,7 +202,7 @@ frontend/
 | `task-progress/` | 文件准备、上下文提交、模型分析和失败恢复；填表与生成两类任务共用（生成任务展示生成阶段文案）【3.7 修订】 |
 | `task-resolve/` | 处理 Missing、Conflict、Inferred 并查看来源 |
 | `task-review/` | 全字段审核、已有值覆盖和确认写入【阶段 7 增强：已有值覆盖确认（existingValue 非空且与 finalValue 不同的字段列"旧值→新值"清单，页级勾选默认不选、未勾选阻断确认——FRM-005，确认留痕 `user_action`（action=`overwrite_confirmed`）；敏感字段徽标（`sensitive-fields.ts` 保守关键词判定：证件/身份证/护照/手机/电话/邮箱/email/地址/住址，命中显示徽标且不参与筛选隐藏，不打码不承诺完美识别）；不可识别区域写入前提示（消费 formSchema.unrecognizedRegions）】 |
-| `task-result/` | 校验、预览、产物版本、历史和导出；展示本版本任务提示词快照【3.7 修订】；生成任务展示 MarkdownPreview 与 `.md` 导出，提供"重新执行"入口【3.5/3.6 追加】 |
+| `task-result/` | 校验、预览、产物版本、历史和导出；展示本版本任务提示词快照【3.7 修订】；生成任务展示 MarkdownPreview 与 `.md` 导出，提供"重新执行"入口【3.5/3.6 追加】【阶段 8 增强：报告统计全指标（suggested/userModified/conflicts/risks 等对齐 spec §4.9 命名）+ 校验问题面板五类分组与字段定位；Excel 预览升级为读真实输出产物文件（`tasks:read-output-preview`，Main 读回矩阵 DTO，行列上限截断如实标注）；ProviderBinding 四元组/来源文件清单/分析版本展示；历史区块激活（TaskHistoryPanel 接 versionedArtifacts）+ 版本列表/切换查看 + 两版本对比（填表=字段级 diff，生成=markdown 并排）；来源材料区含"来源条目已删除"提示复用】 |
 | `settings/` | Flask、Provider、上下文/文件能力和本地任务存储 |
 | `library/` | 资料库列表、上传、标签筛选、名称搜索与删除确认；无任何分析入口【3.1 追加】 |
 | `library-entry/` | 资料条目编辑：名称/描述/标签与只读文件信息；含条目不存在态【3.1 追加】 |
@@ -362,6 +363,8 @@ export function FileRow({ failed }: { failed: boolean }) {
 
 阶段 7 冻结口径（2026-09-06，人工审核与 Excel 写入真实链路）：real 模式 `confirmTask` = 门禁复核（阻断项 + 已有值覆盖确认勾选）→ `excel-writer` 写入新文件（同版本重试按输出 Hash 复用跳过重写）→ `POST /resume` 服务端收口（失败可重试、任务停留 `awaiting_confirmation`、本地输出保留）→ 产物登记（`output_excel` + `report`，报告沿用 `deriveFillReport`、校验清单如实为空——确定性校验属阶段 8）→ `filling` 瞬态 → `completed`；`validating` 状态保留给阶段 8 校验器本阶段不使用；写入失败统一码 `EXCEL_WRITE_FAILED`（retryable，mock write_failure 场景的 TASK_WRITE_FAILED 收敛至此码）；completed 后"直接重跑"入口解锁（改文件集/提示词经 restart_version 新版本完整重跑）。写入链路不走 IPC 新通道（preload 方法零增删），写入器只存在于 Main。
 
+阶段 8 冻结口径（2026-09-07，校验、报告、历史与清理）：确认链路在写入成功后、产物登记前插入确定性校验序列——`fill-validator` 四类值规则（required/format/length/logic）+ write_consistency 读回核对 → issues 落 `validation_issue` 表并进报告（mock/real 双链路同一校验器，mock validation_failure 夹具双轨归一）→ 报告统计对齐 spec §4.9（suggested/userModified/conflicts 新命名、risks=issues 数、补 analysisVersion/sourceFiles/providerBinding）；`validating`/`filling` 均不落库（同步序列崩溃一致性优先）；校验 issue 不阻断完成（如实进报告，用户经既有"返回审核"链路修正后生成新产物版本）。历史与版本对比为只读查询（`tasks:list-versions`/`tasks:get-version-detail` 新 IPC，preload 43→47），报告按版本重算不回写；删除任务前经 `tasks:get-cleanup-summary` 展示本地副本/产物与服务端临时文件清理范围（不可达如实降级）。
+
 ## 9. IPC API 约束
 
 公开形状：
@@ -397,7 +400,16 @@ window.easyfill = {
     // 推送为全窗口广播（register-handlers 经 getAllWindows 转发），
     // Renderer 回调按 taskId 过滤归属任务。
     watchGeneration,
-    onGenerationStream
+    onGenerationStream,
+    // 阶段 8（校验、报告、历史与清理）：输出 Excel 产物真实预览矩阵（Main 读回，
+    // 行列上限截断如实标注）；删除前清理范围摘要（本地计数 + 服务端临时文件状态，
+    // remoteFiles=null 为 mock/不可达的如实降级）；历史版本列表与指定版本只读详情
+    // （决策/issues/重算报告/产物/提示词快照，供两版本对比；零写路径）。
+    // 公开方法 43→47。
+    readOutputPreview,
+    getCleanupSummary,
+    listVersions,
+    getVersionDetail
   },
   // 阶段 1.5 交付五方法；阶段 2 起入参 { tag?, keyword?, page, pageSize }，
   // 出参 PagedResult<LibraryEntry>（服务端筛选与分页）

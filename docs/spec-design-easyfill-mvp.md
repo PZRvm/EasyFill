@@ -512,6 +512,14 @@ interface EasyFillAPI {
     reopenReview(id: string): Promise<FillTaskState>;
     export(id: string, artifactId: string): Promise<string>;
     delete(id: string): Promise<void>;
+    // 阶段 8【校验、报告、历史与清理】追加四方法（完整 live 清单以
+    // frontend-structure §9 为准，此前批次的 updatePrompt/startRerun 等同样登记于此）：
+    // 输出 Excel 产物真实预览矩阵、删除前清理范围摘要（本地计数 + 服务端临时文件
+    // 状态，不可达时如实降级为 null）、历史版本列表与指定版本只读详情（供多版本对比）。
+    readOutputPreview(id: string, artifactId: string): Promise<OutputPreview>;
+    getCleanupSummary(id: string): Promise<CleanupSummary>;
+    listVersions(id: string): Promise<TaskVersionSummary[]>;
+    getVersionDetail(id: string, analysisVersion: number): Promise<TaskVersionDetail>;
   };
   settings: {
     get(): Promise<AppSettings>;
