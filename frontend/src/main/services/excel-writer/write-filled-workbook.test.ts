@@ -9,6 +9,7 @@ import {
   topLeftAddressOf,
   type FilledFieldWrite
 } from './write-filled-workbook'
+import { captureSyncError } from './test-helpers'
 
 // Excel 写入器单测【阶段 7 步骤 2】
 //
@@ -43,14 +44,6 @@ const captureAsyncError = async (promise: Promise<unknown>): Promise<unknown> =>
 }
 
 /** 捕获同步抛出的错误对象（同上，纯函数入参错误用）。 */
-const captureSyncError = (fn: () => unknown): unknown => {
-  try {
-    fn()
-  } catch (error) {
-    return error
-  }
-  return undefined
-}
 
 const sha256 = (buffer: Buffer): string => createHash('sha256').update(buffer).digest('hex')
 

@@ -2090,6 +2090,36 @@ class TaskService:
             and checkpoint.user_input_json == user_input
         )
 
+    def _require_resumable_fresh(self, task_id: str, session: Session) -> RemoteTask:
+        """写事务内重读任务行并校验仍处于可收口状态（D1 去重：heal 与 append
+        两路径共用的 cancel 交错防线）。
+
+        任务不存在 → 404；状态已被并发流转出 analyzed|completed（如取消）→
+        409 零写入，防止 resume 把已取消任务覆盖为 completed。restart_version
+        派生新 Analysis Version 必经 created 态重置，状态校验同时覆盖了分析
+        版本漂移（版本漂移时状态必不在合法集），无需重复比对版本列。
+        """
+        fresh = self._tasks.find_by_id(task_id, session=session)
+        if fresh is None:
+            raise EasyFillError(
+                CODE_TASK_NOT_FOUND,
+                TASK_NOT_FOUND_MESSAGE,
+                status_code=404,
+                retryable=False,
+            )
+        if fresh.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
+            raise EasyFillError(
+                CODE_TASK_INVALID_STATE,
+                RESUME_STATE_MESSAGE,
+                status_code=409,
+                retryable=False,
+                details={
+                    "current_status": fresh.status,
+                    "reason": "resume_requires_analyzed_or_completed",
+                },
+            )
+        return fresh
+
     def _heal_resume_status(self, task_id: str) -> None:
         """幂等短路命中且任务行仍处 analyzed 时的状态补收口（崩溃窗口自愈）。
 
@@ -2099,25 +2129,7 @@ class TaskService:
         跳过（不重复写状态行）。
         """
         with self._session_factory() as session, with_transaction(session):
-            fresh = self._tasks.find_by_id(task_id, session=session)
-            if fresh is None:
-                raise EasyFillError(
-                    CODE_TASK_NOT_FOUND,
-                    TASK_NOT_FOUND_MESSAGE,
-                    status_code=404,
-                    retryable=False,
-                )
-            if fresh.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
-                raise EasyFillError(
-                    CODE_TASK_INVALID_STATE,
-                    RESUME_STATE_MESSAGE,
-                    status_code=409,
-                    retryable=False,
-                    details={
-                        "current_status": fresh.status,
-                        "reason": "resume_requires_analyzed_or_completed",
-                    },
-                )
+            fresh = self._require_resumable_fresh(task_id, session)
             if fresh.status == STATUS_ANALYZED:
                 ensure_transition(fresh.status, STATUS_COMPLETED)
                 self._tasks.update_status(
@@ -2171,30 +2183,9 @@ class TaskService:
         由调用方的重试/短路逻辑收尾。
         """
         with self._session_factory() as session, with_transaction(session):
-            # cancel 交错防线（写前重读，不复用请求开始时的内存快照）：任务
-            # 已被并发流转出 analyzed|completed（如取消）→ 409 整笔回滚，防止
-            # resume 把已取消任务覆盖为 completed。restart_version 派生新
-            # Analysis Version 必经 created 态重置，状态校验同时覆盖了分析
-            # 版本漂移（版本漂移时状态必不在合法集），无需重复比对版本列。
-            fresh = self._tasks.find_by_id(task.id, session=session)
-            if fresh is None:
-                raise EasyFillError(
-                    CODE_TASK_NOT_FOUND,
-                    TASK_NOT_FOUND_MESSAGE,
-                    status_code=404,
-                    retryable=False,
-                )
-            if fresh.status not in (STATUS_ANALYZED, STATUS_COMPLETED):
-                raise EasyFillError(
-                    CODE_TASK_INVALID_STATE,
-                    RESUME_STATE_MESSAGE,
-                    status_code=409,
-                    retryable=False,
-                    details={
-                        "current_status": fresh.status,
-                        "reason": "resume_requires_analyzed_or_completed",
-                    },
-                )
+            # cancel 交错防线（写前重读，不复用请求开始时的内存快照），404/409
+            # 校验收敛于 _require_resumable_fresh（与 heal 路径共用）
+            fresh = self._require_resumable_fresh(task.id, session)
             existing = self._checkpoints.list_by_task_version(
                 task.id, task.analysis_version, session=session
             )

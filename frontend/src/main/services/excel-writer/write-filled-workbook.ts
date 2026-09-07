@@ -105,10 +105,12 @@ function describeField(field: FilledFieldWrite): string {
 
 /**
  * 取 targetRange 的左上格 A1 单地址（大写归一）。口径：取冒号前段——Form Schema
- * 的常规形态是单地址，区域串形态（如 'C11:E14'）的写入面即起始段左上格；经
- * decodeA1Address/encodeA1Address 编解码归一为大写 A1，与 readWorkbook 读回的
- * 单元格 address（exceljs 大写 A1）可直接比对。非法形态抛 INTERNAL_ERROR，
- * 由调用方容错分支按安全默认处理。
+ * 的 targetRange 恒为单地址（build-form-schema 产 `field-<sheet>-<A1>` 形态，无
+ * `$`/空白/冒号；其字段构建处即该不变量的锚点），区域串形态（如 'C11:E14'）的
+ * 写入面即起始段左上格；经 decodeA1Address/encodeA1Address 编解码归一为大写
+ * A1，与 readWorkbook 读回的单元格 address（exceljs 大写 A1）可直接比对。非法
+ * 形态（解码失败）抛 INTERNAL_ERROR，由调用方容错分支按安全默认（覆盖重写）
+ * 承接——依赖"writeFilledWorkbook 已先行成功解析同一 range"的前置事实。
  */
 export function topLeftAddressOf(range: string): string {
   const cell = decodeA1Address(range.split(':')[0]!)

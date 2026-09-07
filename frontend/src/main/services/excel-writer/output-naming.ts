@@ -27,7 +27,10 @@ function prepareNamingParts(
   version: number,
   fileKindDesc: string
 ): { baseName: string; suffix: string } {
-  // 空名无法产出可打开的文件，固定入参错误（不虚构默认名——命名语义由调用方保证）
+  // 空名无法产出可打开的文件，固定入参错误（不虚构默认名——命名语义由调用方保证）。
+  // 显式契约（审查 B1 登记）：该边界相对旧 mock 内联 replace 是行为收紧——旧实现
+  // 对空名产出退化名（如 "_已填写.xlsx"），新实现拒绝；空名只可能来自上层装配
+  // 缺陷（任务必有 originalFileName/targetFile），拒绝即暴露而非静默产出坏文件。
   if (typeof originalFileName !== 'string' || originalFileName.trim() === '') {
     throw createEasyFillError('INVALID_INPUT', `原文件名不能为空，无法生成${fileKindDesc}名`, false)
   }

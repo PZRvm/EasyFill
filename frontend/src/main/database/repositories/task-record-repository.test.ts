@@ -220,6 +220,20 @@ describe('appendAuditAction：契约外审计行', () => {
     expect(row.field_id).toBeNull()
   })
 
+  it('动作混入契约四值字面量时 append 即拒绝（修复轮 B2：防伪契约活动行）', () => {
+    insertTaskRow('task-1')
+    expect(() =>
+      appendAuditAction(db, 'task-1', {
+        analysisVersionId: null,
+        action: 'exported',
+        detailJson: { fields: [] },
+        createdAt: '2026-09-02T12:00:00.000+08:00'
+      })
+    ).toThrowError(/不得使用契约活动字面量/)
+    // 零写入：防御在 INSERT 之前拒绝
+    expect(readRawUserAction('task-1')).toBeUndefined()
+  })
+
   it('契约外动作经 listTaskActivities 读侧被排除，原始审计行仍保留在表内', () => {
     insertTaskRow('task-1')
     appendTaskActivity(db, 'task-1', {

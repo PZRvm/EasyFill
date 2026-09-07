@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildFilledOutputFileName, buildFilledReportFileName } from './output-naming'
+import { captureSyncError } from './test-helpers'
 
 // 输出命名单测【阶段 7 步骤 2】
 //
@@ -9,14 +10,6 @@ import { buildFilledOutputFileName, buildFilledReportFileName } from './output-n
 // 新旧逐字符一致（含 v1/v2 与大小写后缀）。
 
 /** 捕获同步抛出的错误对象（createEasyFillError 产出纯对象，非 Error 实例）。 */
-const captureSyncError = (fn: () => unknown): unknown => {
-  try {
-    fn()
-  } catch (error) {
-    return error
-  }
-  return undefined
-}
 
 describe('buildFilledOutputFileName：基础命名口径', () => {
   it('v1 无版本后缀：<原名>_已填写.xlsx（与 mock 链路命名逐字符一致）', () => {

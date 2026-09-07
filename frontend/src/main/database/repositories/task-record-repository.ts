@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type { TaskActivity, TaskArtifact } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
+import { createEasyFillError } from '@shared/errors'
 import { fromStoredTime, nowStoredTime, toStoredTime } from '../index'
 
 // task-record 仓储：user_action + validation_issue + task_artifact + task_event 四张
@@ -91,7 +92,9 @@ export type TaskEvent = {
 interface UserActionRow {
   id: string
   field_id: string | null
-  action: TaskActivity['action']
+  // 表值域宽于契约四值（审计动作 overwrite_confirmed 等也落本列，修复轮 D3 口径对齐）；
+  // 契约四值收窄发生在 listTaskActivities 的读侧映射（CONTRACT_ACTIVITY_ACTIONS 过滤）。
+  action: string
   detail_json: string | null
   created_at: number
 }
@@ -176,12 +179,21 @@ export type NewAuditAction = {
  * 绑定）；id 由仓储生成 UUID，刻意避开契约活动的 "-activity-N" 序号空间——
  * listTaskActivities 读侧排除契约外动作后，序号推算不因审计行漂移。
  * detailJson 形态由调用方定义（仓储只负责序列化落 detail_json 列）。
+ * 运行时防御（修复轮 B2）：动作字面量混入契约四值（如 exported）会被读侧放行、
+ * 缺 summary 字段在 IPC 出口打爆 fillTaskStateSchema——append 时即拒绝。
  */
 export function appendAuditAction(
   db: Database.Database,
   taskId: string,
   audit: NewAuditAction
 ): void {
+  if (CONTRACT_ACTIVITY_ACTIONS.has(audit.action)) {
+    throw createEasyFillError(
+      'INVALID_INPUT',
+      `审计动作不得使用契约活动字面量：${audit.action}`,
+      false
+    )
+  }
   db.prepare(INSERT_USER_ACTION_SQL).run(
     randomUUID(),
     taskId,
@@ -205,18 +217,22 @@ export function listTaskActivities(db: Database.Database, taskId: string): TaskA
        WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`
     )
     .all(taskId) as UserActionRow[]
-  return rows
-    .filter((row) => CONTRACT_ACTIVITY_ACTIONS.has(row.action))
-    .map((row) => {
-      const activity: TaskActivity = {
-        activityId: row.id,
-        action: row.action,
-        summary: readSummary(row.detail_json),
-        createdAt: fromStoredTime(row.created_at) as string
-      }
-      if (row.field_id !== null) activity.fieldId = row.field_id
-      return activity
-    })
+  // 契约外动作在映射层排除（类型谓词收窄 action 为契约四值）；原始行仍保留在
+  // user_action 表内，审计完整性不受读侧过滤影响。
+  const isContractAction = (
+    row: UserActionRow
+  ): row is UserActionRow & { action: TaskActivity['action'] } =>
+    CONTRACT_ACTIVITY_ACTIONS.has(row.action)
+  return rows.filter(isContractAction).map((row) => {
+    const activity: TaskActivity = {
+      activityId: row.id,
+      action: row.action,
+      summary: readSummary(row.detail_json),
+      createdAt: fromStoredTime(row.created_at) as string
+    }
+    if (row.field_id !== null) activity.fieldId = row.field_id
+    return activity
+  })
 }
 
 /** 追加一条校验问题记录；id 由仓储生成，type/severity 非法值由 DDL CHECK 拒绝。 */
