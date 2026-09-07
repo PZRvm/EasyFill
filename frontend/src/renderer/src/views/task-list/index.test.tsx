@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PAGE_SIZE } from '@shared/contracts/pagination'
 import {
   taskStatusesForFilter,
@@ -16,12 +16,16 @@ import { StyleProvider } from '../../app/providers/StyleProvider'
 const apiMocks = vi.hoisted(() => ({
   list: vi.fn(),
   cancel: vi.fn(),
-  retry: vi.fn()
+  retry: vi.fn(),
+  getCleanupSummary: vi.fn(),
+  delete: vi.fn(),
+  settingsGet: vi.fn()
 }))
 
 vi.mock('../../services/easyfill-api', () => ({
   easyfillApi: {
-    tasks: apiMocks
+    tasks: apiMocks,
+    settings: { get: apiMocks.settingsGet }
   }
 }))
 
@@ -336,5 +340,146 @@ describe('任务列表服务端分页', () => {
     expect(screen.getAllByRole('article')).toHaveLength(5)
     // 钳制后的回退请求：第 1 页 + 当前每页条数。
     expect(apiMocks.list).toHaveBeenCalledWith({ filter: 'all', page: 1, pageSize: 5 })
+  })
+})
+
+// ===== 删除确认清理范围【阶段 8 步骤 7】 =====
+// 三态（real 有行 / real 降级 null / mock 说明）经页面全链路验证：
+// 卡片删除入口 → getCleanupSummary + settings 并发拉取 → 对话框呈现 → 取消/确认。
+describe('删除确认清理范围', () => {
+  beforeAll(() => {
+    // jsdom 未实现原生 dialog 的模态 API，测试用 open 属性模拟打开与关闭
+    //（与 library-entry 等既有 Dialog 用例同一桩口径）。
+    HTMLDialogElement.prototype.showModal = function showModal(): void {
+      this.setAttribute('open', '')
+    }
+    HTMLDialogElement.prototype.close = function close(): void {
+      this.removeAttribute('open')
+    }
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    // 页面加载即并发读取连接模式（打开对话框前置信息），默认回 mock 口径。
+    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'mock' })
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  /** 渲染单任务列表并进入删除确认对话框（返回对话框容器辅助断言）。 */
+  async function openDeleteDialog(): Promise<HTMLElement> {
+    const user = userEvent.setup()
+    mockTaskServer(() => [createTask('completed', 'task-del')])
+    apiMocks.getCleanupSummary.mockResolvedValue({
+      localFileCount: 3,
+      localArtifactCount: 2,
+      remoteFiles: null
+    })
+    renderTaskList()
+    const card = await screen.findByRole('article', { name: 'completed 任务任务' })
+    await user.click(within(card).getByRole('button', { name: '删除' }))
+    return await screen.findByRole('dialog', { name: '删除任务' })
+  }
+
+  it('打开确认即按 taskId 拉取清理摘要，real 有行时列出文件名与四态清理状态', async () => {
+    const user = userEvent.setup()
+    mockTaskServer(() => [createTask('completed', 'task-del')])
+    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'real' })
+    apiMocks.getCleanupSummary.mockResolvedValue({
+      localFileCount: 3,
+      localArtifactCount: 2,
+      remoteFiles: [
+        {
+          fileName: '目标表.xlsx',
+          isTarget: true,
+          cleanupStatus: 'deleted',
+          expiresAt: '2026-09-08T10:00:00+08:00'
+        },
+        {
+          fileName: '来源.txt',
+          isTarget: false,
+          cleanupStatus: 'pending',
+          expiresAt: '2026-09-08T10:00:00+08:00'
+        },
+        {
+          fileName: '过期清理文件.txt',
+          isTarget: false,
+          cleanupStatus: 'expired',
+          expiresAt: '2026-09-08T10:00:00+08:00'
+        },
+        {
+          fileName: '失败清理文件.txt',
+          isTarget: false,
+          cleanupStatus: 'failed',
+          expiresAt: '2026-09-08T10:00:00+08:00'
+        }
+      ]
+    })
+    renderTaskList()
+
+    const card = await screen.findByRole('article', { name: 'completed 任务任务' })
+    await user.click(within(card).getByRole('button', { name: '删除' }))
+    const dialog = await screen.findByRole('dialog', { name: '删除任务' })
+
+    // 摘要按卡片任务 ID 取数（本地计数与远端状态同源一次取齐）。
+    expect(apiMocks.getCleanupSummary).toHaveBeenCalledWith('task-del')
+    // 本地计数如实展示。
+    expect(within(dialog).getByText('本地副本 3 个文件，产物 2 个。')).toBeInTheDocument()
+    // 各文件名 + 四态徽标（已清理 / 待清理 / 已过期清理 / 清理失败）齐备。
+    for (const fileName of ['目标表.xlsx', '来源.txt', '过期清理文件.txt', '失败清理文件.txt']) {
+      expect(within(dialog).getByText(fileName)).toBeInTheDocument()
+    }
+    expect(within(dialog).getByText('已清理')).toBeInTheDocument()
+    expect(within(dialog).getByText('待清理')).toBeInTheDocument()
+    expect(within(dialog).getByText('已过期清理')).toBeInTheDocument()
+    expect(within(dialog).getByText('清理失败')).toBeInTheDocument()
+  })
+
+  it('real 模式远端不可达（remoteFiles=null）显示降级说明，不伪造清理状态', async () => {
+    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'real' })
+    const dialog = await openDeleteDialog()
+
+    expect(within(dialog).getByText('本地副本 3 个文件，产物 2 个。')).toBeInTheDocument()
+    expect(within(dialog).getByText('无法获取服务端清理状态。')).toBeInTheDocument()
+    expect(within(dialog).queryByText('Mock 模式不产生服务端临时文件。')).not.toBeInTheDocument()
+  })
+
+  it('mock 模式（remoteFiles=null）显示固定说明，不出现降级文案', async () => {
+    const dialog = await openDeleteDialog()
+
+    expect(within(dialog).getByText('Mock 模式不产生服务端临时文件。')).toBeInTheDocument()
+    expect(within(dialog).queryByText('无法获取服务端清理状态。')).not.toBeInTheDocument()
+  })
+
+  it('取消关闭对话框且不触发删除；再次确认时 deleteTask 语义零变更（固定 taskId 一次调用）并重拉列表', async () => {
+    const user = userEvent.setup()
+    const dialog = await openDeleteDialog()
+
+    // 取消：对话框关闭、零删除调用。
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '删除任务' })).not.toBeInTheDocument()
+    })
+    expect(apiMocks.delete).not.toHaveBeenCalled()
+    // 取消不产生重拉（列表请求计数不变）。
+    const listCallsAfterCancel = apiMocks.list.mock.calls.length
+
+    // 重新打开并确认：delete 收到固定 taskId，成功后关闭对话框并整体重拉。
+    const card = screen.getByRole('article', { name: 'completed 任务任务' })
+    await user.click(within(card).getByRole('button', { name: '删除' }))
+    const reopened = await screen.findByRole('dialog', { name: '删除任务' })
+    apiMocks.delete.mockResolvedValue(undefined)
+    await user.click(within(reopened).getByRole('button', { name: '确认删除' }))
+
+    await waitFor(() => {
+      expect(apiMocks.delete).toHaveBeenCalledTimes(1)
+    })
+    expect(apiMocks.delete).toHaveBeenCalledWith('task-del')
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '删除任务' })).not.toBeInTheDocument()
+    })
+    expect(apiMocks.list.mock.calls.length).toBeGreaterThan(listCallsAfterCancel)
   })
 })

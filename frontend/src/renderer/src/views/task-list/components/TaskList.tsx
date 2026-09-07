@@ -1,4 +1,4 @@
-import { ArrowRight, Ban, FileSpreadsheet, RotateCcw } from 'lucide-react'
+import { ArrowRight, Ban, FileSpreadsheet, RotateCcw, Trash2 } from 'lucide-react'
 import styled from 'styled-components'
 import type { FillTaskState, TaskFilter, TaskStatus } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
@@ -27,6 +27,9 @@ interface TaskListProps {
   onOpenTask: (task: FillTaskState) => void
   onCancelTask: (task: FillTaskState) => void
   onRetryTask: (task: FillTaskState) => void
+  // 删除入口【阶段 8 步骤 7】：只负责抬出确认对话框，删除动作本身由页面经
+  // tasks.delete 执行（阶段 2 链路零变更），确认前展示清理范围。
+  onDeleteTask: (task: FillTaskState) => void
 }
 
 const filterOptions: ReadonlyArray<{ value: TaskFilter; label: string }> = [
@@ -347,7 +350,8 @@ export function TaskList({
   onCreateTask,
   onOpenTask,
   onCancelTask,
-  onRetryTask
+  onRetryTask,
+  onDeleteTask
 }: TaskListProps): React.JSX.Element {
   return (
     <Wrapper as="section" aria-label="任务队列">
@@ -462,6 +466,14 @@ export function TaskList({
                       重试
                     </Button>
                   ) : null}
+                  <Button
+                    variant="outlined"
+                    disabled={busyTaskId === task.taskId}
+                    leadingIcon={<Trash2 size={15} strokeWidth={2} aria-hidden="true" />}
+                    onClick={() => onDeleteTask(task)}
+                  >
+                    删除
+                  </Button>
                   <Button
                     variant="primary"
                     disabled={busyTaskId === task.taskId}
