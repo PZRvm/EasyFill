@@ -7,6 +7,8 @@ import { buildFormSchema, readWorkbook } from '../form-schema'
 import {
   writeFilledWorkbook,
   topLeftAddressOf,
+  parseFinalValue,
+  type FilledFieldDataType,
   type FilledFieldWrite
 } from './write-filled-workbook'
 import { captureSyncError } from './test-helpers'
@@ -583,6 +585,37 @@ describe('topLeftAddressOf：targetRange 左上格口径', () => {
   it('非法形态 → INTERNAL_ERROR（调用方按安全默认处理）', () => {
     expect(captureSyncError(() => topLeftAddressOf('not-a-range'))).toMatchObject({
       code: 'INTERNAL_ERROR'
+    })
+  })
+})
+
+describe('parseFinalValue：共享 dataType 解析底层（阶段 8 校验器同源口径）', () => {
+  it('空值口径：null/undefined/纯空白统一解析为 null（keep_empty 跳过语义）', () => {
+    expect(parseFinalValue('string', null)).toEqual({ ok: true, value: null })
+    expect(parseFinalValue('number', undefined)).toEqual({ ok: true, value: null })
+    expect(parseFinalValue('date', '   ')).toEqual({ ok: true, value: null })
+  })
+
+  it('四类 dataType 成功解析：string 原文/number 容忍空白/boolean 大小写不敏感/date ISO 形态', () => {
+    expect(parseFinalValue('string', ' 张三 ')).toEqual({ ok: true, value: ' 张三 ' })
+    expect(parseFinalValue('number', ' 42.50 ')).toEqual({ ok: true, value: 42.5 })
+    expect(parseFinalValue('boolean', 'TRUE')).toEqual({ ok: true, value: true })
+    expect(parseFinalValue('date', '2026-09-01')).toEqual({
+      ok: true,
+      value: new Date('2026-09-01')
+    })
+  })
+
+  it('失败口径：number/boolean/date 违反各自判定式，契约外类型返回 unsupported', () => {
+    expect(parseFinalValue('number', '三十七元')).toEqual({ ok: false, kind: 'number' })
+    expect(parseFinalValue('boolean', 'yes')).toEqual({ ok: false, kind: 'boolean' })
+    expect(parseFinalValue('date', '2026/09/01')).toEqual({ ok: false, kind: 'date' })
+    // 契约外 dataType（运行期防御路径）：双断言收敛 TS 类型与运行时形态的差异
+    const unsupported = 'other' as unknown as FilledFieldDataType
+    expect(parseFinalValue(unsupported, 'x')).toEqual({
+      ok: false,
+      kind: 'unsupported',
+      unsupportedType: 'other'
     })
   })
 })

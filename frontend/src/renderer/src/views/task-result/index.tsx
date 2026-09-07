@@ -22,6 +22,7 @@ import { easyfillApi } from '../../services/easyfill-api'
 import { hasResultArtifacts } from '../../features/task-create/use-task-draft'
 import { ExportPanel } from './components/ExportPanel'
 import { MarkdownPreview } from './components/MarkdownPreview'
+import { ReportContextPanel } from './components/ReportContextPanel'
 import { ResultMetrics } from './components/ResultMetrics'
 import { ResultPreview } from './components/ResultPreview'
 import { TaskHistoryPanel } from './components/TaskHistoryPanel'
@@ -329,6 +330,11 @@ export function TaskResultView(): React.JSX.Element {
   // backendConnection，real 模式展示真实填写导出的如实文案，mock 模式保留
   // Mock 说明（与审核页预告条同一先例与安全默认口径）。
   const [backendConnection, setBackendConnection] = useState<BackendConnection>('mock')
+  // 校验问题面板 → 结果预览的字段定位请求【阶段 8 步骤 5】：nonce 保证重复点击
+  // 同一字段也会再次触发定位（滚动与高亮恢复）。
+  const [locateRequest, setLocateRequest] = useState<{ fieldId: string; nonce: number } | null>(
+    null
+  )
 
   useEffect(() => {
     let active = true
@@ -695,7 +701,7 @@ export function TaskResultView(): React.JSX.Element {
 
       <div className={contentClassName}>
         {viewMode === 'completed' && !isGenerationTask ? (
-          <ResultPreview task={task} />
+          <ResultPreview task={task} locateRequest={locateRequest} />
         ) : isGenerationTask ? (
           // 生成形态在失败/编辑态仍渲染 MarkdownPreview：readArtifactContent 无任务
           // 状态门槛，旧版本正文只读可查（PRD：旧版本与产物原样保留）。
@@ -772,7 +778,17 @@ export function TaskResultView(): React.JSX.Element {
         )}
         <aside className="task-result__side">
           {viewMode === 'completed' && !isGenerationTask && report ? (
-            <ValidationIssues issues={report.issues} />
+            <ValidationIssues
+              issues={report.issues}
+              fields={report.fields}
+              onLocateField={(fieldId) => setLocateRequest({ fieldId, nonce: Date.now() })}
+            />
+          ) : null}
+          {/* 报告上下文（Provider 四元组/来源清单/分析版本）【阶段 8 步骤 5】：
+              纯渲染报告契约携带的上下文三元组；生成形态无填表报告（spec §4.9 仅
+              填表报告），其来源材料已由下方来源文件区呈现，不重复渲染本面板。 */}
+          {viewMode === 'completed' && !isGenerationTask && report ? (
+            <ReportContextPanel report={report} />
           ) : null}
           <ExportPanel
             artifacts={exportArtifacts}

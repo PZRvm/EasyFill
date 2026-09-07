@@ -118,6 +118,9 @@ import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form
 // 白名单写入与输出命名纯函数（OUT-001/OUT-002 的执行方在写入器，编排时序在服务层）。
 import { topLeftAddressOf, writeFilledWorkbook } from './excel-writer/write-filled-workbook'
 import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
+// 输出产物预览矩阵【阶段 8 步骤 5】：readOutputPreview 的纯函数依赖（字节 → 矩阵），
+// 服务层只负责会话/归属校验与物理读取，解析口径在模块内闭环。
+import { readOutputMatrix } from './output-preview/read-output-matrix'
 import { buildFilledOutputFileName, buildFilledReportFileName } from './excel-writer/output-naming'
 import {
   GenerationStreamSessions,
@@ -3374,15 +3377,46 @@ export class EasyFillService {
   }
 
   // ===== 阶段 8 新 IPC 的服务方法（通道与契约已在计划步骤 1 冻结并注册 handler）=====
-  // 以下四个方法为契约冻结占位：真实实现分别落在计划步骤 3（getCleanupSummary）、
-  // 步骤 5（readOutputPreview）与步骤 6（listVersions/getVersionDetail）；实现接入前
-  // 抛固定不可用错误（当前无任何 Renderer 调用方，运行时不会触达），绝不返回伪造数据。
+  // readOutputPreview 已随步骤 5 接入真实实现；getCleanupSummary（步骤 3）与
+  // listVersions/getVersionDetail（步骤 6）仍为契约冻结占位：实现接入前抛固定
+  // 不可用错误（当前无任何 Renderer 调用方，运行时不会触达），绝不返回伪造数据。
 
+  /**
+   * 读取输出 Excel 产物的预览矩阵【阶段 8 步骤 5】：仅 output_excel 产物可预览，
+   * 归属校验沿用 readArtifactContent 先例（TASK_ARTIFACT_NOT_FOUND /
+   * TASK_ARTIFACT_NOT_READABLE）；经产物 pathRef 读字节后交给纯函数模块
+   * readOutputMatrix（200×40 截断如实标注）。物理读取失败抛 FILE_UNREADABLE
+   * （不可重试，输出文件可能被移动——产物登记后用户可在导出目录外自行处置），
+   * 不设任务状态门槛（旧版本产物只读可查，与 readArtifactContent 同语义）。
+   */
   async readOutputPreview(taskId: string, artifactId: string): Promise<OutputPreview> {
-    void taskId
-    void artifactId
-    // TODO(阶段8-步骤5)：exceljs 读回输出产物 → 行列矩阵（200×40 截断如实标注）。
-    throw taskError('INTERNAL_ERROR', '输出预览将在阶段 8 后续波次接入', false)
+    this.assertSession()
+    // 任务不存在抛 TASK_NOT_FOUND（沿用仓储行级读取的统一语义）。
+    getTaskById(this.db, taskId)
+    const artifact = listTaskArtifacts(this.db, taskId).find(
+      (item) => item.artifactId === artifactId
+    )
+    if (!artifact) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    if (artifact.artifactType !== 'output_excel') {
+      throw taskError('TASK_ARTIFACT_NOT_READABLE', '仅支持预览已填写的 Excel 输出产物', false)
+    }
+    const pathRef = getArtifactPathRef(this.db, taskId, artifactId)
+    if (!pathRef) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    let bytes: Buffer
+    try {
+      bytes = await readFile(this.store.resolve(pathRef))
+    } catch {
+      // 物理文件缺失/不可读：FILE_UNREADABLE（不可重试，计划步骤 1 契约点 8 登记
+      // 的客户端读回场景），文案说明输出文件可能被移动，不让 Node 原始错误外泄。
+      throw taskError('FILE_UNREADABLE', '输出文件读取失败，可能已被移动或删除', false)
+    }
+    const matrix = await readOutputMatrix(bytes)
+    // fileName 由调用方从产物行注入（xlsx 字节内无原始文件名可恢复）。
+    return { fileName: artifact.fileName, ...matrix }
   }
 
   async getCleanupSummary(taskId: string): Promise<CleanupSummary> {

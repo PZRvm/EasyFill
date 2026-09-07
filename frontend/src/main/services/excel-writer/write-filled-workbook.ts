@@ -39,6 +39,9 @@ import {
 // 已知语义（frontend-structure.md 登记）：空值/keep_empty 字段完全不触碰目标格；
 // 公式格被选为目标格时以值覆盖公式（识别层本不产出该形态，防御性登记）；
 // exceljs round-trip 对图表/图片等不支持元素不承诺保留（表单类目标表不涉及）。
+//
+// 共享导出【阶段 8】：parseFinalValue 是 dataType 解析的共享底层——本模块
+// convertFinalValue 与 fill-validator 的 format 规则引用同一实现（同源不复制口径）。
 
 /** 文件级写入失败固定文案（脱敏：不随底层异常内容变化，不含路径与字段值）。 */
 const WRITE_LOAD_FAILED_MESSAGE =
@@ -302,57 +305,93 @@ function assertMasterCell(
   }
 }
 
+/** dataType 解析失败的口径类别（不携带文案——写入器与校验器各自组装场景化提示）。 */
+export type FinalValueParseFailureKind = 'number' | 'boolean' | 'date' | 'unsupported'
+
 /**
- * 类型转换（与阶段 6 校验器解析口径同源）：
+ * dataType 解析结果【阶段 8 抽出的共享底层】：
+ * - ok=true 时 value 为解析后的写入值（null=空值，keep_empty 跳过语义）；
+ * - ok=false 时 kind 指明失败口径（unsupported 附带原始类型串）。
+ */
+export type FinalValueParseResult =
+  | { ok: true; value: string | number | boolean | Date | null }
+  | { ok: false; kind: FinalValueParseFailureKind; unsupportedType?: string }
+
+/**
+ * 按 dataType 解析终值（写入器 convertFinalValue 与 fill-validator format 规则的
+ * 同源口径，不复制两套判定）：
  * - 空值（null/undefined/空白）→ null（跳过不写，keep_empty 语义）；
  * - number：Number(trim) 后须 isFinite（与 build-form-schema 的推断判定式一致，
  *   拒绝"3.14abc"等部分数字串）；boolean：trim+小写后 ∈ {true,false}；
  *   date：限 ISO/YYYY-MM-DD 形态并解析为 Date 对象（写入时 exceljs 自动落日期语义，
  *   已有自定义日期格式的目标格保留原格式）；string：原文直写。
- * 转换失败 → EXCEL_WRITE_FAILED，文案指明字段标签/ID 与期望格式，不含字段值。
+ * 纯函数不抛错——失败以结果分支返回，由调用方映射为各自的错误语义（写入器抛
+ * EXCEL_WRITE_FAILED，校验器产出 format issue）。
  */
-function convertFinalValue(field: FilledFieldWrite): PreparedWrite['value'] {
-  const raw = field.finalValue
-  if (raw === null || raw === undefined || raw.trim() === '') return null
+export function parseFinalValue(
+  dataType: FilledFieldDataType,
+  raw: string | null | undefined
+): FinalValueParseResult {
+  if (raw === null || raw === undefined || raw.trim() === '') {
+    return { ok: true, value: null }
+  }
 
-  switch (field.dataType) {
+  switch (dataType) {
     case 'string':
       // 直写用户原文（不裁剪空白，保留输入原貌）
-      return raw
+      return { ok: true, value: raw }
     case 'number': {
       const parsed = Number(raw.trim())
-      if (!Number.isFinite(parsed)) {
-        throw writeFailed(
-          `Excel 写入失败：${describeField(field)} 需要数字，当前填写值无法转换为数字，请返回审核页修改后重试`
-        )
-      }
-      return parsed
+      if (!Number.isFinite(parsed)) return { ok: false, kind: 'number' }
+      return { ok: true, value: parsed }
     }
     case 'boolean': {
       const normalized = raw.trim().toLowerCase()
       if (normalized !== 'true' && normalized !== 'false') {
-        throw writeFailed(
-          `Excel 写入失败：${describeField(field)} 需要布尔值（true/false），当前填写值无法识别，请返回审核页修改后重试`
-        )
+        return { ok: false, kind: 'boolean' }
       }
-      return normalized === 'true'
+      return { ok: true, value: normalized === 'true' }
     }
     case 'date': {
       const trimmed = raw.trim()
       if (ISO_DATE_PATTERN.test(trimmed)) {
         const parsed = new Date(trimmed)
-        if (!Number.isNaN(parsed.getTime())) return parsed
+        if (!Number.isNaN(parsed.getTime())) return { ok: true, value: parsed }
       }
+      return { ok: false, kind: 'date' }
+    }
+    default: {
+      // 契约外数据类型（运行期防御）：不猜测写入形态，交由调用方拒绝
+      return { ok: false, kind: 'unsupported', unsupportedType: dataType as string }
+    }
+  }
+}
+
+/**
+ * 类型转换（与阶段 6 校验器解析口径同源，判定逻辑收敛在 parseFinalValue）。
+ * 转换失败 → EXCEL_WRITE_FAILED，文案指明字段标签/ID 与期望格式，不含字段值。
+ */
+function convertFinalValue(field: FilledFieldWrite): PreparedWrite['value'] {
+  const result = parseFinalValue(field.dataType, field.finalValue)
+  if (result.ok) return result.value
+
+  // 失败口径 → 场景化文案（与抽函数前的逐分支文案保持逐字一致，行为零变更）
+  switch (result.kind) {
+    case 'number':
+      throw writeFailed(
+        `Excel 写入失败：${describeField(field)} 需要数字，当前填写值无法转换为数字，请返回审核页修改后重试`
+      )
+    case 'boolean':
+      throw writeFailed(
+        `Excel 写入失败：${describeField(field)} 需要布尔值（true/false），当前填写值无法识别，请返回审核页修改后重试`
+      )
+    case 'date':
       throw writeFailed(
         `Excel 写入失败：${describeField(field)} 需要日期（YYYY-MM-DD），当前填写值无法识别，请返回审核页修改后重试`
       )
-    }
-    default: {
-      // 契约外数据类型（运行期防御）：按写入失败拒绝，不猜测写入形态
-      const unsupported = field.dataType as string
+    default:
       throw writeFailed(
-        `Excel 写入失败：${describeField(field)} 的数据类型不受支持（${unsupported}），请检查审核数据`
+        `Excel 写入失败：${describeField(field)} 的数据类型不受支持（${result.unsupportedType}），请检查审核数据`
       )
-    }
   }
 }

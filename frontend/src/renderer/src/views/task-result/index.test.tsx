@@ -14,6 +14,8 @@ const apiMocks = vi.hoisted(() => ({
     export: vi.fn(),
     reopenReview: vi.fn(),
     readArtifactContent: vi.fn(),
+    // 阶段 8 步骤 5：Excel 预览 Tab 消费 readOutputPreview（Main 读回输出产物矩阵）。
+    readOutputPreview: vi.fn(),
     startRerun: vi.fn()
   },
   system: { copyText: vi.fn() },
@@ -417,6 +419,171 @@ describe('任务结果与产物导出', () => {
     expect(apiMocks.tasks.export).not.toHaveBeenCalled()
     expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
     expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+  })
+})
+
+// ===== 阶段 8 步骤 5：结果页报告与预览增强 =====
+// 统计全指标渲染一致性、校验问题五类面板与字段定位联动、Excel 预览读真实输出产物
+//（成功矩阵/失败降级）、Provider 四元组与来源清单哈希短显、旧字段名消费点清零。
+describe('结果页报告与预览增强（阶段 8 步骤 5）', () => {
+  const matrixPreview = {
+    fileName: '奖学金申请_已填写_v2.xlsx',
+    sheetName: '申请表',
+    rows: [
+      ['', '姓名*', '联系电话'],
+      ['', '张明远', '13800000000']
+    ],
+    truncated: false,
+    mergedRegionCount: 2
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(completedTask)
+    apiMocks.tasks.readOutputPreview.mockResolvedValue(matrixPreview)
+  })
+
+  afterEach(() => cleanup())
+
+  it('统计区渲染报告全指标：七项计数与两项比率逐项与报告夹具一致，旧合并口径清零', async () => {
+    renderResultView()
+
+    // 两项比率沿用既有断言口径（两个 50% 并列）。
+    expect(await screen.findByText('来源覆盖率')).toBeInTheDocument()
+    expect(screen.getAllByText('50%')).toHaveLength(2)
+
+    // 七项计数与 completedTask.report 一一对应（recognized 2 / suggested 1 /
+    // userModified 1 / inferred 0 / missing 1 / conflicts 0 / risks 1）。
+    const counts = screen.getByLabelText('报告计数')
+    const items = Array.from(counts.querySelectorAll('li'))
+    expect(items).toHaveLength(7)
+    const expected: Array<[string, string]> = [
+      ['识别字段', '2'],
+      ['建议被采纳', '1'],
+      ['人工修改', '1'],
+      ['AI 推断', '0'],
+      ['缺失字段', '1'],
+      ['冲突字段', '0'],
+      ['校验风险', '1']
+    ]
+    for (const [label, value] of expected) {
+      const item = items.find(
+        (li) => li.querySelector('.result-metrics__count-label')?.textContent === label
+      )
+      expect(item).toBeDefined()
+      expect(item?.querySelector('.result-metrics__count-value')).toHaveTextContent(value)
+    }
+
+    // 旧四格合并口径（已确认字段 / AI 推断与缺失合并项）不再出现。
+    expect(screen.queryByText('已确认字段')).not.toBeInTheDocument()
+    expect(screen.queryByText('AI 推断 / 缺失')).not.toBeInTheDocument()
+  })
+
+  it('校验问题面板渲染五类徽标与计数，点击定位字段切到字段明细并高亮目标行', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.get.mockResolvedValue({
+      ...completedTask,
+      report: {
+        ...completedTask.report!,
+        issues: [
+          {
+            fieldId: 'field-note',
+            type: 'format',
+            severity: 'error',
+            message: '联系电话格式不合法'
+          },
+          {
+            fieldId: 'field-name',
+            type: 'logic',
+            severity: 'warning',
+            message: '入学时间晚于毕业时间'
+          }
+        ]
+      }
+    })
+    renderResultView()
+
+    // 五类徽标中本夹具命中两类（format/logic），头部计数按错误/警告分列。
+    expect(await screen.findByText('格式')).toBeInTheDocument()
+    expect(screen.getByText('逻辑')).toBeInTheDocument()
+    expect(screen.getByText('共 2 条：错误 1 · 警告 1')).toBeInTheDocument()
+    // error 条目挂 danger 修饰类（severity 视觉区分）。
+    expect(document.querySelector('.validation-issues__item--error')).not.toBeNull()
+
+    // 先切到 Excel Tab，验证定位请求会切回字段明细并滚动定位。
+    await user.click(screen.getByRole('tab', { name: 'Excel 预览' }))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    await user.click(screen.getByRole('button', { name: '定位字段 备注' }))
+    expect(await screen.findByRole('tab', { name: '字段明细' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    const locatedRow = document.getElementById('result-field-field-note')
+    expect(locatedRow).not.toBeNull()
+    expect(locatedRow).toHaveClass('result-preview__field--located')
+    // 定位行的候选/来源审计自动展开，方便对照。
+    expect(locatedRow?.querySelector('details')?.hasAttribute('open')).toBe(true)
+  })
+
+  it('侧栏展示 Provider 四元组、来源文件清单哈希短显与分析版本', async () => {
+    renderResultView()
+
+    expect(await screen.findByRole('heading', { name: '分析上下文' })).toBeInTheDocument()
+    // completedTask.report 的 Provider 四元组（capabilityVersion 未登记 → 如实标注）。
+    expect(screen.getByText('mock')).toBeInTheDocument()
+    expect(screen.getByText('mock-model')).toBeInTheDocument()
+    expect(screen.getByText('1.0.0')).toBeInTheDocument()
+    expect(screen.getByText('未登记')).toBeInTheDocument()
+    // 分析版本取报告契约字段（analysisVersion 1）。
+    expect(screen.getByText('v1')).toBeInTheDocument()
+    // 来源文件清单：文件名 + contentHash 前 8 位短显（完整哈希不出现）。
+    expect(screen.getByText('来源文件（1 份）')).toBeInTheDocument()
+    expect(screen.getByText('来源材料.pdf')).toBeInTheDocument()
+    expect(screen.getByText('hash-sou')).toBeInTheDocument()
+    expect(screen.queryByText('hash-source-1')).not.toBeInTheDocument()
+  })
+
+  it('Excel 预览读取真实输出产物：按最新 output_excel 产物调用并渲染矩阵与合并区说明', async () => {
+    const user = userEvent.setup()
+    renderResultView()
+
+    await user.click(await screen.findByRole('tab', { name: 'Excel 预览' }))
+    await waitFor(() => {
+      expect(apiMocks.tasks.readOutputPreview).toHaveBeenCalledWith(
+        'task-completed',
+        'task-completed-artifact-2'
+      )
+    })
+    expect(await screen.findByText('文件：奖学金申请_已填写_v2.xlsx')).toBeInTheDocument()
+    expect(
+      screen.getByText('申请表', { selector: '.result-preview__sheet-name' })
+    ).toBeInTheDocument()
+    expect(screen.getByText('合并区域 2 个')).toBeInTheDocument()
+    const matrix = screen.getByRole('table', { name: '输出文件预览矩阵' })
+    expect(within(matrix).getByText('张明远')).toBeInTheDocument()
+    expect(screen.queryByText(/预览已截断/)).not.toBeInTheDocument()
+  })
+
+  it('Excel 预览读取失败：错误态如实展示并以字段映射表降级（FILE_UNREADABLE 无重试按钮）', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.readOutputPreview.mockRejectedValue({
+      code: 'FILE_UNREADABLE',
+      message: '输出文件读取失败，可能已被移动或删除',
+      retryable: false
+    })
+    renderResultView()
+
+    await user.click(await screen.findByRole('tab', { name: 'Excel 预览' }))
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('输出文件读取失败，可能已被移动或删除')).toBeInTheDocument()
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument()
+    // 降级内容：既有字段映射表（写入结果列）可见。
+    expect(screen.getByText(/以下降级为报告中的字段映射信息/)).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: '写入结果' })).toBeInTheDocument()
+    expect(screen.getByText('张明远')).toBeInTheDocument()
   })
 })
 

@@ -12,7 +12,10 @@
 - ``TaskStatusData.analysis_result``【阶段 6 步骤 9】：可选决策快照——仅
   form_fill 且 analyzed 的任务由 service 从该版本 analyzed 检查点附加
   （SSE done 事件丢失窗口期的客户端恢复通道）；既有消费方按可选字段
-  零破坏兼容。
+  零破坏兼容；
+- ``TaskStatusData.temporary_files``【阶段 8 步骤 4】：可选临时文件清理
+  摘要（``TemporaryFileSummaryData`` 脱敏最小集）——仅存在
+  provider_temporary_file 登记行时由 service 附加，无登记行省略该键。
 
 安全约定：prompt 原文只允许出现在请求栈内存；本模块的任何响应模型都
 只承载 prompt_hash（SHA-256 hex），绝不出现提示词原文（负向断言守卫）。
@@ -125,6 +128,23 @@ class FilesUploadedData(BaseModel):
     files: list[UploadedFileInfo] = Field(description="逐文件元数据，顺序与上传顺序一致")
 
 
+class TemporaryFileSummaryData(BaseModel):
+    """单条服务端临时文件的脱敏清理摘要（阶段 8 步骤 4）。
+
+    脱敏最小集：不含 content_hash 与 provider_file_id（敏感标识不进对外
+    载荷，契约测试负向断言守卫）；expires_at 为北京墙钟 ISO 字符串。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_name: str = Field(description="来源文件名（净化后的纯文件名）")
+    is_target: bool = Field(description="是否目标表文件")
+    cleanup_status: str = Field(
+        description="清理状态：pending / deleted / expired / failed（failed 可重试）"
+    )
+    expires_at: str = Field(description="预计过期时间（北京墙钟 ISO 字符串）")
+
+
 class TaskStatusData(BaseModel):
     """GET /api/tasks/{id} 成功载荷：脱敏状态视图。
 
@@ -155,6 +175,13 @@ class TaskStatusData(BaseModel):
             "其余任务省略该键"
         ),
     )
+    temporary_files: list[TemporaryFileSummaryData] | None = Field(
+        default=None,
+        description=(
+            "服务端临时文件清理摘要（阶段 8 步骤 4）；仅存在 provider_temporary_file "
+            "登记行时携带，无登记行省略该键"
+        ),
+    )
 
 
 class TaskCancelledData(BaseModel):
@@ -177,5 +204,6 @@ __all__ = [
     "TaskCancelledData",
     "TaskCreateData",
     "TaskStatusData",
+    "TemporaryFileSummaryData",
     "UploadedFileInfo",
 ]

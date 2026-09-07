@@ -256,18 +256,24 @@ def _raw_checkpoint_text(database_url: str) -> str:
     return json.dumps(_checkpoint_rows(database_url), ensure_ascii=False, default=str)
 
 
-def _temporary_file_count(database_url: str, task_id: str) -> int:
-    """统计任务的 Provider 临时文件登记行数（Mock 语义应为 0）。"""
+def _temporary_file_statuses(database_url: str, task_id: str) -> list[str]:
+    """读取任务 Provider 临时文件登记行的清理状态列表。
+
+    阶段 8 步骤 4 语义更新：台账登记对象 = 服务端 TaskFileStore 任务暂存
+    （Mock 无远端临时对象），上传即登记——断言口径从"Mock 空集 0 行"改为
+    "暂存行如实登记且取消收口后为 deleted"，仍守卫"不虚构远端对象行"。
+    """
     engine = create_database_engine(database_url)
     try:
         with engine.connect() as connection:
-            (count,) = connection.execute(
+            rows = connection.execute(
                 text(
-                    "SELECT COUNT(*) FROM provider_temporary_file WHERE remote_task_id = :task_id"
+                    "SELECT cleanup_status FROM provider_temporary_file"
+                    " WHERE remote_task_id = :task_id"
                 ),
                 {"task_id": task_id},
-            ).one()
-            return int(count)
+            ).all()
+            return [str(row[0]) for row in rows]
     finally:
         engine.dispose()
 
@@ -644,7 +650,8 @@ class TestCollaborativeCancellation:
            流内取消检查（首个事件前必查一次，不受节流窗口影响）——中止点由
            步骤 4 时代的 validate 节点边界提前到 generate_output 流内，清理登记
            （Provider 取消面 + cancelled 检查点）与节点边界中止完全等价；
-        4. Mock 无临时文件上传，provider_temporary_file 登记空集。
+        4. 临时文件台账（阶段 8 步骤 4）：上传登记的暂存行取消收口后为
+           deleted（Mock 无远端对象，不虚构远端登记行）。
         """
         entered = threading.Event()
         release = threading.Event()
@@ -720,8 +727,9 @@ class TestCollaborativeCancellation:
         assert [row["workflow_state"] for row in rows] == ["cancelled@generate_output"]
         summary = json.loads(rows[0]["request_summary_json"])
         assert provider.cancelled_request_ids == {summary["request_id"]}
-        # 4) Mock 登记空集：生成任务不产生 provider_temporary_file 行
-        assert _temporary_file_count(workflow_app.config["DATABASE_URL"], task_id) == 0
+        # 4) 临时文件台账（阶段 8 步骤 4 语义）：上传登记的暂存行在取消收口
+        #    后为 deleted——Mock 无远端对象，行数恰为暂存文件数（1），不虚构
+        assert _temporary_file_statuses(workflow_app.config["DATABASE_URL"], task_id) == ["deleted"]
 
     def test_cancel_between_chunks_aborts_stream_midway(
         self, client, token, workflow_app, inject_runner, monkeypatch

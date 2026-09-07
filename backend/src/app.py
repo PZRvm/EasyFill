@@ -35,6 +35,8 @@ from src.api.tasks.service.generation_execution import (
     GenerationExecutionService,
     recover_interrupted_generations,
 )
+from src.api.tasks.service.task_service import get_task_file_store
+from src.api.tasks.service.temporary_file_service import sweep_expired
 from src.commands.provider import provider_cli
 from src.config import BaseConfig, DevConfig
 from src.errors import EasyFillError, http_status_error, internal_error
@@ -88,6 +90,10 @@ def create_app(config_object: BaseConfig | None = None) -> Flask:
     _register_request_lifecycle(app)
     _register_error_handlers(app)
     _run_startup_generation_recovery(app, config)
+    # 临时文件过期扫描（阶段 8 步骤 4）：必须排在恢复钩子之后——遗留
+    # generating/analyzing 先确定性收口为 failed/analyzed，扫描才不会误删
+    # 可恢复任务的暂存（顺序由单元测试断言锚定）
+    _run_startup_temporary_file_sweep(app, config)
     return app
 
 
@@ -132,8 +138,35 @@ def _run_startup_generation_recovery(app: Flask, config: BaseConfig) -> None:
         return
     if recovered:
         app.logger.info(
-            "启动恢复：%d 个遗留 generating 任务已置 failed(GENERATION_INTERRUPTED)",
+            "启动恢复：%d 个遗留 generating/analyzing 任务已置 failed(GENERATION_INTERRUPTED)",
             recovered,
+        )
+
+
+def _run_startup_temporary_file_sweep(app: Flask, config: BaseConfig) -> None:
+    """执行临时文件过期扫描钩子（阶段 8 步骤 4，必须排在恢复钩子之后）。
+
+    扫描 ``expires_at ≤ now`` 且 pending/failed 的 provider_temporary_file
+    行：尽力物理清理（TaskFileStore 任务目录存在则删）→ expired/deleted，
+    失败置 failed（下轮启动自动重试）。门控与既有恢复钩子同口径（TESTING/
+    pytest 跳过，显式开关覆写）；尽力而为：扫描失败只记警告不阻断启动，
+    遗留行下次启动仍会被收口。物理清理对象是进程级 TaskFileStore 的磁盘
+    兜底目录（内存索引随进程消亡，重启后仅目录有清理意义）。
+    """
+    if not _startup_generation_recovery_enabled(config):
+        return
+    try:
+        outcome = sweep_expired(config.DATABASE_URL, file_store=get_task_file_store())
+    except Exception:
+        app.logger.warning("启动扫描过期临时文件失败（已跳过，下次启动重试）", exc_info=True)
+        return
+    if outcome.selected:
+        app.logger.info(
+            "启动扫描：%d 条过期临时文件引用已处理（expired=%d deleted=%d failed=%d）",
+            outcome.selected,
+            outcome.expired,
+            outcome.deleted,
+            outcome.failed,
         )
 
 

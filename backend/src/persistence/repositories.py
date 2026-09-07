@@ -441,6 +441,44 @@ class ProviderTemporaryFileRepository(_Repository):
             active_session.flush()
         return record
 
+    def list_by_task(
+        self, remote_task_id: str, *, session: Session | None = None
+    ) -> list[ProviderTemporaryFile]:
+        """按任务读取全部登记行（含终态），按创建顺序稳定返回。
+
+        阶段 8 步骤 4 消费面：任务终态清理（逐行收口）与 GET 状态脱敏摘要
+        组装；只读通用查询面，不做所有权过滤（服务层守卫）。
+        """
+        with self._session_scope(session, write=False) as active_session:
+            return list(
+                active_session.scalars(
+                    select(ProviderTemporaryFile)
+                    .where(ProviderTemporaryFile.remote_task_id == remote_task_id)
+                    .order_by(ProviderTemporaryFile.created_at, ProviderTemporaryFile.id)
+                )
+            )
+
+    def list_sweepable(
+        self, *, now: datetime, session: Session | None = None
+    ) -> list[ProviderTemporaryFile]:
+        """读取过期扫描候选：cleanup_status ∈ {pending, failed} 且 expires_at ≤ now。
+
+        阶段 8 步骤 4 消费面：服务启动过期扫描（backend-structure §8 冻结
+        口径——failed 行随每轮扫描自动重试；未超期行零触碰）。状态值域以
+        字面量锚定（与模型列注释同口径），按创建顺序稳定处理。
+        """
+        with self._session_scope(session, write=False) as active_session:
+            return list(
+                active_session.scalars(
+                    select(ProviderTemporaryFile)
+                    .where(
+                        ProviderTemporaryFile.cleanup_status.in_(("pending", "failed")),
+                        ProviderTemporaryFile.expires_at <= now,
+                    )
+                    .order_by(ProviderTemporaryFile.created_at, ProviderTemporaryFile.id)
+                )
+            )
+
     def transition_cleanup_status(
         self,
         record_id: str,
