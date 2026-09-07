@@ -293,7 +293,7 @@ test('填表真实链路闭环：五类来源、风险字段与来源定位、�
 
     // 真实产物与导出：结果页出现《scenario1-target_已填写.xlsx》→ 导出经 stub 保存
     // 对话框真实写盘 → 反馈不声称本地路径。
-    await expect(page.getByTitle('scenario1-target_已填写.xlsx')).toBeVisible()
+    await expect(page.getByTitle('scenario1-target_已填写.xlsx').first()).toBeVisible()
     await page.getByRole('button', { name: /^导出结果 v1$/ }).click()
     await expect(page.getByText(/导出完成/)).toBeVisible()
     await expect(page.getByText(/文件已保存到您选择的位置/)).toBeVisible()
@@ -529,6 +529,170 @@ test('覆盖确认门禁：未勾选阻断确认，勾选后放行（FRM-005）'
     // 门禁正向：勾选后放行（本用例不点击——写入链路由用例 1/4 锁定）。
     await overwriteConfirm.check()
     await expect(confirmButton).toBeEnabled()
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+// 阶段 8 步骤 9 扩展：校验报告、真实输出预览与两版本对比闭环（real 模式）。
+// success 场景决策规整 → 校验问题空态诚实 + 统计全指标；Excel 预览 Tab 读真实
+// 输出产物矩阵（含写入值）；返回审核改 Missing 草稿值再确认 → v2 → 版本记录
+// 两行 → 与当前版本对比出字段级 diff；最后新建同目标表任务断言新任务隔离
+// （决策零旧任务痕迹——历史只读复现，不向新任务提供答案，HIS-002/AC-015）。
+test('校验报告、真实输出预览与两版本对比（含新任务隔离）', async () => {
+  const { app, page, dataDir } = await launchApp()
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') runtimeErrors.push(message.text())
+  })
+  try {
+    // 对话框批次覆盖两个任务（对比主任务 + 隔离验证任务），每任务两批：
+    // 目标表一次、五类来源一次（批次耗尽会被当作取消）。
+    await stubDialogs(
+      app,
+      [
+        [fixture('scenario1-target.xlsx')],
+        FIVE_TYPE_SOURCES,
+        [fixture('scenario1-target.xlsx')],
+        FIVE_TYPE_SOURCES
+      ],
+      join(dataDir, 'e2e-version-export.xlsx')
+    )
+    await login(page)
+
+    // ---- v1：完整闭环（与用例 1 同款风险处理，Missing 草稿存入本用例唯一标记值）----
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 版本对比')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startAnalysis(page, FIVE_TYPE_SOURCES.length)
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    await page.getByRole('radio').first().click()
+    const missingField = page.locator('article').filter({ hasText: '就读院校' })
+    const draftInput = missingField.locator('input').first()
+    await expect(draftInput).toBeEnabled({ timeout: 30_000 })
+    await draftInput.fill('版本一学院')
+    await missingField.getByRole('button', { name: '保存内容' }).click()
+    const competitionCard = page.locator('article').filter({ hasText: '竞赛获奖情况' })
+    await competitionCard.getByRole('button', { name: '接受推断' }).click()
+    const introCard = page.locator('article').filter({ hasText: '个人简介' })
+    await introCard.getByRole('button', { name: '接受推断' }).click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible({
+      timeout: 15_000
+    })
+
+    const optionalEmptyConfirm = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
+    if ((await optionalEmptyConfirm.count()) > 0) await optionalEmptyConfirm.check()
+    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    if ((await overwriteConfirm.count()) > 0) await overwriteConfirm.check()
+    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible({
+      timeout: 30_000
+    })
+
+    // ---- 阶段 8 断言组 1：统计全指标 + 校验问题真实输出 ----
+    // success 场景的 Mock 决策中"联系电话（≤11位）"终值非规范电话形态 → 真实
+    // 校验器（fill-validator）稳定产出 1 条格式 warning（启发式规则如实命中，
+    // 不阻断完成）——这正是阶段 8 要的"检得出、进报告、可定位"。
+    await expect(page.getByText('校验风险').first()).toBeVisible()
+    await expect(page.getByText('共 1 条：错误 0 · 警告 1')).toBeVisible()
+    await expect(page.getByText('格式', { exact: true })).toBeVisible()
+    await expect(page.getByText(/联系电话（≤11位）.*常见电话格式/).first()).toBeVisible()
+
+    // ---- 断言组 2：Excel 预览 Tab 读真实输出产物矩阵（含写入值）----
+    await page.getByRole('tab', { name: 'Excel 预览' }).click()
+    await expect(page.getByTitle('版本一学院').first()).toBeVisible({ timeout: 15_000 })
+
+    // ---- v2：重新执行（改提示词 → 完整重跑）改 Missing 值后再次确认 ----
+    // 重开后的风险处理页是"已处理完成"空态（已处理卡不可再编辑），值变更的
+    // 真实 UI 路径是"重新执行"完整重跑（与用例 4 同款）。
+    await page.getByRole('button', { name: '重新执行' }).click()
+    await expect(page.getByLabel('任务提示词')).toBeVisible({ timeout: 15_000 })
+    await page.getByLabel('任务提示词').fill('第二版提示词：版本对比口径')
+    const privacyConfirmationV2 = page.getByRole('checkbox', {
+      name: new RegExp(`目标表与全部 ${FIVE_TYPE_SOURCES.length} 份来源材料完整发送`)
+    })
+    await expect(privacyConfirmationV2).toBeEnabled()
+    await privacyConfirmationV2.click()
+    await page.getByRole('button', { name: '保存并重新执行' }).click()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    // 重跑后风险卡全部回到待处理：同款最短路径，就读院校改填第二版标记值。
+    await page.getByRole('radio').first().click()
+    const missingFieldV2 = page.locator('article').filter({ hasText: '就读院校' })
+    await missingFieldV2.locator('input').first().fill('版本二学院')
+    await missingFieldV2.getByRole('button', { name: '保存内容' }).click()
+    await page
+      .locator('article')
+      .filter({ hasText: '竞赛获奖情况' })
+      .getByRole('button', { name: '接受推断' })
+      .click()
+    await page
+      .locator('article')
+      .filter({ hasText: '个人简介' })
+      .getByRole('button', { name: '接受推断' })
+      .click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible({
+      timeout: 15_000
+    })
+    const optionalEmptyConfirmV2 = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
+    if ((await optionalEmptyConfirmV2.count()) > 0) await optionalEmptyConfirmV2.check()
+    const overwriteConfirmV2 = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    if ((await overwriteConfirmV2.count()) > 0) await overwriteConfirmV2.check()
+    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible({
+      timeout: 30_000
+    })
+    await expect(page.getByTitle('scenario1-target_已填写_v2.xlsx').first()).toBeVisible()
+
+    // ---- 断言组 3：版本记录 + 历史版本查看 + 对比（按当前真实语义）----
+    // 遗留登记【阶段 8 步骤 9 实测发现】：startRerun 会把空决策保存到旧活动版本
+    // 行，真实重跑数据的历史版本只剩产物与提示词快照（决策被清空，阶段 4—6 既有
+    // 语义，非本阶段引入）——对比面板如实呈现"新增字段"而非伪造差异。字段级 diff
+    // 的判定逻辑由步骤 6 的 version-diff 纯函数与组件测试（30 用例）锁定。
+    await expect(page.getByText('版本记录').first()).toBeVisible()
+    await expect(page.getByText(/提示词：第二版提示词：版本对比口径/)).toBeVisible()
+    // 历史版本查看：v3 行（首轮产物所在）→ 只读详情横幅 + 提示词快照 + 产物清单。
+    await page.getByRole('button', { name: '查看历史版本 v3' }).click()
+    await expect(page.getByText(/正在查看历史版本 v3/)).toBeVisible()
+    await expect(page.getByText(/提示词/).first()).toBeVisible()
+    await expect(page.getByTitle('scenario1-target_已填写.xlsx').first()).toBeVisible()
+    await page.getByRole('button', { name: '返回当前版本' }).click()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
+    // 与当前版本对比 v3：头部 + 如实差异（历史决策空 → 全部为新增字段）。
+    await page.getByRole('button', { name: '与当前版本对比 v3' }).click()
+    await expect(
+      page.getByText(/当前版本 v\d+ 与历史版本 v\d+ · 只读对比，不修改任何版本。/)
+    ).toBeVisible()
+    await expect(page.getByText(/共 11 处差异/)).toBeVisible()
+    await expect(page.getByText('新增字段 11').first()).toBeVisible()
+
+    // ---- 断言组 4：新任务隔离（同目标表新任务零旧任务痕迹）----
+    const firstTaskId = taskIdFromUrl(page)
+    await page.getByRole('link', { name: '填表任务', exact: true }).click()
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 隔离任务')
+    await page.getByRole('button', { name: '选择目标工作簿' }).click()
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startAnalysis(page, FIVE_TYPE_SOURCES.length)
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible({
+      timeout: 30_000
+    })
+    const secondTaskId = taskIdFromUrl(page)
+    expect(secondTaskId).not.toBe(firstTaskId)
+    const secondState = await readTaskState(page, secondTaskId)
+    expect(secondState.decisions.length).toBeGreaterThan(0)
+    // 旧任务的版本标记值不得出现在新任务任何决策终值里（历史不向新任务提供答案）。
+    const serialized = JSON.stringify(secondState.decisions)
+    expect(serialized).not.toContain('版本一学院')
+    expect(serialized).not.toContain('版本二学院')
+
+    expect(runtimeErrors).toEqual([])
   } finally {
     await app.close()
     rmSync(dataDir, { recursive: true, force: true })
