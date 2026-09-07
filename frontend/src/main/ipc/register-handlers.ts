@@ -279,8 +279,9 @@ export function registerIpcHandlers(services: IpcServiceBundle): () => void {
     ({ taskId }) => service.watchFieldDraft(taskId)
   )
   // 阶段 8（校验、报告、历史与清理）追加四 handler：契约在计划步骤 1 冻结
-  // （contracts/task.ts 阶段 8 段）；service 侧实现随波次 2/3 落地（当前为
-  // 固定不可用占位，尚无 Renderer 调用方）。输入/输出均过冻结 zod 边界。
+  // （contracts/task.ts 阶段 8 段），service 实现已全部随波次 2/3/5 落地
+  // （readOutputPreview=步骤 5、getCleanupSummary=步骤 3、版本查询=步骤 6）。
+  // 输入/输出均过冻结 zod 边界。
   registerValidatedHandler(
     IPC_CHANNELS.tasks.readOutputPreview,
     taskArtifactIdInputSchema,

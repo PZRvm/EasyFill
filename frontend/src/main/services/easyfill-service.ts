@@ -3502,9 +3502,8 @@ export class EasyFillService {
   }
 
   // ===== 阶段 8 新 IPC 的服务方法（通道与契约已在计划步骤 1 冻结并注册 handler）=====
-  // readOutputPreview（步骤 5）与 getCleanupSummary（步骤 3）已接入真实实现；
-  // listVersions/getVersionDetail（步骤 6）仍为契约冻结占位：实现接入前抛固定
-  // 不可用错误（当前无任何 Renderer 调用方，运行时不会触达），绝不返回伪造数据。
+  // 四方法均已接入真实实现：readOutputPreview（步骤 5）、getCleanupSummary
+  // （步骤 3）、listVersions/getVersionDetail（步骤 6，仓储只读查询）。
 
   /**
    * 读取输出 Excel 产物的预览矩阵【阶段 8 步骤 5】：仅 output_excel 产物可预览，

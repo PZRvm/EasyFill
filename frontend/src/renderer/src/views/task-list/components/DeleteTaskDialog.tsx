@@ -82,10 +82,14 @@ export function DeleteTaskDialog({
               {remoteFiles !== null ? (
                 remoteFiles.length > 0 ? (
                   <ul className="delete-task-dialog__remote-list">
-                    {remoteFiles.map((file) => {
+                    {remoteFiles.map((file, index) => {
                       const meta = cleanupStatusMeta[file.cleanupStatus]
                       return (
-                        <li className="delete-task-dialog__remote-row" key={file.fileName}>
+                        // 摘要可含跨版本同名文件多行，fileName 不唯一——行索引作 key。
+                        <li
+                          className="delete-task-dialog__remote-row"
+                          key={`${file.fileName}-${index}`}
+                        >
                           <span className="delete-task-dialog__remote-name" title={file.fileName}>
                             {file.fileName}
                           </span>

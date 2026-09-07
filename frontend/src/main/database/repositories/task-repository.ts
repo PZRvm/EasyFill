@@ -506,8 +506,11 @@ export const VERSION_PROMPT_SNIPPET_LENGTH = 40
  */
 function toPromptSnippet(prompt: string): string {
   const collapsed = prompt.replace(/\s+/g, ' ').trim()
-  if (collapsed.length <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
-  return `${collapsed.slice(0, VERSION_PROMPT_SNIPPET_LENGTH)}…`
+  // 码点口径截断（与 fill-validator 的 length 规则同源计数）：避免 UTF-16 slice
+  // 切开代理对（emoji/扩展汉字）在版本摘要里产出乱码。
+  const chars = Array.from(collapsed)
+  if (chars.length <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
+  return `${chars.slice(0, VERSION_PROMPT_SNIPPET_LENGTH).join('')}…`
 }
 
 /**
