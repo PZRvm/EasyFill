@@ -429,9 +429,17 @@ class ProviderRegistry:
         operator: str,
         failure_code: str,
     ) -> None:
-        """激活后复核失败的回滚：停用新行、恢复上一激活行，并追加 rollback 审计。"""
+        """激活后复核失败的回滚：停用新行、恢复上一激活行，并追加 rollback 审计。
+
+        先腾位后占位（与 _switch_active_row 同型修复，审查 R1）：set_inactive 的
+        UPDATE 必须先 flush 下发——否则两条 UPDATE 攒到 commit 按主键序下发，
+        上一激活行同 Provider 且主键序在新行之前时，恢复行的 is_active=TRUE 会
+        先于新行的 is_active=NULL 落库，瞬时双 TRUE 撞 uq_provider_config_active，
+        回滚自身以 1062 失败、坏激活行保持生效（违背"上一可用配置始终未被覆盖"）。
+        """
         with self._session_factory() as session, with_transaction(session):
             self._configs.set_inactive(new_row_id, session=session)
+            session.flush()
             for row_id in previous_ids:
                 self._configs.set_active(
                     row_id, health_status="unknown", auth_status="unknown", session=session

@@ -449,6 +449,54 @@ class TestActivation:
         audits = [row for row in _audit_rows(session_factory) if row.action == "activate"]
         assert [row.result_code for row in audits] == [AUDIT_OK, AUDIT_OK]
 
+    def test_post_activate_verify_failure_rollback_after_version_drift(
+        self, session_factory, monkeypatch
+    ):
+        """版本漂移激活失败后的回滚：先腾位后占位，回滚事务不撞唯一索引（审查 R1）。
+
+        与 _switch_active_row 同型的缺陷残留在 _rollback_activation：回滚事务
+        在单事务内 set_inactive(新行) → set_active(上一激活行)，两条 UPDATE 同样
+        攒到 commit 按主键序下发——上一激活行（同 Provider 历史行）主键序在坏行
+        之前时，恢复行的 is_active=TRUE 先于坏行 is_active=NULL 下发，瞬时双
+        TRUE 撞 uq_provider_config_active：本应 503 的激活失败以 500 收场、回滚
+        失败、坏激活行保持生效（违背"上一可用配置始终未被覆盖"）。本用例把上一
+        行主键钉死为最大、漂移坏行为最小，使恢复行必然先 flush，修复前稳定复现。
+        """
+        probe = DriftingProbeProvider(model_id="probe-model-v1")
+        # 主键钉死（两次插入共用）：上一激活行取字典序最小、漂移坏行取最大——
+        # 回滚时按主键序 flush，恢复行的 is_active=TRUE 必然先于坏行的
+        # is_active=NULL 下发（此时坏行仍为 TRUE），修复前稳定撞唯一索引
+        config_ids = iter((MIN_SORTING_CONFIG_ID, MAX_SORTING_CONFIG_ID))
+        monkeypatch.setattr(
+            ProviderConfig.__table__.columns["id"].default, "arg", lambda ctx: next(config_ids)
+        )
+        registry = _registry(session_factory, {"probe": probe})
+        # 第一轮激活成功（旧行，主键最小）；此后把探针切为"复核失败"——健康检查
+        # 调用计数：第一轮检查链(1)+第一轮激活后复核(2)均通过，第二轮检查链(3)
+        # 也须通过，第二轮激活后复核(4)才失败——确保失败点落在激活后复核而非
+        # 检查链（否则是 HEALTH_FAILED 阻断，走不到回滚路径）
+        registry.activate("probe", operator="tester")
+        probe.health_pass_calls = 3
+        probe.drift_model_id("probe-model-v2")
+
+        # 激活后复核失败 → 回滚；修复前回滚事务自身撞 1062（500），修复后按原
+        # 契约返回 503 绑定不可用（与既有回滚用例同口径断言）
+        with pytest.raises(EasyFillError) as excinfo:
+            registry.activate("probe", operator="tester")
+        assert excinfo.value.code == CODE_PROVIDER_TASK_BINDING_UNAVAILABLE
+        assert excinfo.value.details == {"check": "POST_ACTIVATE_VERIFY_FAILED"}
+
+        # 回滚结果：上一激活行（v1）恢复且全局至多一条激活行；坏行停用为历史行
+        rows = _config_rows(session_factory)
+        active_rows = [row for row in rows if row.is_active is True]
+        assert len(active_rows) == 1
+        assert active_rows[0].model_id == "probe-model-v1"
+        bad_rows = [row for row in rows if row.model_id == "probe-model-v2"]
+        assert bad_rows and all(row.is_active is None for row in bad_rows)
+        # rollback 审计就位
+        audits = [row for row in _audit_rows(session_factory) if row.action == "rollback"]
+        assert [row.result_code for row in audits] == ["POST_ACTIVATE_VERIFY_FAILED"]
+
     def test_bailian_activation_without_key_fails_at_config(self, session_factory):
         # 未配置百炼 Key：config 检查失败，激活被拒且不落配置行
         providers = build_default_providers(_TestConfig())

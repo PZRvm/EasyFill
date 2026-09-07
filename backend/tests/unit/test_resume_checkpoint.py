@@ -29,6 +29,7 @@ from collections.abc import Iterator
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.tasks.schema.resume import ResumeTriggerData
@@ -510,3 +511,139 @@ class TestResumeCancelInterleave:
             assert session.get(RemoteTask, task_id).status == "cancelled"
         states_after = [row.workflow_state for row in _checkpoints(session_factory, task_id)]
         assert states_after == ["analyzed"]
+
+
+class TestResumeDuplicateEntryToleranceDeterministic:
+    """1062 容错的确定性注入测试（审查 R3）：并发双线程用例交错不定——后到者
+    可能顺序命中顶层幂等短路而零执行 except 分支。本组用例 monkeypatch
+    WorkflowCheckpointRepository.save 首调抛构造好的 IntegrityError，确定性
+    驱动容错分支，不依赖真实竞态时序。"""
+
+    @staticmethod
+    def _duplicate_integrity_error() -> IntegrityError:
+        """构造 pymysql 1062 语义的 IntegrityError（_is_duplicate_entry_error 判真）。"""
+        return IntegrityError(
+            "INSERT INTO workflow_checkpoint ...",
+            None,
+            Exception(
+                1062,
+                "Duplicate entry 'x' for key 'uq_workflow_checkpoint_task_version_step'",
+            ),
+        )
+
+    @staticmethod
+    def _fk_integrity_error() -> IntegrityError:
+        """构造非 1062（外键 1452 语义）的 IntegrityError：必须原样上抛不吞并。"""
+        return IntegrityError(
+            "INSERT INTO workflow_checkpoint ...",
+            None,
+            Exception(1452, "Cannot add or update a child row: a foreign key constraint fails"),
+        )
+
+    def test_first_save_1062_retry_appends_success(
+        self, service, session_factory, analyzed_seed, monkeypatch
+    ):
+        """首次 save 抛 1062（并发撞号）→ 容错重试第二次成功 → resume 200、
+        恰一行 resumed 检查点、状态收口 completed。"""
+        user_id, task_id = analyzed_seed
+        real_save = WorkflowCheckpointRepository.save
+        calls = {"n": 0}
+
+        def flaky_save(inner_self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise self._duplicate_integrity_error()
+            return real_save(inner_self, **kwargs)
+
+        monkeypatch.setattr(WorkflowCheckpointRepository, "save", flaky_save)
+
+        result = _resume(service, user_id, task_id, _payload())
+
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+        assert calls["n"] == 2, "首次 1062 后应恰好重试一次"
+        resumed = [
+            row
+            for row in _checkpoints(session_factory, task_id)
+            if row.workflow_state == RESUME_CHECKPOINT_STATE
+        ]
+        assert len(resumed) == 1 and resumed[0].version == SEED_CHECKPOINT_VERSION + 1
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "completed"
+
+    def test_first_save_1062_then_equivalent_row_short_circuits(
+        self, service, session_factory, analyzed_seed, monkeypatch
+    ):
+        """1062 后重读发现先提交方已落等价检查点（并发同载荷时序的确定性模拟）
+        → 短路收尾 200、零新增检查点行、状态自愈 completed。"""
+        user_id, task_id = analyzed_seed
+        real_save = WorkflowCheckpointRepository.save
+        calls = {"n": 0}
+
+        def flaky_save(inner_self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # 模拟"先提交方恰好在我提交前落了等价检查点"：抛 1062 前先把
+                # 等价 resumed 行落库（真实并发中由另一事务完成）
+                real_save(
+                    inner_self,
+                    remote_task_id=task_id,
+                    analysis_version=1,
+                    version=SEED_CHECKPOINT_VERSION + 1,
+                    workflow_state=RESUME_CHECKPOINT_STATE,
+                    user_input_json=_normalized_user_input(),
+                )
+                raise self._duplicate_integrity_error()
+            return real_save(inner_self, **kwargs)
+
+        monkeypatch.setattr(WorkflowCheckpointRepository, "save", flaky_save)
+
+        result = _resume(service, user_id, task_id, _payload())
+
+        assert result == {"task_id": task_id, "status": "completed", "analysis_version": 1}
+        resumed = [
+            row
+            for row in _checkpoints(session_factory, task_id)
+            if row.workflow_state == RESUME_CHECKPOINT_STATE
+        ]
+        assert len(resumed) == 1, "等价短路后不得追加检查点行"
+        assert resumed[0].version == SEED_CHECKPOINT_VERSION + 1
+        with session_factory() as session:
+            assert session.get(RemoteTask, task_id).status == "completed"
+
+    def test_non_1062_integrity_error_propagates(
+        self, service, session_factory, analyzed_seed, monkeypatch
+    ):
+        """非重复键类完整性异常（外键 1452 语义）→ 原样上抛，不做静默容错。"""
+        user_id, task_id = analyzed_seed
+
+        def fk_fail_save(inner_self, **kwargs):
+            raise self._fk_integrity_error()
+
+        monkeypatch.setattr(WorkflowCheckpointRepository, "save", fk_fail_save)
+
+        with pytest.raises(IntegrityError) as exc_info:
+            _resume(service, user_id, task_id, _payload())
+        # 判定函数直接断言：1452 不被判为重复键（容错分支不吞并）
+        from src.api.tasks.service.task_service import _is_duplicate_entry_error
+
+        assert not _is_duplicate_entry_error(exc_info.value)
+        # 零写入：无 resumed 检查点、状态保持 analyzed
+        states_after = [row.workflow_state for row in _checkpoints(session_factory, task_id)]
+        assert states_after == ["analyzed"]
+
+    def test_duplicate_1062_three_attempts_exhausted_propagates(
+        self, service, session_factory, analyzed_seed, monkeypatch
+    ):
+        """连续 3 次撞 1062（极端竞态防御上限）→ 如实上抛不无限重试。"""
+        user_id, task_id = analyzed_seed
+        calls = {"n": 0}
+
+        def always_duplicate_save(inner_self, **kwargs):
+            calls["n"] += 1
+            raise self._duplicate_integrity_error()
+
+        monkeypatch.setattr(WorkflowCheckpointRepository, "save", always_duplicate_save)
+
+        with pytest.raises(IntegrityError):
+            _resume(service, user_id, task_id, _payload())
+        assert calls["n"] == 3, "撞号上限 _RESUME_APPEND_MAX_ATTEMPTS=3"
