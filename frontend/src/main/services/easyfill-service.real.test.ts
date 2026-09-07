@@ -6,7 +6,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LoginInput } from '@shared/contracts/auth'
 import type { FieldDraftStreamEvent } from '@shared/contracts/generation-stream'
-import { fieldDraftStreamPushSchema, fillTaskStateSchema } from '@shared/contracts/task'
+import {
+  cleanupSummarySchema,
+  fieldDraftStreamPushSchema,
+  fillTaskStateSchema
+} from '@shared/contracts/task'
 import { closeDatabase, openDatabase } from '../database'
 import { getTaskById } from '../database/repositories/task-repository'
 import type { SafeStorageAdapter } from './backend-client/credential-store'
@@ -96,13 +100,25 @@ const SERVER_SOURCE_REF = {
 
 /** 服务端 Confirmed 决策条目（snake_case；requires_review=false → 无需人工处理）。 */
 function confirmedServerDecision(fieldId: string, label: string): Record<string, unknown> {
+  return confirmedServerDecisionWithValue(fieldId, label, '张明远')
+}
+
+/**
+ * 指定终值的服务端 Confirmed 决策条目【阶段 8 步骤 3】：构造真实校验器可检出的
+ * 决策集（非法电话值 / 超长值等）时按需注入 proposed_value。
+ */
+function confirmedServerDecisionWithValue(
+  fieldId: string,
+  label: string,
+  value: string
+): Record<string, unknown> {
   return {
     field_id: fieldId,
     label,
     required: true,
     status: 'Confirmed',
-    proposed_value: '张明远',
-    candidates: [{ value: '张明远', sources: [SERVER_SOURCE_REF], confidence: 0.98 }],
+    proposed_value: value,
+    candidates: [{ value, sources: [SERVER_SOURCE_REF], confidence: 0.98 }],
     sources: [{ source_id: 'source-1', file_name: '来源.txt' }],
     user_modified: false,
     requires_review: false
@@ -184,6 +200,16 @@ class StubBackend {
   analysisHoldDone = false
   /** GET 状态恢复通道：非 null 时 status=analyzed 且携带 analysis_result（对账用例）。 */
   analysisStatusResult: { fields: Record<string, unknown>[] } | null = null
+  // ---- 阶段 8 清理摘要开关【步骤 3】 ----
+  /** GET 状态附加 temporary_files（非 null 时回显，无登记行场景保持缺省）。 */
+  statusTemporaryFiles: Array<{
+    file_name: string
+    is_target: boolean
+    cleanup_status: string
+    expires_at: string
+  }> | null = null
+  /** GET 状态传输失败（fetch 直接 reject，getCleanupSummary 远端面降级用例）。 */
+  statusFetchFailure = false
   /** /events 直接回 404 失败信封（openEventStream 致命收束，触发恢复对账路径）。 */
   eventsFatal = false
   /** /events 请求门（resolve 前不返回响应；取消优先用例的确定性时序控制）。 */
@@ -289,6 +315,10 @@ class StubBackend {
       })
     }
     if (url.pathname === '/api/tasks/remote-task-1' && method === 'GET') {
+      // 传输层失败注入【阶段 8 步骤 3】：getCleanupSummary 的远端查询失败降级面。
+      if (this.statusFetchFailure) {
+        throw new TypeError('fetch failed')
+      }
       // 恢复通道开关：analysisStatusResult 非空时回 analyzed + 决策快照（阶段 6）
       if (this.analysisStatusResult) {
         return this.json({
@@ -300,13 +330,17 @@ class StubBackend {
             status: 'analyzed',
             analysis_version: this.serverAnalysisVersion,
             fields: this.analysisStatusResult.fields
-          }
+          },
+          // temporary_files 附加与 analysis_result 正交（清理摘要用例独立构造）
+          ...(this.statusTemporaryFiles ? { temporary_files: this.statusTemporaryFiles } : {})
         })
       }
       return this.json({
         ...STATUS_PAYLOAD,
         task_type: this.createdTaskType,
-        analysis_version: this.serverAnalysisVersion
+        analysis_version: this.serverAnalysisVersion,
+        // 阶段 8 临时文件摘要：存在登记行时附加（后端"无行省略该键"同口径）
+        ...(this.statusTemporaryFiles ? { temporary_files: this.statusTemporaryFiles } : {})
       })
     }
     if (url.pathname === '/api/tasks/remote-task-1/generate' && method === 'POST') {
@@ -812,6 +846,48 @@ async function driveToConfirmation(
   await workspace.service.analyzeTask(workspace.taskId)
   await waitForTaskStatus(workspace.service, workspace.taskId, 'awaiting_confirmation')
   return { ...workspace, taskId: workspace.taskId }
+}
+
+/**
+ * 驱动填表链路至 awaiting_confirmation（自定义服务端决策载荷版【阶段 8 步骤 3】）：
+ * 构造真实校验器可检出的决策集（非法电话 / 超长值）时直接注入完整 snake_case 条目。
+ */
+async function driveToConfirmationWithDecisions(
+  decisions: Record<string, unknown>[]
+): Promise<RealWorkspace & { taskId: string }> {
+  const workspace = await setupFormFillWorkspace()
+  workspace.backend.analysisFields = decisions
+  await workspace.service.prepareTaskFiles(workspace.taskId)
+  await workspace.service.analyzeTask(workspace.taskId)
+  await waitForTaskStatus(workspace.service, workspace.taskId, 'awaiting_confirmation')
+  return { ...workspace, taskId: workspace.taskId }
+}
+
+/** 经第二连接统计 validation_issue 行数（校验 issues 落库/先删后插断言用）。 */
+function countValidationIssues(dbPath: string, taskId: string): number {
+  const db = openDatabase(dbPath)
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS c FROM validation_issue WHERE task_id = ?')
+      .get(taskId) as { c: number }
+    return row.c
+  } finally {
+    closeDatabase(db)
+  }
+}
+
+/** 读取指定类型的全部报告 JSON 产物正文（按产物行 path_ref 定位，顺序即版本序）。 */
+async function readReportJsonFiles(
+  rootDir: string,
+  dbPath: string,
+  taskId: string
+): Promise<unknown[]> {
+  const refs = readArtifactPathRefsOf(dbPath, taskId, 'report')
+  const contents: unknown[] = []
+  for (const ref of refs) {
+    contents.push(JSON.parse(await readFile(join(rootDir, ref), 'utf8')))
+  }
+  return contents
 }
 
 /** 经第二连接读取指定类型产物的 path_ref 列表（输出/报告文件定位用）。 */
@@ -1700,13 +1776,17 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
       ?.cells.find((cell) => cell.address === 'C3')
     expect(cellC3?.value).toBe('人工核定的值')
 
-    // 产物登记两行：output_excel（buildFilledOutputFileName 命名）+ report（issues 如实为空）
+    // 产物登记两行：output_excel（buildFilledOutputFileName 命名）+ report。
+    // issues 断言【阶段 8 步骤 3 改写】：confirm 已执行真实校验序列（validateFill
+    // 值规则 + validateWriteConsistency 读回核对）——合法决策 + 写入一致时如实为
+    // 空清单，并逐项核对报告统计（人工修改单字段的已知决策集）。
     expect(confirmed.artifacts?.map((artifact) => artifact.artifactType)).toEqual([
       'original_excel',
       'output_excel',
       'report'
     ])
     expect(confirmed.outputFileName).toBe('目标表_已填写.xlsx')
+    expect(confirmed.validationIssues).toEqual([])
     const reportArtifact = confirmed.artifacts?.find(
       (artifact) => artifact.artifactType === 'report'
     )
@@ -1715,7 +1795,19 @@ describe('real 模式：填表任务全链路【阶段 6 步骤 11】', () => {
       'utf8'
     )
     expect(reportArtifact?.fileName).toBe('目标表_报告.json')
-    expect((JSON.parse(reportText) as { issues: unknown[] }).issues).toEqual([])
+    expect(JSON.parse(reportText)).toMatchObject({
+      taskId,
+      // 单字段人工修改（manual_input）：recognized=1、suggested=0（Confirmed 但
+      // userModified=true）、userModified=1、risks=0（真实校验零命中）
+      recognized: 1,
+      suggested: 0,
+      userModified: 1,
+      inferred: 0,
+      missing: 0,
+      conflicts: 0,
+      risks: 0,
+      issues: []
+    })
   })
 
   it('存量任务兜底【实测修复】：无 original_excel 产物行时按目标文件副本回查仍可确认写入', async () => {
@@ -2258,5 +2350,222 @@ describe('real 模式：字段草稿流（field-draft）', () => {
     )
     // 任务状态零变化（触发失败不产生任务级副作用，可安全重试）。
     expect(service.getTask(taskId)).toEqual(before)
+  })
+})
+
+// ===== 阶段 8 步骤 3：real 链路统一校验、报告统计与清理摘要 =====
+describe('real 模式：confirm 校验序列与统一报告（阶段 8 步骤 3）', () => {
+  it('校验执行与统计逐项：非法电话 warning + 证件号码超长 error 进报告，issues 落 validation_issue 表', async () => {
+    // 已知决策集：B3 合法姓名（零命中）、B4 证件号码 19 字（>maxLength=18 → length
+    // error）、B10 联系电话非号码形态（标签启发式 → format warning）。
+    const workspace = await driveToConfirmationWithDecisions([
+      confirmedServerDecisionWithValue(GOLDEN_FIELD_B3, '姓名*', '张明远'),
+      confirmedServerDecisionWithValue(
+        'field-申请表-B4',
+        '证件号码*（18位）',
+        '110101200001011234X5'
+      ),
+      confirmedServerDecisionWithValue('field-申请表-B10', '联系电话（≤11位）', '见个人简历')
+    ])
+    const { service, taskId, rootDir, dbPath } = workspace
+
+    const confirmed = await service.confirmTask(taskId)
+    // 校验 issue 不阻断完成：任务照常 completed，用户可"返回审核"修正。
+    expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+
+    // 报告统计逐项断言（每个数字与构造的决策集一一对应）：
+    // 三字段全 Confirmed 且未被人工修改 → suggested=3、userModified=0；
+    // 非空终值 → missing=0；无 Conflict/Inferred 决策；risks=issues 数=2。
+    expect(confirmed.report).toMatchObject({
+      recognized: 3,
+      suggested: 3,
+      userModified: 0,
+      inferred: 0,
+      missing: 0,
+      conflicts: 0,
+      risks: 2,
+      completionRate: 100,
+      sourceCoverageRate: 100
+    })
+    // 真实校验器输出：类型/严重度/字段定位逐条可断（message 从宽：非空即可）。
+    expect(
+      confirmed.validationIssues?.map((issue) => ({
+        fieldId: issue.fieldId,
+        type: issue.type,
+        severity: issue.severity
+      }))
+    ).toEqual([
+      { fieldId: 'field-申请表-B4', type: 'length', severity: 'error' },
+      { fieldId: 'field-申请表-B10', type: 'format', severity: 'warning' }
+    ])
+    for (const issue of confirmed.validationIssues ?? []) {
+      expect(issue.message.length).toBeGreaterThan(0)
+    }
+    // 零误报：写入器真实写入成功 → write_consistency 无命中。
+    expect(confirmed.validationIssues?.some((issue) => issue.type === 'write_consistency')).toBe(
+      false
+    )
+
+    // issues 经既有先删后插通道落 validation_issue 表（该活动版本恰 2 行）。
+    expect(countValidationIssues(dbPath, taskId)).toBe(2)
+    // 报告 JSON 产物快照与状态同源（issues 全量 + 统计一致）。
+    const [reportJson] = await readReportJsonFiles(rootDir, dbPath, taskId)
+    expect(reportJson).toMatchObject({
+      risks: 2,
+      issues: [
+        { fieldId: 'field-申请表-B4', type: 'length', severity: 'error' },
+        { fieldId: 'field-申请表-B10', type: 'format', severity: 'warning' }
+      ]
+    })
+  })
+
+  it('无问题路径：合法决策集 + 写入一致 → issues 恒空且统计一致（零误报回归）', async () => {
+    const workspace = await driveToConfirmationWithDecisions([
+      confirmedServerDecisionWithValue(GOLDEN_FIELD_B3, '姓名*', '张明远'),
+      confirmedServerDecisionWithValue('field-申请表-B5', '就读院校*', '某某大学')
+    ])
+    const { service, taskId, dbPath } = workspace
+
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed' })
+    expect(confirmed.validationIssues).toEqual([])
+    expect(confirmed.report).toMatchObject({
+      recognized: 2,
+      suggested: 2,
+      userModified: 0,
+      inferred: 0,
+      missing: 0,
+      conflicts: 0,
+      risks: 0,
+      completionRate: 100,
+      sourceCoverageRate: 100
+    })
+    expect(countValidationIssues(dbPath, taskId)).toBe(0)
+  })
+
+  it('重开审核修正：v1 带电话 warning → 修正后 v2 报告为新版本且 risks 清零（先删后插，v1 快照保留）', async () => {
+    const workspace = await driveToConfirmationWithDecisions([
+      confirmedServerDecisionWithValue(GOLDEN_FIELD_B3, '姓名*', '张明远'),
+      confirmedServerDecisionWithValue('field-申请表-B10', '联系电话（≤11位）', '见个人简历')
+    ])
+    const { service, taskId, rootDir, dbPath } = workspace
+
+    const v1 = await service.confirmTask(taskId)
+    expect(v1.report?.risks).toBe(1)
+    expect(v1.report?.issues[0]).toMatchObject({
+      fieldId: 'field-申请表-B10',
+      type: 'format',
+      severity: 'warning'
+    })
+    expect(countValidationIssues(dbPath, taskId)).toBe(1)
+
+    // 返回审核 → 修正电话值 → 再确认：新产物版本（report v2），报告按新决策重算。
+    service.reopenTaskReview(taskId)
+    service.submitReview(taskId, {
+      decisions: [{ fieldId: 'field-申请表-B10', action: 'manual_input', value: '13800000000' }]
+    })
+    const v2 = await service.confirmTask(taskId)
+    expect(v2).toMatchObject({ status: 'completed' })
+    // v2 报告为新版本：issues 清零、统计按"1 建议采纳 + 1 人工修改"重算。
+    expect(v2.validationIssues).toEqual([])
+    expect(v2.report).toMatchObject({ risks: 0, recognized: 2, suggested: 1, userModified: 1 })
+    expect(v2.reportRef).toBe(`report://${taskId}-v2`)
+    expect(v2.artifacts?.filter((artifact) => artifact.artifactType === 'report')).toHaveLength(2)
+    // 先删后插：validation_issue 表只剩 v2 的空集（0 行），旧 v1 行被替换。
+    expect(countValidationIssues(dbPath, taskId)).toBe(0)
+    // v1 报告 JSON 快照原样保留（版本只增不改）：仍含当时的 warning。
+    const reports = await readReportJsonFiles(rootDir, dbPath, taskId)
+    expect(reports).toHaveLength(2)
+    expect(reports[0]).toMatchObject({ risks: 1 })
+    expect(reports[1]).toMatchObject({ risks: 0 })
+  })
+
+  it('幂等复用消费 compareCellValue：终值仅空白差异的重试语义等价复用既有输出（字节不变）', async () => {
+    const workspace = await driveToConfirmation([GOLDEN_FIELD_B3])
+    const { service, backend, taskId, rootDir } = workspace
+    const outputPath = join(rootDir, 'tasks', taskId, 'outputs', 'filled_v3_1.xlsx')
+
+    // 第一次：人工输入带首尾空白的值，resume 传输失败（输出已写、未收口）。
+    service.submitReview(taskId, {
+      decisions: [{ fieldId: GOLDEN_FIELD_B3, action: 'manual_input', value: '  人工核定的值  ' }]
+    })
+    backend.resumeTransportFailure = true
+    await expect(service.confirmTask(taskId)).rejects.toMatchObject({ retryable: true })
+    const firstBytes = await readFile(outputPath)
+
+    // 第二次：审核改为去空白同值 → 确认成功。非空终值走 compareCellValue 语义等价
+    //（string 口径 trim 后相等）→ 跳过重写复用既有输出，产物字节逐字节不变。
+    backend.resumeTransportFailure = false
+    service.submitReview(taskId, {
+      decisions: [{ fieldId: GOLDEN_FIELD_B3, action: 'manual_input', value: '人工核定的值' }]
+    })
+    const confirmed = await service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed' })
+    expect((await readFile(outputPath)).equals(firstBytes)).toBe(true)
+    expect(backend.resumeAcceptCount).toBe(1)
+    // 写入一致性核对按语义等价判定：去空白终值与带空白写入面不构成 issue。
+    expect(confirmed.validationIssues).toEqual([])
+    expect(confirmed.report?.risks).toBe(0)
+  })
+})
+
+describe('real 模式：清理范围摘要 getCleanupSummary（阶段 8 步骤 3）', () => {
+  it('real 有行：temporary_files 摘要映射为契约 camelCase（naive 北京墙钟补 +08:00，带偏移形态透传）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    await service.prepareTaskFiles(taskId)
+    // 桩后端回显两条登记行：一条 naive 北京墙钟（后端 models.beijing_now 落库语义
+    // 的 isoform），一条已带偏移——分别断言补偏移与原样透传。
+    backend.statusTemporaryFiles = [
+      {
+        file_name: '目标表.xlsx',
+        is_target: true,
+        cleanup_status: 'pending',
+        expires_at: '2026-09-08T10:00:00'
+      },
+      {
+        file_name: '来源.txt',
+        is_target: false,
+        cleanup_status: 'deleted',
+        expires_at: '2026-09-07T18:00:00+08:00'
+      }
+    ]
+
+    const summary = await service.getCleanupSummary(taskId)
+    // 本地事实：目标表 + 一份来源共 2 行文件，prepare 登记的 1 份原件产物。
+    expect(summary.localFileCount).toBe(2)
+    expect(summary.localArtifactCount).toBe(1)
+    expect(summary.remoteFiles).toEqual([
+      {
+        fileName: '目标表.xlsx',
+        isTarget: true,
+        cleanupStatus: 'pending',
+        expiresAt: '2026-09-08T10:00:00+08:00'
+      },
+      {
+        fileName: '来源.txt',
+        isTarget: false,
+        cleanupStatus: 'deleted',
+        expiresAt: '2026-09-07T18:00:00+08:00'
+      }
+    ])
+    // 契约形状（含带偏移 ISO 的 expiresAt）可通过 IPC 出口 Schema。
+    expect(() => cleanupSummarySchema.parse(summary)).not.toThrow()
+  })
+
+  it('real 无登记行：服务端省略 temporary_files 键 → remoteFiles 为空数组（与降级 null 区分）', async () => {
+    const { service, taskId } = await setupFormFillWorkspace()
+    await service.prepareTaskFiles(taskId)
+    const summary = await service.getCleanupSummary(taskId)
+    expect(summary.remoteFiles).toEqual([])
+    expect(() => cleanupSummarySchema.parse(summary)).not.toThrow()
+  })
+
+  it('real 查询失败：远端不可达 → remoteFiles 如实为 null（本地计数仍返回，不伪造状态）', async () => {
+    const { service, backend, taskId } = await setupFormFillWorkspace()
+    await service.prepareTaskFiles(taskId)
+    backend.statusFetchFailure = true
+
+    const summary = await service.getCleanupSummary(taskId)
+    expect(summary).toEqual({ localFileCount: 2, localArtifactCount: 1, remoteFiles: null })
   })
 })

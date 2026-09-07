@@ -8,7 +8,9 @@ import type {
   TaskArtifact,
   TaskFile,
   TaskStatus,
-  TaskType
+  TaskType,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError } from '@shared/errors'
@@ -16,6 +18,7 @@ import type { EasyFillError } from '@shared/errors'
 import { fromStoredTime, nowStoredTime, toStoredTime, withTransaction } from '../index'
 import {
   getActiveAnalysisVersion,
+  getAnalysisVersionByNumber,
   insertAnalysisVersion,
   listAnalysisVersions
 } from './analysis-version-repository'
@@ -45,6 +48,8 @@ import type { StoredTaskArtifact, TaskArtifactType, NewTaskEvent } from './task-
 // 仅有的直接 SQL 是 fill_task 行（本模块自有表）与三处叶子仓储未提供、但聚合语义
 // 必需的语句——活动版本容量列刷新、活动版本 form_schema/field_decision 全量替换、
 // validation_issue 先删后插（见 saveAggregate 内注释）。
+// 阶段 8 步骤 6 追加版本只读查询（listTaskVersionSummaries / loadTaskVersionDetail，
+// 见"版本查询"分区注释）：同样组合叶子仓储，零写路径。
 //
 // ===== 聚合字段映射政策 =====
 //
@@ -488,6 +493,119 @@ export function deriveFillReport(
     fields: structuredClone(decisions as FieldDecision[]),
     issues: structuredClone(issues as ValidationIssue[])
   }
+}
+
+// ===== 版本查询（阶段 8 步骤 6：历史版本详情与多版本对比，全部只读零写路径）=====
+
+/** 版本摘要中提示词片段的截断长度（计划口径 N≈40 字符，超出以省略号标注）。 */
+export const VERSION_PROMPT_SNIPPET_LENGTH = 40
+
+/**
+ * 提示词 → 版本摘要片段：前 N 字符，超长时追加省略号；空白折叠为单个空格，
+ * 避免多行提示词在摘要里展开成多行破坏列表排版。
+ */
+function toPromptSnippet(prompt: string): string {
+  const collapsed = prompt.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
+  return `${collapsed.slice(0, VERSION_PROMPT_SNIPPET_LENGTH)}…`
+}
+
+/**
+ * 版本列表摘要【阶段 8 步骤 6，只读】：每版本一行 TaskVersionSummary——
+ * 版本号 / 创建时间 / 该版本产物数（task_artifact 按 analysis_version_id 计数）/
+ * 提示词前 N 字符摘要（未填写提示词时省略键，契约 optional 语义）。
+ *
+ * 排序：最新版本在前（版本号降序）——版本选择器的呈现序，当前版本置顶便于标记。
+ * 任务不存在抛 TASK_NOT_FOUND（与行级读取统一语义）。
+ */
+export function listTaskVersionSummaries(
+  db: Database.Database,
+  taskId: string
+): TaskVersionSummary[] {
+  getTaskById(db, taskId)
+  const versions = listAnalysisVersions(db, taskId)
+  const artifacts = listTaskArtifacts(db, taskId)
+  return versions
+    .map((row) => {
+      const summary: TaskVersionSummary = {
+        analysisVersion: row.version,
+        createdAt: row.createdAt,
+        artifactCount: artifacts.filter((artifact) => artifact.analysisVersionId === row.id).length
+      }
+      if (row.prompt !== null) summary.promptSnippet = toPromptSnippet(row.prompt)
+      return summary
+    })
+    .sort((left, right) => right.analysisVersion - left.analysisVersion)
+}
+
+/**
+ * 按版本组装只读详情【阶段 8 步骤 6，只读】：该版本 decisions / issues / artifacts /
+ * prompt + 版本行 Binding → TaskVersionDetail；report 用 deriveFillReport 按该版本
+ * 数据重算（读回派生既有机制，与 loadAggregate 同一函数）。
+ *
+ * 上下文口径（如实登记）：
+ * - providerBinding 取该版本行（provider/model/adapter/capability 随版本行冻结，
+ *   历史版本呈现的是当时的事实，capabilityVersion 空串占位读回省略键）；
+ * - sourceFiles 取当前 task_file 现状——task_file 不版本化是既有语义（文件集合变化
+ *   表达为版本 +1，旧行无法回溯历史文件集合），历史版本的报告来源清单以现状为准；
+ * - issues 仅活动版本返回当前清单：validation_issue 是任务级先删后插（不随版本行
+ *   留存，appendValidationIssue 的 analysis_version_id 恒 NULL），历史版本的校验问题
+ *   已被后续版本覆盖，如实返回空数组，不把当前版本的问题伪装成历史事实；
+ * - 生成任务 decisions 恒空，report 仍按空决策集合重算（契约 report 必填，
+ *   统计口径为 recognized=0、比率 100，与 loadAggregate 对空决策的语义一致）。
+ *
+ * 任务不存在或没有该版本号均抛 TASK_NOT_FOUND（错误码复用既有清单，零新增）。
+ */
+export function loadTaskVersionDetail(
+  db: Database.Database,
+  taskId: string,
+  analysisVersion: number
+): TaskVersionDetail {
+  const taskRow = getTaskById(db, taskId)
+  const versionRow = getAnalysisVersionByNumber(db, taskId, analysisVersion)
+  if (!versionRow) {
+    throw createEasyFillError(
+      'TASK_NOT_FOUND',
+      `任务没有分析版本 ${analysisVersion}：${taskId}`,
+      false
+    )
+  }
+
+  const decisions = getFieldDecisions(db, versionRow.id)
+  // 校验问题的版本口径见函数头注释：仅活动版本返回当前清单，历史版本如实为空。
+  const issues =
+    taskRow.activeAnalysisVersion === analysisVersion ? listValidationIssues(db, taskId) : []
+  const artifacts = listTaskArtifacts(db, taskId)
+    .filter((artifact) => artifact.analysisVersionId === versionRow.id)
+    .map((artifact) => toArtifactDto(artifact))
+  // 来源清单按 task_file 现状组装（既有语义：task_file 不版本化）。
+  const sourceFiles = getTaskFiles(db, taskId).flatMap((file) =>
+    file.sourceId
+      ? [{ sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }]
+      : []
+  )
+  const providerBinding: FillTaskState['providerBinding'] = {
+    providerId: versionRow.providerId,
+    modelId: versionRow.modelId,
+    adapterVersion: versionRow.adapterVersion,
+    // capabilityVersion 契约可选：空串占位（无绑定时）读回省略键，与 loadAggregate 同口径。
+    ...(versionRow.capabilityVersion ? { capabilityVersion: versionRow.capabilityVersion } : {})
+  }
+
+  const detail: TaskVersionDetail = {
+    analysisVersion: versionRow.version,
+    decisions,
+    issues,
+    report: deriveFillReport(taskId, decisions, issues, {
+      analysisVersion: versionRow.version,
+      sourceFiles,
+      providerBinding
+    }),
+    artifacts
+  }
+  // 提示词快照随版本行冻结：未填写（NULL）时省略键，与契约 optional 语义一致。
+  if (versionRow.prompt !== null) detail.prompt = versionRow.prompt
+  return detail
 }
 
 // ===== saveAggregate =====

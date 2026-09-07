@@ -179,6 +179,28 @@ export function listAnalysisVersions(
 }
 
 /**
+ * 按版本号读取任务的指定版本行（只读查询【阶段 8 步骤 6】）。
+ *
+ * 版本行不存在（任务没有该版本号）时返回 null，由调用方决定错误语义：
+ * 聚合层（task-repository.loadTaskVersionDetail）映射为 TASK_NOT_FOUND 上抛。
+ * 与 getActiveAnalysisVersion 的区别：不经过 fill_task.active_analysis_version，
+ * 直接以 (task_id, version) 定位任意历史版本行。
+ */
+export function getAnalysisVersionByNumber(
+  db: Database.Database,
+  taskId: string,
+  version: number
+): AnalysisVersionRecord | null {
+  const row = db
+    .prepare(
+      `SELECT ${ANALYSIS_VERSION_COLUMNS} FROM analysis_version
+       WHERE task_id = ? AND version = ?`
+    )
+    .get(taskId, version) as AnalysisVersionRow | undefined
+  return row ? toAnalysisVersionRecord(row) : null
+}
+
+/**
  * 读取任务当前生效的版本行（fill_task.active_analysis_version 指向的版本）。
  *
  * 任务不存在或尚未设置活动版本时返回 null；指向的版本行缺失（理论上不应发生，

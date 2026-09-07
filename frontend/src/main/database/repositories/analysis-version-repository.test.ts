@@ -6,6 +6,7 @@ import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
 import { runMigrations } from '../migrations/migrator'
 import {
   getActiveAnalysisVersion,
+  getAnalysisVersionByNumber,
   insertAnalysisVersion,
   listAnalysisVersions
 } from './analysis-version-repository'
@@ -203,5 +204,32 @@ describe('getActiveAnalysisVersion', () => {
 
     setActiveVersion('task-1', 2)
     expect(getActiveAnalysisVersion(db, 'task-1')?.id).toBe('version-2')
+  })
+})
+
+// ===== 阶段 8 步骤 6：按版本号定位历史版本行（只读，版本详情查询的入口）=====
+describe('getAnalysisVersionByNumber', () => {
+  it('按 (task_id, version) 直接定位任意历史版本行，不依赖活动版本指向', () => {
+    insertTaskRow('task-1')
+    insertTaskRow('task-2')
+    insertAnalysisVersion(db, makeVersionInput('task-1', 1, 'version-1', 'fileset-aaa'))
+    insertAnalysisVersion(db, makeVersionInput('task-1', 2, 'version-2', 'fileset-bbb'))
+    // task-2 有同名版本号 1：跨任务版本号互不串扰。
+    insertAnalysisVersion(db, makeVersionInput('task-2', 1, 'version-other', 'fileset-ccc'))
+
+    // 活动版本未设置（仍为 NULL）也能按版本号取到历史行——与 getActive 的关键差异。
+    const historical = getAnalysisVersionByNumber(db, 'task-1', 1)
+    expect(historical).not.toBeNull()
+    expect(historical?.id).toBe('version-1')
+    expect(getAnalysisVersionByNumber(db, 'task-1', 2)?.id).toBe('version-2')
+    expect(getAnalysisVersionByNumber(db, 'task-2', 1)?.id).toBe('version-other')
+  })
+
+  it('任务不存在或没有该版本号时返回 null（错误语义由调用方决定）', () => {
+    insertTaskRow('task-1')
+    insertAnalysisVersion(db, makeVersionInput('task-1', 1, 'version-1', 'fileset-aaa'))
+
+    expect(getAnalysisVersionByNumber(db, 'task-404', 1)).toBeNull()
+    expect(getAnalysisVersionByNumber(db, 'task-1', 99)).toBeNull()
   })
 })

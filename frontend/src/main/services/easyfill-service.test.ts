@@ -1,12 +1,14 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import ExcelJS from 'exceljs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loginInputSchema, type LoginInput } from '@shared/contracts/auth'
 import { providerDescriptorSchema } from '@shared/contracts/provider'
 import { appSettingsSchema } from '@shared/contracts/settings'
 import { startupCheckResultSchema, type StartupServiceStatus } from '@shared/contracts/startup'
 import {
+  cleanupSummarySchema,
   fillTaskStateSchema,
   reviewInputSchema,
   taskFileSchema,
@@ -2027,5 +2029,171 @@ describe('EasyFillService 韧性：副本缺失与资料库回链', () => {
     // 任务文件与副本不受条目删除影响（零联动）。
     expect(afterDelete.sourceFiles?.[1]?.fileName).toBe('回链条目.docx')
     expect(afterDelete.sourceFiles?.[1]?.status).toBe('pending')
+  })
+})
+
+// ===== 阶段 8 步骤 3：confirm 链路统一校验与报告（mock 双轨归一 + 清理摘要） =====
+describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', () => {
+  it('读回失败降级：占位副本输出无法按 xlsx 读回 → 单条 write_consistency warning，任务仍 completed', async () => {
+    // mock 演示链路的输出是原件字节副本占位（本用例的目标表是纯文本占位字节），
+    // 真读回核对无法解析——按 FILE_UNREADABLE 语义降级：如实记录 warning（不虚构
+    // 核对通过）、不阻断完成、产物与报告照常登记。
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+
+    const confirmed = await ws.service.confirmTask(taskId)
+    expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+    expect(confirmed.validationIssues).toEqual([
+      {
+        type: 'write_consistency',
+        severity: 'warning',
+        message: expect.stringContaining('写入一致性无法核对')
+      }
+    ])
+    // 值规则四类零命中（成功场景决策值全部合法），issues 恰为读回降级一条。
+    expect(confirmed.report).toMatchObject({ risks: 1 })
+    expect(confirmed.report?.issues).toHaveLength(1)
+    // 产物不受降级影响：输出与报告两行照常登记。
+    expect(confirmed.artifacts?.map((artifact) => artifact.artifactType)).toEqual([
+      'original_excel',
+      'output_excel',
+      'report'
+    ])
+  })
+
+  it('报告统计逐项断言：构造已知决策集核对 recognized/suggested/userModified/conflicts/risks 每个数字', async () => {
+    const ws = await setup()
+    const taskId = await driveToReview(ws.service)
+    // REVIEW_INPUT 后的决策集合形状（确定性）：
+    // name/school=Confirmed 未人工修改（suggested×2）、phone=Conflict 已选候选
+    // （conflicts×1、userModified 不计）、emergency=Missing 人工补值（userModified×1、
+    // 无来源 → 覆盖率 4/5）、project=Inferred 接受推断（inferred×1）。
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+    const confirmed = await ws.service.confirmTask(taskId)
+
+    expect(confirmed.report).toMatchObject({
+      recognized: 5,
+      suggested: 2,
+      userModified: 1,
+      inferred: 1,
+      missing: 0,
+      conflicts: 1,
+      // risks = 校验 issues 总数（读回降级 warning 恰一条）
+      risks: 1,
+      completionRate: 100,
+      sourceCoverageRate: 80
+    })
+    // 报告快照与任务状态同源（issues 全量随报告组装）
+    expect(confirmed.report?.issues).toEqual(confirmed.validationIssues)
+    // 整态过公开契约 Schema（warning issue 不破坏 IPC 边界校验）
+    expect(() => fillTaskStateSchema.parse(confirmed)).not.toThrow()
+  })
+
+  it('validation_failure 场景归一：真实校验器检出电话格式/超长/时间倒挂 + 读回降级，类型与字段定位可断言', async () => {
+    const ws = await setup({ scenario: 'validation_failure' })
+    const taskId = await driveToReview(ws.service)
+    // 场景夹具在分析期注入可检出形态：7 决策 = 5 常规 + 开始/结束日期倒挂对。
+    const analyzed = ws.service.getTask(taskId)
+    expect(analyzed.decisions).toHaveLength(7)
+    expect(analyzed.formSchema?.fields).toHaveLength(7)
+    expect(analyzed.formSchema?.fields.map((field) => field.dataType)).toContain('date')
+
+    ws.service.submitReview(taskId, REVIEW_INPUT)
+    const confirmed = await ws.service.confirmTask(taskId)
+    // 校验 issue 不阻断完成：用户经"返回审核"修正后生成新产物版本（既有链路）。
+    expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+    // 真实校验器输出（顺序确定：决策声明序的值规则 → logic 配对 → 读回降级）；
+    // message 文案从宽（另行断言非空），类型/严重度/字段定位逐条可断。
+    expect(
+      confirmed.validationIssues?.map((issue) => ({
+        fieldId: issue.fieldId,
+        type: issue.type,
+        severity: issue.severity
+      }))
+    ).toEqual([
+      { fieldId: 'field-v3-phone', type: 'format', severity: 'warning' },
+      { fieldId: 'field-v3-project-summary', type: 'length', severity: 'error' },
+      { fieldId: 'field-v3-start-date', type: 'logic', severity: 'warning' },
+      { type: 'write_consistency', severity: 'warning' }
+    ])
+    // 文案非空 + 读回降级文案可识别（从宽：只断言关键词，不断言全文）。
+    for (const issue of confirmed.validationIssues ?? []) {
+      expect(issue.message.length).toBeGreaterThan(0)
+    }
+    expect(confirmed.validationIssues?.[3]?.message).toContain('写入一致性无法核对')
+    expect(confirmed.report?.risks).toBe(4)
+  })
+
+  it('写不一致注入：真实 xlsx 原件副本的输出与终值偏差 → write_consistency error 进报告且任务仍 completed', async () => {
+    // 构造真实 xlsx 目标表：申请表工作表的 mock 夹具目标格预置"旧值"——mock 输出
+    // 是原件字节副本（写入演示链路不真写值），读回核对逐格不等价 → 每个已填字段
+    // 产出一条 write_consistency error（真实可复核的核对结论，非降级）。
+    const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-write-mismatch-'))
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('申请表')
+    sheet.getCell('B4').value = '申请人姓名'
+    sheet.getCell('B5').value = '所在学院'
+    sheet.getCell('E4').value = '联系电话'
+    sheet.getCell('E5').value = '紧急联系人'
+    sheet.getCell('A14').value = '项目简介'
+    sheet.getCell('C4').value = '旧姓名值'
+    sheet.getCell('C5').value = '旧学院值'
+    sheet.getCell('F4').value = '旧电话值'
+    sheet.getCell('F5').value = '旧联系人值'
+    sheet.getCell('B14').value = '旧简介值'
+    const mismatchTarget = join(rootDir, '奖学金申请.xlsx')
+    await writeFile(mismatchTarget, Buffer.from(new Uint8Array(await workbook.xlsx.writeBuffer())))
+
+    try {
+      // setup 建好工作区后先关闭默认实例，再以"构造夹具为目标表"的脚本重建——
+      // 默认对话框脚本在任何文件动作发生前已被替换，不会消费 ws.targetPath。
+      const ws = await setup()
+      ws.service.close()
+      const service = ws.reopen(
+        scriptedDialogs({ open: [[mismatchTarget], [ws.profilePath, ws.resumePath]] })
+      )
+      const taskId = await driveToReview(service)
+      service.submitReview(taskId, REVIEW_INPUT)
+      const confirmed = await service.confirmTask(taskId)
+
+      expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
+      // 值规则零命中（决策值合法）；五个已填字段读回全部与终值偏差 → error。
+      expect(
+        confirmed.validationIssues?.map((issue) => ({
+          fieldId: issue.fieldId,
+          type: issue.type,
+          severity: issue.severity
+        }))
+      ).toEqual([
+        { fieldId: 'field-v3-name', type: 'write_consistency', severity: 'error' },
+        { fieldId: 'field-v3-school', type: 'write_consistency', severity: 'error' },
+        { fieldId: 'field-v3-phone', type: 'write_consistency', severity: 'error' },
+        { fieldId: 'field-v3-emergency-contact', type: 'write_consistency', severity: 'error' },
+        { fieldId: 'field-v3-project-summary', type: 'write_consistency', severity: 'error' }
+      ])
+      expect(confirmed.report?.risks).toBe(5)
+    } finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('getCleanupSummary（mock 模式）：本地计数聚合 + remoteFiles 如实为 null', async () => {
+    const ws = await setup()
+    const taskId = await driveFiles(ws.service)
+    await ws.service.prepareTaskFiles(taskId)
+
+    const summary = await ws.service.getCleanupSummary(taskId)
+    // 本地事实：3 份任务文件（目标 + 两来源）+ prepare 登记的 1 份原件产物；
+    // mock 模式无远端登记，remoteFiles=null（不伪造状态）。
+    expect(summary).toEqual({ localFileCount: 3, localArtifactCount: 1, remoteFiles: null })
+    expect(() => cleanupSummarySchema.parse(summary)).not.toThrow()
+  })
+
+  it('getCleanupSummary：任务不存在抛 TASK_NOT_FOUND', async () => {
+    const ws = await setup()
+    const error = await tryCallAsync(() => ws.service.getCleanupSummary('task-not-exist'))
+    expectError(error)
+    expect(error).toMatchObject({ code: 'TASK_NOT_FOUND' })
   })
 })
