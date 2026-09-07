@@ -162,7 +162,7 @@ frontend/
 | `task-file-store/` | 任务目录、目标表/来源文件副本、Hash、元数据级校验、相对引用和清理【3.3 变更】 |
 | `form-schema/` | 目标字段、约束、不可识别区域和写入白名单【阶段 6 落地：exceljs 读取目标工作簿（Sheet/Cell/Merge/公式/已有值）+ 识别启发式构建 `form-schema-v1`（标签+相邻待填位、已有值快照、必填/长度初判、不可识别区域如实列举不猜测）；黄金夹具为脚本生成的场景1目标表（`fixtures/scenario1-target.xlsx`，合成表单入库），真实测试材料只存 gitignore 的仓库根 `testdata/`（隐私红线：身份证影像等不入库，仅 MANIFEST.md 白名单例外）】 |
 | `context-budget/` | 【已移除，2026-09】容量门禁退役（1M 上下文模型 + 图片材料无法估算），目录与组件不再存在 |
-| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式【阶段 7 落地：exceljs `load(原件副本字节) → 仅对 Form Schema 白名单 (sheet, targetRange) 左上格写值 → writeBuffer()`——merge 区域只写 master 格、空值/keep_empty 跳过；类型转换按 formField.dataType（number=float、boolean ∈ {true,false}、date 按 ISO/YYYY-MM-DD 解析为 Date，string 直写，与阶段 6 校验器解析口径同源）；不触碰任何非目标单元格（字体/边框/背景/Merge/行列尺寸/公式经 exceljs round-trip 自然保留）；输出命名 `<原名>_已填写[_vN].xlsx`；防御：白名单外位置 `WRITE_RANGE_FORBIDDEN`（不可重试，拒绝整次写入零部分写入）、损坏/加密 `EXCEL_WRITE_FAILED`；接口纯函数化（输入原件字节 + 字段终值清单，输出新 buffer，无路径写权限——结构上不可能覆盖原件）；已知限制登记：公式格被选为目标格时以值覆盖公式，图表/图片等 exceljs 不支持元素不承诺保留（目标表为表单类场景）】 |
+| `excel-writer/` | 将审核后的字段写入新 Excel，并保护原件和样式【阶段 7 落地：exceljs `load(原件副本字节) → 仅对 Form Schema 白名单 (sheet, targetRange) 左上格写值 → writeBuffer()`——merge 区域只写 master 格、空值/keep_empty 跳过；类型转换按 formField.dataType（number=float、boolean ∈ {true,false}、date 按 ISO/YYYY-MM-DD 解析为 Date，string 直写，与阶段 6 校验器解析口径同源）；不触碰任何非目标单元格（字体/边框/背景/Merge/行列尺寸/公式经 exceljs round-trip 自然保留）；输出命名 `<原名>_已填写[_vN].xlsx`；防御：白名单外位置、多字段指向同一目标格（一字段一位置不变量）均 `WRITE_RANGE_FORBIDDEN`（不可重试，拒绝整次写入零部分写入）、损坏/加密 `EXCEL_WRITE_FAILED`；接口纯函数化（输入原件字节 + 字段终值清单，输出新 buffer，无路径写权限——结构上不可能覆盖原件）；已知限制登记：公式格被选为目标格时以值覆盖公式，图表/图片等 exceljs 不支持元素不承诺保留（目标表为表单类场景）】 |
 | `credential-store/` | 使用系统安全存储保存会话 Token 引用 |
 
 来源文件的完整内容适配（原 `document-adapters/` 职责）已迁移至 Flask 后端，客户端不再包含任何来源文件内容解析模块【3.3 变更】。

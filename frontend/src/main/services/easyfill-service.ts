@@ -1863,13 +1863,9 @@ export class EasyFillService {
     const reportFileName = resultBaseName.replace(/\.xlsx$/i, `_报告${suffix}.json`)
 
     // 输出 xlsx 占位：复制当前版本原件字节（mock 演示链路保持占位形态；real 模式的
-    // 真实写入已由上方 confirmRemoteFillTask 接线）。优先取原件产物的存储引用，无产物
-    // 行时按目标文件行回查副本位置。
-    const originalRef =
-      this.findOriginalPathRef(taskId) ??
-      (current.targetFile
-        ? (getTaskFilePathRef(this.db, taskId, current.targetFile.id) ?? null)
-        : null)
+    // 真实写入已由下方 confirmRemoteFillTask 接线）。原件来源经 locateOriginalRef
+    // 统一入口（产物行优先，存量任务按目标文件副本回查兜底）。
+    const originalRef = this.locateOriginalRef(taskId, current.targetFile)
     if (!originalRef) {
       throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果', true)
     }
@@ -1922,9 +1918,6 @@ export class EasyFillService {
       undefined,
       now
     )
-    // 覆盖留痕与 real 链路对齐（审查 L9 修复）：mock 演示链路同样按既有值覆盖
-    // 字段落 overwrite_confirmed 审计行，避免"页面有门禁、审计断链"的模式差异。
-    this.recordOverwriteConfirmation(next, now)
     this.saveTaskState(next, new Map(), {
       artifactFacts: [
         {
@@ -1941,6 +1934,11 @@ export class EasyFillService {
         }
       ]
     })
+    // 覆盖留痕与 real 链路对齐（审查 L9 + 修复轮 R2）：mock 演示链路同样按既有值
+    // 覆盖字段落 overwrite_confirmed 审计行。调用位置与 real 分支一致——completed
+    // 落库之后（先落库后审计：saveTaskState 失败的窗口内不产生孤儿审计行，重试
+    // 不重复登记；审计自身尽力而为，失败降级 task_event 不阻断确认）。
+    this.recordOverwriteConfirmation(next, now)
     return this.loadTaskState(taskId)
   }
 
@@ -1971,16 +1969,11 @@ export class EasyFillService {
         false
       )
     }
-    // 原件副本：输出字节的唯一来源（当前活动版本的 original_excel 产物行）。
-    // 兼容兜底【实测修复】：阶段 7 波次 3 之前的存量任务在 real prepare 未登记
-    // 原件产物行（当时链路缺失，修复只对之后的 prepare 生效）——按目标文件行
-    // 回查任务目录副本（mock 分支同款口径），读取字节同样只读安全；产物行缺失
-    // 只影响"从哪找字节"，不影响原件不可变约束。
-    const originalRef =
-      this.findOriginalPathRef(taskId) ??
-      (current.targetFile
-        ? (getTaskFilePathRef(this.db, taskId, current.targetFile.id) ?? null)
-        : null)
+    // 原件副本：输出字节的唯一来源，经 locateOriginalRef 统一入口——优先当前活动
+    // 版本的 original_excel 产物行；缺行时按目标文件行回查任务目录副本（兼容阶段 7
+    // 波次 3 之前 prepare 的存量 real 任务，mock 分支同款口径）。两条路径均只读
+    // 字节，不影响原件不可变约束（OUT-002）。
+    const originalRef = this.locateOriginalRef(taskId, current.targetFile)
     if (!originalRef) {
       throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果，请重试', true)
     }
@@ -3825,6 +3818,22 @@ export class EasyFillService {
         artifact.analysisVersionId === activeVersion.id
     )
     return original ? getArtifactPathRef(this.db, taskId, original.artifactId) : null
+  }
+
+  /**
+   * 原件字节来源的统一入口（mock 与 real 确认链路共用，修复轮 R1 收敛）：
+   * 优先取当前活动版本的 original_excel 产物行；缺行时按目标文件行回查任务目录
+   * 副本——兼容阶段 7 波次 3 之前 prepare 的存量 real 任务（当时链路未登记产物
+   * 行，修复只对之后的 prepare 生效）。两条路径都只读字节，不影响原件不可变。
+   */
+  private locateOriginalRef(
+    taskId: string,
+    targetFile: FillTaskState['targetFile']
+  ): string | null {
+    return (
+      this.findOriginalPathRef(taskId) ??
+      (targetFile ? (getTaskFilePathRef(this.db, taskId, targetFile.id) ?? null) : null)
+    )
   }
 
   /**

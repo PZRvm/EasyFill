@@ -132,15 +132,19 @@ export async function writeFilledWorkbook(input: WriteFilledWorkbookInput): Prom
   const prepared = input.fields.map((field) => prepareField(workbook, field))
   // 同格查重（审查 L5 修复）：白名单不变量是"一字段一位置"，两个字段指向同一
   // 目标格时后写会静默覆盖先写——不变量破坏必须显式暴露，不静默决胜。
+  // 登记值是冲突方描述符（fieldId 优先，缺省回退字段标签，修复轮 R3——公共模块
+  // 的报错文案不出现 undefined 字面量）。
   const seenCells = new Map<string, string>()
+  const describeConflicting = (field: FilledFieldWrite): string =>
+    field.fieldId ?? field.label ?? '同格先写字段'
   for (const item of prepared) {
     if (item.value === null) continue
     const cellKey = `${item.sheet.name}!R${item.row}C${item.column}`
-    const firstFieldId = seenCells.get(cellKey)
-    if (firstFieldId !== undefined) {
-      throw rangeForbidden(item.field, `与字段 ${firstFieldId} 指向同一目标格 ${cellKey}`)
+    const firstDescriptor = seenCells.get(cellKey)
+    if (firstDescriptor !== undefined) {
+      throw rangeForbidden(item.field, `与字段 ${firstDescriptor} 指向同一目标格 ${cellKey}`)
     }
-    if (item.field.fieldId !== undefined) seenCells.set(cellKey, item.field.fieldId)
+    seenCells.set(cellKey, describeConflicting(item.field))
   }
 
   // 第二阶段：全部通过后统一写左上格（空值项已转为 null，直接跳过不触碰）。
