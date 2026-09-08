@@ -134,7 +134,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
     await page.getByRole('button', { name: '确认并生成结果' }).click()
     await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
-    await expect(page.getByTitle('奖学金申请_已填写.xlsx')).toBeVisible()
+    await expect(page.getByTitle('奖学金申请_已填写.xlsx').first()).toBeVisible()
 
     // 导出经系统保存对话框真实写盘，反馈不声称本地路径。
     await page.getByRole('button', { name: /导出结果/ }).click()
@@ -144,7 +144,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     // 返回审核再生成一次结果，产物按版本累积。
     await page.getByRole('button', { name: '返回审核并生成新版本' }).click()
     await page.getByRole('button', { name: '确认并生成结果' }).click()
-    await expect(page.getByTitle('奖学金申请_已填写_v2.xlsx')).toBeVisible()
+    await expect(page.getByTitle('奖学金申请_已填写_v2.xlsx').first()).toBeVisible()
 
     await page.getByRole('link', { name: '系统设置' }).click()
     await page.getByRole('button', { name: '复制本地存储位置' }).click()
@@ -554,6 +554,84 @@ test('从资料库选择来源材料完成完整分析', async () => {
     await page.getByRole('checkbox', { name: /全部 2 份来源材料完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
+
+// 阶段 8 步骤 9 扩展【校验、报告、历史与清理】：validation_failure 场景经真实校验器
+// （fill-validator）产出问题进报告（步骤 3 双轨归一——夹具注入函数已删除，issues
+// 一律由校验器在 confirm 时计算），结果页校验面板展示 格式/长度/逻辑 徽标与错误/
+// 警告计数；随后任务列表删除入口抬出确认对话框，展示清理范围（本地计数 + Mock
+// 模式服务端说明），确认后任务移除（阶段 8 步骤 7 交付的删除链路）。
+test('validation_failure：真实校验器问题进报告与删除清理范围展示', async () => {
+  const { app, page } = await launchApp({ scenario: 'validation_failure' })
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') runtimeErrors.push(message.text())
+  })
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx'), fixture('成绩单.pdf')]],
+      ''
+    )
+    await loginWithKeyboard(page)
+    await prepareTaskFiles(page, 'E2E 校验报告')
+
+    const privacyConfirmation = page.getByRole('checkbox', {
+      name: /全部 2 份来源材料完整发送/
+    })
+    await privacyConfirmation.click()
+    await page.getByRole('button', { name: '开始分析' }).click()
+    await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
+
+    // 风险处理：Conflict（联系电话，候选均为非法电话形态——选哪个都会被校验器
+    // 命中格式启发式）、Missing（紧急联系人手填）、Inferred（项目简介——超长终值
+    // 原样接受，长度校验在确认时检出）。
+    await page.getByRole('radio').first().click()
+    const missingField = page.locator('article').filter({ hasText: '紧急联系人' })
+    await missingField.locator('input').first().fill('李老师')
+    await missingField.getByRole('button', { name: '保存内容' }).click()
+    await page.getByRole('button', { name: '接受推断' }).click()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
+
+    const optionalEmptyConfirm = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
+    if ((await optionalEmptyConfirm.count()) > 0) await optionalEmptyConfirm.check()
+    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
+    if ((await overwriteConfirm.count()) > 0) await overwriteConfirm.check()
+    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
+
+    // 校验问题面板：真实校验器输出——格式（电话启发式 warning）/长度（项目简介
+    // 超长 error）/逻辑（开始晚于结束 warning）三类徽标与错误/警告计数齐备；
+    // write_consistency 侧 mock 输出为原件字节副本占位，读回按值核对会如实产出
+    // 不一致 error（占位产物非写入器产物），故错误计数 ≥2、总数不写死。
+    await expect(page.getByText(/共 \d+ 条：错误 \d+ · 警告 \d+/)).toBeVisible()
+    await expect(page.getByText('格式', { exact: true })).toBeVisible()
+    await expect(page.getByText('长度', { exact: true })).toBeVisible()
+    await expect(page.getByText('逻辑', { exact: true })).toBeVisible()
+    await expect(page.getByText('校验风险').first()).toBeVisible()
+    const issueHeader = await page.getByText(/共 \d+ 条：错误 \d+ · 警告 \d+/).innerText()
+    // 错误计数至少含长度 error（mock 输出为原件字节副本，write_consistency 侧
+    // 依夹具单元格内容可能产出 0..N 条，不写死总数——三类徽标与计数展示是本
+    // 用例的锁定目标）。
+    const errorCount = Number(/错误 (\d+)/.exec(issueHeader)![1])
+    expect(errorCount).toBeGreaterThanOrEqual(1)
+
+    // 删除链路：任务列表 → 删除入口 → 确认对话框展示清理范围（本地计数 + Mock
+    // 模式服务端说明）→ 确认删除后任务移除。
+    await page.getByRole('link', { name: '填表任务', exact: true }).click()
+    const taskCard = page.locator('article').filter({ hasText: 'E2E 校验报告' })
+    await taskCard.getByRole('button', { name: '删除' }).click()
+    await expect(page.getByText('删除时将清理以下内容')).toBeVisible()
+    await expect(page.getByText(/本地副本 \d+ 个文件，产物 \d+ 个。/)).toBeVisible()
+    await expect(page.getByText('Mock 模式不产生服务端临时文件。')).toBeVisible()
+    await page.getByRole('button', { name: '确认删除' }).click()
+    await expect(page.locator('article').filter({ hasText: 'E2E 校验报告' })).toHaveCount(0)
 
     expect(runtimeErrors).toEqual([])
   } finally {

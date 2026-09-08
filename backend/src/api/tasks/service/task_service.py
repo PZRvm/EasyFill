@@ -99,6 +99,10 @@ from src.api.tasks.service.generation_execution import (
     GenerationExecutionService,
     is_generation_cancelled,
 )
+from src.api.tasks.service.temporary_file_service import (
+    StagedFileEntry,
+    TemporaryFileService,
+)
 from src.config import BACKEND_ROOT, DevConfig
 from src.errors import (
     CODE_FILE_UNREADABLE,
@@ -973,6 +977,9 @@ class TaskService:
         # 仓储同源 session_factory，不新增构造参数（既有调用方零改动）
         self._checkpoints = WorkflowCheckpointRepository(session_factory)
         self._file_store = file_store if file_store is not None else get_task_file_store()
+        # 临时文件台账编排（阶段 8 步骤 4）：登记/清理/摘要统一委托，本模块
+        # 只挂钩子；与暂存共用同一 file_store，物理清理口径单一
+        self._temporary_files = TemporaryFileService(session_factory, file_store=self._file_store)
         self._runner = runner
         self._execution = execution
         self._analysis_runner = analysis_runner
@@ -1030,8 +1037,9 @@ class TaskService:
                 capability_version=runtime.binding.capability_version,
             )
             assert restarted is not None, "幂等预检任务必须存在"
-            # 旧版本暂存文件与新版本输入指纹不再对应，立即清空
-            self._file_store.remove(restarted.id)
+            # 旧版本暂存文件与新版本输入指纹不再对应，立即清空（台账行随任务
+            # 暂存一并收口——阶段 8 步骤 4 清理入口收敛单点）
+            self._cleanup_task_files(restarted.id)
             return _created_payload(restarted, idempotent=False)
 
         task = self._tasks.create(
@@ -1069,6 +1077,19 @@ class TaskService:
 
         records = self._file_store.store(task_id, uploads)
         self._tasks.update_status(task_id, status=STATUS_FILES_RECEIVED, error_code=None)
+        # 阶段 8 步骤 4：整批接收成功后登记临时文件台账行（provider_file_id 由
+        # 文件名 + 内容指纹前 16 位派生，TTL 24h；目标表/来源角色在上传期尚未
+        # 声明，登记默认值——analyze 受理时按声明校验，远端对象 Provider 接入
+        # 时由工作流按声明登记）。重传走整批替换语义（见 register_task_files）
+        self._temporary_files.register_task_files(
+            remote_task_id=task_id,
+            analysis_version=task.analysis_version,
+            provider_id=task.provider_id,
+            files=[
+                StagedFileEntry(file_name=record.file_name, content_hash=record.content_hash)
+                for record in records
+            ],
+        )
         return {
             "task_id": task_id,
             "status": STATUS_FILES_RECEIVED,
@@ -1246,6 +1267,10 @@ class TaskService:
             # 生成失败：任务转 failed 并落脱敏错误码（状态写库经仓储按调用开
             # 独立 session，不复用请求栈会话）
             self._tasks.update_status(context.task_id, status=STATUS_FAILED, error_code=error.code)
+            # 失败收口清理（阶段 8 步骤 4 盘点结论）：失败重试经任务重建
+            # （restart_version 新版本重新上传）而非消费旧暂存，failed 已是
+            # 终态——暂存与台账行在此收口，不做"失败留存待重试"的悬挂
+            self._cleanup_task_files(context.task_id)
             raise
         except Exception as error:
             if is_generation_cancelled(error):
@@ -1257,6 +1282,7 @@ class TaskService:
             self._tasks.update_status(
                 context.task_id, status=STATUS_FAILED, error_code=CODE_INTERNAL_ERROR
             )
+            self._cleanup_task_files(context.task_id)
             raise EasyFillError(
                 CODE_INTERNAL_ERROR,
                 INTERNAL_ERROR_MESSAGE,
@@ -1265,8 +1291,9 @@ class TaskService:
             ) from error
 
         self._tasks.update_status(context.task_id, status=STATUS_COMPLETED, error_code=None)
-        # 生成完成后来源文件不再需要：清空暂存（内存 + 磁盘兜底目录）
-        self._file_store.remove(context.task_id)
+        # 生成完成后来源文件不再需要：清空暂存（内存 + 磁盘兜底目录）并收口
+        # 台账行（阶段 8 步骤 4 清理入口收敛单点）
+        self._cleanup_task_files(context.task_id)
         return {
             "result": {
                 "task_id": context.task_id,
@@ -1492,6 +1519,9 @@ class TaskService:
                 )
         except EasyFillError as error:
             self._tasks.update_status(context.task_id, status=STATUS_FAILED, error_code=error.code)
+            # 失败收口清理（阶段 8 步骤 4 盘点结论，与生成执行段同口径）：
+            # 失败重试经任务重建重新上传，failed 终态即收口时点
+            self._cleanup_task_files(context.task_id)
             raise
         except Exception as error:
             if is_generation_cancelled(error):
@@ -1501,6 +1531,7 @@ class TaskService:
             self._tasks.update_status(
                 context.task_id, status=STATUS_FAILED, error_code=CODE_INTERNAL_ERROR
             )
+            self._cleanup_task_files(context.task_id)
             raise EasyFillError(
                 CODE_INTERNAL_ERROR,
                 INTERNAL_ERROR_MESSAGE,
@@ -1509,8 +1540,9 @@ class TaskService:
             ) from error
 
         self._tasks.update_status(context.task_id, status=STATUS_ANALYZED, error_code=None)
-        # 分析完成后目标表与来源不再需要：清空暂存（内存 + 磁盘兜底目录）
-        self._file_store.remove(context.task_id)
+        # 分析完成后目标表与来源不再需要（阶段 6.5 裁决：resume 不依赖暂存）：
+        # 清空暂存（内存 + 磁盘兜底目录）并收口台账行（阶段 8 步骤 4）
+        self._cleanup_task_files(context.task_id)
         # exclude_none：可选字段不输出 null 键（前端冻结 Zod 为 optional 非
         # nullable，null 键会在契约校验处整载荷被拒——波次 3 登记的偏离 ⑥）
         return {"result": output.result.model_dump(exclude_none=True)}
@@ -1915,19 +1947,26 @@ class TaskService:
                 # 可选字段不输出 null 键——前端冻结 Zod 为 optional 非 nullable，
                 # null 键会在契约校验处整载荷被拒
                 payload["analysis_result"] = result.model_dump(exclude_none=True)
+        # 临时文件台账摘要（阶段 8 步骤 4）：存在登记行时附加脱敏
+        # temporary_files（无行不附加，既有消费方零破坏）；查询与归属守卫
+        # 同入口，越权请求在 _owned_task 即被 403 拦截、不会触达本组装
+        temporary_files = self._temporary_files.list_summaries(task_id)
+        if temporary_files:
+            payload["temporary_files"] = temporary_files
         return payload
 
     def cancel_task(self, user_id: str, task_id: str) -> dict[str, Any]:
         """取消任务：任意状态可取消（completed → 409；cancelled 幂等成功）。
 
-        取消同时清空该任务的暂存文件（内存 + 磁盘兜底目录）；Provider 临时
-        引用清理登记属步骤 8 工作流职责，本波次不涉及。
+        取消同时清空该任务的暂存文件（内存 + 磁盘兜底目录）并收口台账行
+        （阶段 8 步骤 4：清理入口收敛到 cleanup_task 单点，TaskFileStore
+        物理清理语义不变）。
         """
         task = self._owned_task(task_id, user_id)
         ensure_cancel_transition(task.status)
         if task.status != STATUS_CANCELLED:
             self._tasks.update_status(task_id, status=STATUS_CANCELLED, error_code=None)
-        self._file_store.remove(task_id)
+        self._cleanup_task_files(task_id)
         return {"task_id": task.id, "status": STATUS_CANCELLED}
 
     # ---- 人工审核提交收口（resume，阶段 7 步骤 3） ---------------------------
@@ -2211,6 +2250,28 @@ class TaskService:
             return next_version
 
     # ---- 内部工具 -----------------------------------------------------------
+
+    def _cleanup_task_files(self, task_id: str) -> None:
+        """任务暂存清理统一入口（阶段 8 步骤 4）：台账行收口 + 物理清理。
+
+        全部清理触发点（create 重开新版本、generate completed/failed 收口、
+        analyze analyzed/failed 收口、cancel）收敛到本方法——TaskFileStore
+        物理清理语义不变（幂等 remove），台账行按状态机如实流转。
+
+        失败路径暂存留存语义盘点结论（2026-09-07 冻结）：generate/analyze
+        执行段失败立即落终态 failed，失败重试经任务重建（新 Analysis Version
+        重新上传）不消费旧暂存；analyzed 暂停（阶段 6.5 裁决）、字段草稿
+        （材料 multipart 过境）与人工审核均不依赖暂存——因此暂存最多留存至
+        任务终态，各清理点台账行如实流转（pending → deleted / failed）。
+
+        尽力而为：清理自身异常只记警告不上抛——任务终态已先行落库，清理
+        失败不得覆盖终态事件语义，遗留 pending/failed 行由启动期过期扫描
+        兜底重试（台账与日志均可观测，不谎报成功）。
+        """
+        try:
+            self._temporary_files.cleanup_task(task_id)
+        except Exception:
+            _logger.exception("任务暂存清理失败（待启动扫描兜底）：task=%s", task_id)
 
     def _load_analysis_result(self, task: RemoteTask) -> AnalysisResultData | None:
         """从该（任务，分析版本）最近 analyzed 检查点读取决策快照并补齐信封。

@@ -51,7 +51,14 @@ export const IPC_CHANNELS = {
     // 【用户实测反馈 2026-09-06】任务状态变更推送：Main 侧分析泵等后台执行体改变
     // 任务状态后广播 { taskId, status }，Renderer 据此即时刷新快照（取代轮询依赖）。
     // 单向推送通道（Renderer 不可 invoke），负载只含任务 ID 与状态字面量。
-    stateChanged: 'tasks:state-changed'
+    stateChanged: 'tasks:state-changed',
+    // 阶段 8（校验、报告、历史与清理）追加四个 invoke 通道：真实输出 Excel 预览、
+    // 删除前清理范围摘要（本地计数 + 服务端临时文件状态）、历史版本列表与版本
+    // 详情（只读复现快照，供多版本对比）。契约 DTO 见 contracts/task.ts 阶段 8 段。
+    readOutputPreview: 'tasks:read-output-preview',
+    getCleanupSummary: 'tasks:get-cleanup-summary',
+    listVersions: 'tasks:list-versions',
+    getVersionDetail: 'tasks:get-version-detail'
   },
   settings: {
     get: 'settings:get',

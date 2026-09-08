@@ -185,7 +185,7 @@ export function TaskHistoryPanel({
             </h3>
           </div>
           <p className="task-history__versions-note">
-            每次重新执行都会生成新版本；点击条目切换正文预览，全部旧版本保留可查。
+            每次重新执行都会生成新版本；点击条目切换所选产物版本，全部旧版本保留可查。
           </p>
           <ul className="task-history__version-list" aria-labelledby="version-history-title">
             {versions.map((artifact) => {

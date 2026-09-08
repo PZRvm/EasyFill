@@ -33,7 +33,7 @@ describe('类型化 Preload API', () => {
     electronMocks.removeListener.mockReset()
   })
 
-  it('42 个公开方法全部绑定到固定白名单 Channel', async () => {
+  it('47 个公开方法全部绑定到固定白名单 Channel', async () => {
     const registerInput = {
       account: 'demo@easyfill.local',
       displayName: '演示用户',
@@ -96,6 +96,11 @@ describe('类型化 Preload API', () => {
     await tasksApi.watchFieldDraft('task-1')
     const unsubscribeFieldDraftStream = tasksApi.onFieldDraftStream(() => undefined)
     unsubscribeFieldDraftStream()
+    // 阶段 8：输出预览/清理摘要/版本列表/版本详情四 invoke，全部绑定固定 Channel。
+    await tasksApi.readOutputPreview('task-1', 'artifact-1')
+    await tasksApi.getCleanupSummary('task-1')
+    await tasksApi.listVersions('task-1')
+    await tasksApi.getVersionDetail('task-1', 2)
     await libraryApi.addFiles()
     await libraryApi.list()
     await libraryApi.get('library-entry-1')
@@ -106,10 +111,11 @@ describe('类型化 Preload API', () => {
     await providerApi.getStatus()
 
     const taskChannels = Object.values(IPC_CHANNELS.tasks)
-    // tasks 域 channel 表 23→26、公开方法 40→42（SSE 批次 22/39 + stateChanged 推送；
-    // 草稿批次 +generateFieldDraft/watchFieldDraft 两 invoke 与 fieldDraftStream 推送）：
-    // channel 唯一无重复，新增方法全部绑定固定 Channel。
-    expect(taskChannels).toHaveLength(26)
+    // tasks 域 channel 表 23→30、公开方法 40→44 invoke（SSE 批次 22/39 + stateChanged
+    // 推送；草稿批次 +generateFieldDraft/watchFieldDraft 两 invoke 与 fieldDraftStream
+    // 推送；阶段 8 +readOutputPreview/getCleanupSummary/listVersions/getVersionDetail
+    // 四 invoke）：channel 唯一无重复，新增方法全部绑定固定 Channel。
+    expect(taskChannels).toHaveLength(30)
     expect(new Set(taskChannels).size).toBe(taskChannels.length)
     // 推送订阅绑定固定 Channel；解绑必须复用同一 handler 引用（removeListener 语义）。
     expect(electronMocks.on).toHaveBeenCalledTimes(3)
@@ -184,6 +190,10 @@ describe('类型化 Preload API', () => {
       [IPC_CHANNELS.tasks.watchGeneration, { taskId: 'task-1' }],
       [IPC_CHANNELS.tasks.generateFieldDraft, { taskId: 'task-1', fieldId: 'field-1' }],
       [IPC_CHANNELS.tasks.watchFieldDraft, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.readOutputPreview, { taskId: 'task-1', artifactId: 'artifact-1' }],
+      [IPC_CHANNELS.tasks.getCleanupSummary, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.listVersions, { taskId: 'task-1' }],
+      [IPC_CHANNELS.tasks.getVersionDetail, { taskId: 'task-1', analysisVersion: 2 }],
       [IPC_CHANNELS.library.addFiles, undefined],
       [IPC_CHANNELS.library.list, undefined],
       [IPC_CHANNELS.library.get, { entryId: 'library-entry-1' }],

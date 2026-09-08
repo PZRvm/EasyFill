@@ -9,6 +9,7 @@ export {
   decodeA1Address,
   decodeA1Range,
   encodeA1Address,
+  loadWorkbookFromBytes,
   readWorkbook,
   type A1Range,
   type ReadWorkbook,

@@ -469,3 +469,88 @@ test('生成中取消：面板冻结为已取消，任务终态已取消', async
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+// 阶段 8 步骤 9 扩展【校验、报告、历史与清理】：生成任务两版本 Markdown 并排
+// 对比（VersionComparePanel 生成形态）。生成任务的"重新执行"UI 入口已按用户
+// 反馈移除（2026-09-06，本文件既有用例锁定），v2 经 Preload 白名单 IPC
+// tasks.startRerun 触发（服务层对 completed 生成任务同样合法，收窄只在 UI 层）
+// → 任务列表"继续配置"进入重执行编辑态 → 改提示词 → 保存并重新执行 → v2
+// → 结果页版本记录 → 与当前版本对比 v1 → 两栏并排（当前/历史版本正文）且
+// 差异行高亮（task_artifact 的 markdown 产物消费，零结构变更）。
+test('两版本对比：生成任务 Markdown 并排只读查看', async () => {
+  const { app, page, dataDir } = await launchApp({ real: true })
+  const runtimeErrors: string[] = []
+  page.on('pageerror', (error) => runtimeErrors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') runtimeErrors.push(message.text())
+  })
+  const firstPrompt = '汇总这些材料的实习要点'
+  const secondPrompt = '汇总这些材料的成绩要点'
+  try {
+    await stubDialogs(
+      app,
+      [[fixture('个人简历.txt'), fixture('成绩单.txt')]],
+      join(dataDir, 'e2e-gen-compare-export.md')
+    )
+    await login(page)
+
+    // v1 完整生成（与闭环用例同款门禁路径）。
+    await page.getByRole('button', { name: '新建填表任务' }).click()
+    await page.getByRole('radio', { name: '生成任务' }).check()
+    await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 生成版本对比')
+    await page.getByLabel('任务提示词').fill(firstPrompt)
+    await page.getByRole('button', { name: '添加来源材料' }).click()
+    await startGeneration(page)
+    await expect(page.getByRole('heading', { name: '生成结果', exact: true })).toBeVisible({
+      timeout: 30_000
+    })
+    await expect(page.getByText(/当前结果版本 v1/)).toBeVisible()
+
+    // v2：经白名单 IPC 触发重执行编辑态（UI 入口按用户决策收窄为填表专属，
+    // 服务层对 completed 生成任务合法），任务列表"继续配置"恢复编辑 → 改提示词。
+    const taskId = (page.url().match(/tasks\/([^/]+)\//) ?? [])[1]
+    expect(taskId, `无法从 URL 提取任务 ID：${page.url()}`).toBeTruthy()
+    await page.evaluate(async (id) => {
+      const api = (
+        window as unknown as {
+          easyfill: { tasks: { startRerun: (taskId: string) => Promise<unknown> } }
+        }
+      ).easyfill
+      await api.tasks.startRerun(id)
+    }, taskId)
+    await page.getByRole('link', { name: '填表任务', exact: true }).click()
+    await page
+      .locator('article')
+      .filter({ hasText: 'E2E 生成版本对比' })
+      .getByRole('button', { name: '继续配置' })
+      .click()
+    await expect(page.getByLabel('任务提示词')).toHaveValue(firstPrompt)
+    await page.getByLabel('任务提示词').fill(secondPrompt)
+    await startGeneration(page)
+    await expect(page.getByRole('heading', { name: '生成结果', exact: true })).toBeVisible({
+      timeout: 30_000
+    })
+    await expect(page.getByText(/当前结果版本 v2/)).toBeVisible()
+
+    // 版本记录两行 + 与当前版本对比 v1 → Markdown 并排两栏与差异行高亮。
+    await expect(page.getByText('版本记录').first()).toBeVisible()
+    // 首次生成会产生"准备期版本（0 产物）+ 产物落位版本"两行，当前版本为最新：
+    // 对比锚点不写死版本号——取第一个历史对比按钮（最近的带产物历史版本）。
+    await page
+      .getByRole('button', { name: /与当前版本对比 v\d+/ })
+      .first()
+      .click()
+    await expect(
+      page.getByText(/当前版本 v\d+ 与历史版本 v\d+ · 只读对比，不修改任何版本。/)
+    ).toBeVisible()
+    await expect(page.getByLabel('当前版本正文')).toBeVisible()
+    await expect(page.getByLabel('历史版本正文')).toBeVisible()
+    // Mock Provider 演示文案含提示词回显 → 两版提示词不同，差异行必然存在。
+    await expect(page.locator('.version-compare__markdown-line--changed').first()).toBeVisible()
+
+    expect(runtimeErrors).toEqual([])
+  } finally {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})

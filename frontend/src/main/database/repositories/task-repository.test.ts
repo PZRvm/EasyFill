@@ -17,11 +17,14 @@ import {
   deriveOutputFileRef,
   deriveReportRef,
   getTaskById,
+  listTaskVersionSummaries,
   listTasksByOwner,
   listTasksByOwnerPage,
   loadAggregate,
+  loadTaskVersionDetail,
   saveAggregate,
-  updateTaskCore
+  updateTaskCore,
+  VERSION_PROMPT_SNIPPET_LENGTH
 } from './task-repository'
 import type { ArtifactStorageFact } from './task-repository'
 import type { TaskArtifactType } from './task-record-repository'
@@ -397,6 +400,28 @@ const FIXTURE_BINDING = {
   capabilityVersion: 'direct-context-v1'
 }
 
+/**
+ * 阶段 8 报告上下文夹具：deriveFillReport 需要任务级 版本/来源清单/Provider 信息
+ * （spec §4.9）。loadAggregate 读回时按版本行真实版本号与真实来源文件重算，
+ * 夹具侧必须同源派生（版本取状态自身、来源清单取状态实际文件），否则
+ * round-trip 深度相等断言必挂。
+ */
+function reportContextOf(state: { analysisVersion?: number; sourceFiles?: TaskFile[] }): {
+  analysisVersion: number
+  sourceFiles: { sourceId: string; fileName: string; contentHash: string }[]
+  providerBinding: typeof FIXTURE_BINDING
+} {
+  return {
+    analysisVersion: state.analysisVersion ?? 1,
+    sourceFiles: (state.sourceFiles ?? []).flatMap((file) =>
+      file.sourceId
+        ? { sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }
+        : []
+    ),
+    providerBinding: { ...FIXTURE_BINDING }
+  }
+}
+
 interface CompleteFixture {
   state: FillTaskState
   files: Array<{ file: TaskFile; pathRef: string }>
@@ -450,7 +475,7 @@ function buildCompleteState(
     state.outputFileRef = outputFileRef
     state.reportRef = deriveReportRef(taskId, artifacts, CURRENT_VERSION)
     state.outputFileName = deriveOutputFileName(artifacts, CURRENT_VERSION)
-    state.report = deriveFillReport(taskId, decisions, issues)
+    state.report = deriveFillReport(taskId, decisions, issues, reportContextOf(state))
   }
   return { state, files: filesOf(targetFile, sourceFiles), facts: factsFor(artifacts) }
 }
@@ -702,7 +727,12 @@ describe('saveAggregate / loadAggregate 完整往返', () => {
       ...state,
       decisions: updatedDecisions,
       // 报告是派生域：决策变化后必须用同一派生函数重建。
-      report: deriveFillReport(TASK_ID, updatedDecisions, state.validationIssues),
+      report: deriveFillReport(
+        TASK_ID,
+        updatedDecisions,
+        state.validationIssues,
+        reportContextOf(state)
+      ),
       updatedAt: '2026-09-02T12:00:00.000+08:00'
     }
 
@@ -888,7 +918,7 @@ describe('版本不可变与文件集合变化', () => {
       steps: structuredClone(COMPLETED_STEPS),
       formSchema: v4Schema,
       decisions: v4Decisions,
-      report: deriveFillReport(TASK_ID, v4Decisions, []),
+      report: deriveFillReport(TASK_ID, v4Decisions, [], reportContextOf(bumped)),
       outputFileRef: deriveOutputFileRef(allArtifacts, CURRENT_VERSION),
       reportRef: deriveReportRef(TASK_ID, allArtifacts, CURRENT_VERSION),
       outputFileName: deriveOutputFileName(allArtifacts, CURRENT_VERSION),
@@ -925,5 +955,260 @@ describe('loadAggregate 缺失语义', () => {
 
     createTask(db, { taskId: 'task-bare', ownerLocalId: 'user-a', name: '只有行没有聚合' })
     expect(loadAggregate(db, 'task-bare')).toBeNull()
+  })
+})
+
+// ===== 阶段 8 步骤 6：版本查询（listTaskVersionSummaries / loadTaskVersionDetail）=====
+// 双版本夹具（v1/v2 均为完成态、决策/提示词/产物分离）+ 只读负向：
+// 任何查询调用后 analysis_version / task_artifact / field_decision 行数不变。
+describe('版本查询（阶段 8 步骤 6，只读）', () => {
+  const V1_PROMPT = '第一版提示词：汇总两份材料。'
+  // 长度刻意超过 VERSION_PROMPT_SNIPPET_LENGTH（40），验证摘要截断。
+  const V2_PROMPT = `${'第二版提示词（更长版本用于验证摘要截断行为）：'.padEnd(48, '补')}请突出实习经历与课程成绩，并保持语气正式。`
+
+  /** v2 决策：相对 v1 改一个终值、删一个字段、改一个状态（三种差异形态齐备）。 */
+  function secondVersionDecisions(): FieldDecision[] {
+    const cloned = structuredClone(fixtureDecisions())
+    // 值变化：申请人姓名终值改为第二版人工修正值。
+    cloned[0].finalValue = '张明远（第二版）'
+    cloned[0].userModified = true
+    // 移除字段：联系电话（Conflict 决策）在 v2 不再存在。
+    cloned.splice(1, 1)
+    // 状态变化：项目简介 Inferred → Confirmed（splice 后索引 2；候选带来源，满足
+    // 契约 Confirmed 必须有来源的约束）。
+    cloned[2].status = 'Confirmed'
+    return cloned
+  }
+
+  /**
+   * 落库双版本完成态：v1（fixtureDecisions + 产物 v1）→ v2（secondVersionDecisions +
+   * 产物 v2，活动版本）。返回两版产物夹具供断言复用。
+   */
+  function seedTwoVersions(taskId: string): void {
+    const v1Output = makeOutputArtifact(taskId, 1)
+    const first = buildCompleteState(taskId, { analysisVersion: 1, artifacts: [v1Output] })
+    first.state.prompt = V1_PROMPT
+    saveAggregate(db, first.state, first.files, {
+      fileSetHash: 'fileset-v1',
+      artifactFacts: factsFor([v1Output])
+    })
+
+    const v2Output = makeOutputArtifact(taskId, 2)
+    const decisions = secondVersionDecisions()
+    const second = buildCompleteState(taskId, {
+      analysisVersion: 2,
+      artifacts: [v1Output, v2Output]
+    })
+    second.state.prompt = V2_PROMPT
+    second.state.decisions = decisions
+    // 报告是派生域：决策替换后按同源派生函数重建（保持夹具内部一致）。
+    second.state.report = deriveFillReport(
+      taskId,
+      decisions,
+      second.state.validationIssues,
+      reportContextOf(second.state)
+    )
+    saveAggregate(db, second.state, second.files, {
+      fileSetHash: 'fileset-v2',
+      // v1 产物已登记（幂等跳过），只有 v2 新产物需要存储事实。
+      artifactFacts: factsFor([v2Output])
+    })
+  }
+
+  it('版本列表摘要：版本号降序、按版本计数产物数、提示词摘要按上限截断、未填写省略', () => {
+    seedTwoVersions(TASK_ID)
+
+    const summaries = listTaskVersionSummaries(db, TASK_ID)
+    expect(summaries.map((row) => row.analysisVersion)).toEqual([2, 1])
+    // 每版本各挂一个产物行（v1 产物挂 v1 版本行、v2 产物挂 v2 版本行）。
+    expect(summaries.map((row) => row.artifactCount)).toEqual([1, 1])
+    // v1 提示词短于上限：完整保留。
+    expect(summaries[1].promptSnippet).toBe(V1_PROMPT)
+    // v2 提示词超上限：截断到 40 字符并以省略号标注。
+    expect(summaries[0].promptSnippet).toBe(`${V2_PROMPT.slice(0, VERSION_PROMPT_SNIPPET_LENGTH)}…`)
+    // 创建时间为版本行事实（ISO 串）。
+    expect(summaries[0].createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+  })
+
+  it('未填写提示词的版本摘要省略 promptSnippet 键', () => {
+    // buildCompleteState 的聚合不带 prompt（版本行 prompt 落 NULL）。
+    const artifact = makeOutputArtifact(TASK_ID, 1)
+    const only = buildCompleteState(TASK_ID, { analysisVersion: 1, artifacts: [artifact] })
+    saveAggregate(db, only.state, only.files, {
+      fileSetHash: 'fileset-v1',
+      artifactFacts: factsFor([artifact])
+    })
+
+    const [summary] = listTaskVersionSummaries(db, TASK_ID)
+    expect(summary.analysisVersion).toBe(1)
+    expect('promptSnippet' in summary).toBe(false)
+  })
+
+  it('按版本详情：v1/v2 决策与产物分离，prompt 快照随版本行冻结，报告按该版本重算', () => {
+    seedTwoVersions(TASK_ID)
+
+    const v1 = loadTaskVersionDetail(db, TASK_ID, 1)
+    const v2 = loadTaskVersionDetail(db, TASK_ID, 2)
+
+    // 决策分离：v1 四条（含 Conflict 电话），v2 三条（电话移除、姓名终值已改）。
+    expect(v1.decisions).toHaveLength(4)
+    expect(v2.decisions).toHaveLength(3)
+    expect(v1.decisions.map((row) => row.fieldId)).toContain('field-phone')
+    expect(v2.decisions.map((row) => row.fieldId)).not.toContain('field-phone')
+    expect(v2.decisions.find((row) => row.fieldId === 'field-name')?.finalValue).toBe(
+      '张明远（第二版）'
+    )
+
+    // 产物按版本行过滤：各版本只看到自己的输出产物。
+    expect(v1.artifacts.map((row) => row.version)).toEqual([1])
+    expect(v2.artifacts.map((row) => row.version)).toEqual([2])
+
+    // 提示词快照：未填写省略键（v1/v2 均填写，取各自版本行值）。
+    expect(v1.prompt).toBe(V1_PROMPT)
+    expect(v2.prompt).toBe(V2_PROMPT)
+
+    // 报告按该版本决策重算：recognized 4→3，v2 无 Conflict、姓名被人工修改。
+    expect(v1.report).toMatchObject({
+      taskId: TASK_ID,
+      analysisVersion: 1,
+      recognized: 4,
+      conflicts: 1,
+      suggested: 1,
+      providerBinding: { ...FIXTURE_BINDING }
+    })
+    expect(v2.report).toMatchObject({
+      analysisVersion: 2,
+      recognized: 3,
+      conflicts: 0,
+      userModified: 1,
+      inferred: 0
+    })
+    // 报告来源清单按 task_file 现状组装（既有语义：task_file 不版本化）。
+    expect(v2.report.sourceFiles).toEqual([
+      { sourceId: 'S-01', fileName: '个人信息.xlsx', contentHash: 'hash-S-01' },
+      { sourceId: 'S-02', fileName: '个人简历.docx', contentHash: 'hash-S-02' }
+    ])
+  })
+
+  it('校验问题版本口径：活动版本返回当前清单，历史版本如实为空', () => {
+    seedTwoVersions(TASK_ID)
+    // 双版本保存后 validation_issue 表持有 v2（活动版本）保存时的 2 条夹具问题。
+
+    const v2 = loadTaskVersionDetail(db, TASK_ID, 2)
+    const v1 = loadTaskVersionDetail(db, TASK_ID, 1)
+    expect(v2.issues).toHaveLength(2)
+    // 历史版本的校验问题不随版本行留存（任务级先删后插），如实为空、不伪造。
+    expect(v1.issues).toEqual([])
+    // 报告 risks 与 issues 数同源（v2=2、v1=0）。
+    expect(v2.report.risks).toBe(2)
+    expect(v1.report.risks).toBe(0)
+  })
+
+  it('生成任务版本详情：空决策集合重算报告（recognized=0、比率 100），markdown 产物按版本过滤', () => {
+    const generateTaskId = 'task-version-generate'
+    const sourceFiles = makeSourceFiles(generateTaskId)
+    const markdownArtifact = {
+      artifactId: `${generateTaskId}-markdown-1`,
+      version: 1,
+      fileName: '生成结果-v1.md',
+      artifactType: 'markdown' as const,
+      analysisVersionId: CURRENT_VERSION,
+      createdAt: NOW
+    }
+    const state: FillTaskState = {
+      taskId: generateTaskId,
+      userId: 'user-agg',
+      name: '生成个人小结',
+      taskType: 'generate',
+      status: 'completed',
+      analysisVersion: 1,
+      providerBinding: { ...FIXTURE_BINDING },
+      sourceFiles,
+      prompt: '请汇总材料生成个人小结。',
+      progress: 100,
+      steps: [],
+      decisions: [],
+      validationIssues: [],
+      artifacts: [toArtifactDto(markdownArtifact)],
+      createdAt: NOW,
+      updatedAt: NOW
+    }
+    saveAggregate(
+      db,
+      state,
+      sourceFiles.map((file) => ({
+        file,
+        pathRef: `tasks/${generateTaskId}/files/${file.id}${file.extension}`
+      })),
+      {
+        fileSetHash: 'fileset-generate',
+        artifactFacts: [
+          {
+            artifactId: markdownArtifact.artifactId,
+            pathRef: `tasks/${generateTaskId}/artifacts/${markdownArtifact.artifactId}.md`,
+            artifactType: 'markdown',
+            contentHash: `hash-${markdownArtifact.artifactId}`
+          }
+        ]
+      }
+    )
+
+    const detail = loadTaskVersionDetail(db, generateTaskId, 1)
+    expect(detail.prompt).toBe('请汇总材料生成个人小结。')
+    expect(detail.decisions).toEqual([])
+    expect(detail.issues).toEqual([])
+    // 契约要求 report 必填：空决策集合按既有语义重算（recognized=0、比率 100）。
+    expect(detail.report).toMatchObject({
+      analysisVersion: 1,
+      recognized: 0,
+      completionRate: 100,
+      sourceCoverageRate: 100
+    })
+    expect(detail.artifacts.map((row) => row.artifactType)).toEqual(['markdown'])
+
+    const summaries = listTaskVersionSummaries(db, generateTaskId)
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0]).toMatchObject({ analysisVersion: 1, artifactCount: 1 })
+  })
+
+  it('版本查询零写路径：调用后版本行/产物行/决策行数不变，错误口径为 TASK_NOT_FOUND', () => {
+    seedTwoVersions(TASK_ID)
+    const before = {
+      versions: countRows('analysis_version'),
+      artifacts: countRows('task_artifact'),
+      decisions: countRows('field_decision'),
+      issues: countRows('validation_issue')
+    }
+
+    // 全部查询路径（含失败路径）走一遍。
+    listTaskVersionSummaries(db, TASK_ID)
+    loadTaskVersionDetail(db, TASK_ID, 1)
+    loadTaskVersionDetail(db, TASK_ID, 2)
+
+    let missingTask: unknown
+    let missingVersion: unknown
+    try {
+      listTaskVersionSummaries(db, 'task-404')
+    } catch (error) {
+      missingTask = error
+    }
+    try {
+      loadTaskVersionDetail(db, TASK_ID, 99)
+    } catch (error) {
+      missingVersion = error
+    }
+    try {
+      loadTaskVersionDetail(db, 'task-404', 1)
+    } catch {
+      // 错误形态由下方断言统一覆盖
+    }
+
+    expectErrorCode(missingTask, 'TASK_NOT_FOUND')
+    expectErrorCode(missingVersion, 'TASK_NOT_FOUND')
+
+    expect(countRows('analysis_version')).toBe(before.versions)
+    expect(countRows('task_artifact')).toBe(before.artifacts)
+    expect(countRows('field_decision')).toBe(before.decisions)
+    expect(countRows('validation_issue')).toBe(before.issues)
   })
 })

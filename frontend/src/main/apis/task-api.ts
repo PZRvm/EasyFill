@@ -20,6 +20,7 @@ import {
 } from '@shared/contracts/task'
 import type {
   FieldDecision,
+  ProviderTemporaryFileSummary,
   ReviewDecisionInput,
   SourceLocation,
   SourceReference
@@ -106,6 +107,12 @@ export interface RemoteTaskStatus {
   providerBinding: RemoteProviderBinding
   /** 阶段 6：analyzed 填表任务携带的决策快照（其余状态/生成任务缺省）。 */
   analysisResult?: RemoteAnalysisResult
+  /**
+   * 阶段 8：服务端 Provider 临时文件清理摘要（存在 provider_temporary_file 登记
+   * 行时携带，无登记行缺省；契约形状 providerTemporaryFileSummarySchema）。
+   * 消费方 getCleanupSummary 据此组装 remoteFiles。
+   */
+  temporaryFiles?: ProviderTemporaryFileSummary[]
 }
 
 /**
@@ -343,7 +350,21 @@ const taskStatusDataSchema = z
     updated_at: z.string().min(1),
     // 阶段 6 恢复通道：analyzed 填表任务携带决策快照（其余状态/生成任务缺省）；
     // 复用 generation-stream 已导出的冻结 schema，不在此重复定义。
-    analysis_result: analysisResultDataSchema.optional()
+    analysis_result: analysisResultDataSchema.optional(),
+    // 阶段 8 临时文件台账：存在登记行时服务端附加 temporary_files（脱敏最小集，
+    // 无登记行省略该键）；expires_at 为北京墙钟 ISO 字符串（见映射处偏移归一注释）。
+    temporary_files: z
+      .array(
+        z
+          .object({
+            file_name: z.string().min(1),
+            is_target: z.boolean(),
+            cleanup_status: z.enum(['pending', 'deleted', 'expired', 'failed']),
+            expires_at: z.string().min(1)
+          })
+          .strict()
+      )
+      .optional()
   })
   .strict()
 
@@ -488,6 +509,35 @@ export function mapAnalysisResult(result: AnalysisResultData): RemoteAnalysisRes
     status: result.status,
     analysisVersion: result.analysis_version,
     fields: result.fields.map(mapAnalysisDecision)
+  }
+}
+
+/**
+ * 服务端临时文件摘要的传输形状（taskStatusDataSchema.temporary_files 元素）。
+ * 独立于冻结契约声明 snake_case 线上形态，映射产物直接满足
+ * providerTemporaryFileSummarySchema（expiresAt 需带偏移的 ISO 形态）。
+ */
+interface TemporaryFileSummaryData {
+  file_name: string
+  is_target: boolean
+  cleanup_status: 'pending' | 'deleted' | 'expired' | 'failed'
+  expires_at: string
+}
+
+/**
+ * temporary_files 条目映射【阶段 8 步骤 3】：snake_case → 契约 camelCase。
+ * expires_at 偏移归一：服务端以北京墙钟 naive 落库（backend models.beijing_now，
+ * isoformat() 不带时区段），而客户端契约要求带偏移的 ISO 字符串——补 '+08:00'
+ * 是把既知的北京墙钟语义显式化（与客户端 nowCstIso 同口径），不是猜测性改写；
+ * 若服务端将来改发带偏移/Z 的形态则原样透传。
+ */
+function mapTemporaryFileSummary(summary: TemporaryFileSummaryData): ProviderTemporaryFileSummary {
+  const hasOffset = summary.expires_at.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(summary.expires_at)
+  return {
+    fileName: summary.file_name,
+    isTarget: summary.is_target,
+    cleanupStatus: summary.cleanup_status,
+    expiresAt: hasOffset ? summary.expires_at : `${summary.expires_at}+08:00`
   }
 }
 
@@ -716,6 +766,11 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
         // 阶段 6 恢复通道：仅 analyzed 填表任务携带决策快照，缺省时键整体省略。
         ...(parsed.analysis_result !== undefined
           ? { analysisResult: mapAnalysisResult(parsed.analysis_result) }
+          : {}),
+        // 阶段 8 清理摘要：仅存在登记行时携带，缺省时键整体省略（无行 ≠ 查询失败，
+        // 消费方按"远端无临时文件"呈现空数组，与降级 null 语义区分）。
+        ...(parsed.temporary_files !== undefined
+          ? { temporaryFiles: parsed.temporary_files.map(mapTemporaryFileSummary) }
           : {})
       }
     },

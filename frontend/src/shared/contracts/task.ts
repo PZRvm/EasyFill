@@ -272,9 +272,24 @@ export const analysisStepSchema = z
   })
   .strict()
 
+// 报告完整形状【阶段 8 对齐 spec §4.9】：统计摘要之外补齐任务上下文——analysisVersion
+// 为产出该报告的分析版本号；sourceFiles 为本次任务使用的来源文件清单（脱敏三元组，
+// 不含路径与读取状态）；providerBinding 为执行时固定的 Provider 四元组。
+// 报告为读回派生（loadAggregate 每次用当前 decisions+issues 重算），无旧 JSON 兼容负担。
 export const fillReportSchema = reportSummarySchema
   .extend({
     taskId: z.string().min(1),
+    analysisVersion: z.number().int().positive(),
+    sourceFiles: z.array(
+      z
+        .object({
+          sourceId: z.string().min(1),
+          fileName: z.string().min(1),
+          contentHash: z.string().min(1)
+        })
+        .strict()
+    ),
+    providerBinding: providerBindingSchema,
     fields: z.array(fieldDecisionSchema),
     issues: z.array(validationIssueSchema)
   })
@@ -489,6 +504,77 @@ export const fieldDraftWatchSnapshotSchema = z
   })
   .strict()
 
+// ===== 阶段 8：校验、报告、历史与清理——新 IPC 契约（计划 §3 契约点 5/7 冻结）=====
+
+/** 服务端 Provider 临时文件摘要（GET /tasks/{id} 附加 temporary_files，脱敏最小集）。 */
+export const providerTemporaryFileSummarySchema = z
+  .object({
+    fileName: z.string().min(1),
+    isTarget: z.boolean(),
+    cleanupStatus: z.enum(['pending', 'deleted', 'expired', 'failed']),
+    expiresAt: z.string().datetime({ offset: true })
+  })
+  .strict()
+
+/**
+ * tasks:get-cleanup-summary 出参：删除任务前展示的清理范围。本地计数恒可得；
+ * remoteFiles 为服务端临时文件摘要（real 模式且查询成功时），mock 或远端不可达
+ * 时为 null——调用方如实降级为说明文案，不伪造"已清理"状态。
+ */
+export const cleanupSummarySchema = z
+  .object({
+    localFileCount: z.number().int().nonnegative(),
+    localArtifactCount: z.number().int().nonnegative(),
+    remoteFiles: z.array(providerTemporaryFileSummarySchema).nullable()
+  })
+  .strict()
+
+/**
+ * tasks:read-output-preview 出参：输出 Excel 产物的真实预览矩阵（Main 用 exceljs
+ * 读回产物文件构建）。行列上限截断时 truncated=true 且 rows 为截断后内容，
+ * Renderer 必须按截断态提示；单元格统一转字符串呈现，不回传文件字节。
+ */
+export const outputPreviewSchema = z
+  .object({
+    fileName: z.string().min(1),
+    sheetName: z.string().min(1),
+    rows: z.array(z.array(z.string())),
+    truncated: z.boolean(),
+    mergedRegionCount: z.number().int().nonnegative()
+  })
+  .strict()
+
+/** tasks:list-versions 单条版本摘要：analysisVersion 与产物数为该版本的确定性事实。 */
+export const taskVersionSummarySchema = z
+  .object({
+    analysisVersion: z.number().int().positive(),
+    createdAt: z.string().datetime({ offset: true }),
+    artifactCount: z.number().int().nonnegative(),
+    promptSnippet: z.string().optional()
+  })
+  .strict()
+
+/**
+ * tasks:get-version-detail 出参：指定历史版本的只读复现快照。report 按该版本
+ * decisions+issues 重算（读回派生既有机制）；对比/切换查看均为只读路径，
+ * 不产生新版本行。promptSnippet 为该版本提示词快照（未填写时省略）。
+ */
+export const taskVersionDetailSchema = z
+  .object({
+    analysisVersion: z.number().int().positive(),
+    prompt: z.string().optional(),
+    decisions: z.array(fieldDecisionSchema),
+    issues: z.array(validationIssueSchema),
+    report: fillReportSchema,
+    artifacts: z.array(taskArtifactSchema)
+  })
+  .strict()
+
+/** tasks:get-version-detail 输入：目标版本号（正整数，与本地 analysis_version 对齐）。 */
+export const taskVersionInputSchema = z
+  .object({ taskId: z.string().min(1), analysisVersion: z.number().int().positive() })
+  .strict()
+
 export type FieldStatus = z.infer<typeof fieldStatusSchema>
 export type TaskType = z.infer<typeof taskTypeSchema>
 export type TaskStatus = z.infer<typeof taskStatusSchema>
@@ -528,3 +614,10 @@ export type FieldDraftTriggerAck = z.infer<typeof fieldDraftTriggerAckSchema>
 export type FieldDraftStreamPush = z.infer<typeof fieldDraftStreamPushSchema>
 export type FieldDraftSessionStatus = z.infer<typeof fieldDraftSessionStatusSchema>
 export type FieldDraftWatchSnapshot = z.infer<typeof fieldDraftWatchSnapshotSchema>
+// ===== 阶段 8 新 IPC 契约类型 =====
+export type ProviderTemporaryFileSummary = z.infer<typeof providerTemporaryFileSummarySchema>
+export type CleanupSummary = z.infer<typeof cleanupSummarySchema>
+export type OutputPreview = z.infer<typeof outputPreviewSchema>
+export type TaskVersionSummary = z.infer<typeof taskVersionSummarySchema>
+export type TaskVersionDetail = z.infer<typeof taskVersionDetailSchema>
+export type TaskVersionInput = z.infer<typeof taskVersionInputSchema>

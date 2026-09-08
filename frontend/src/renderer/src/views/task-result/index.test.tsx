@@ -4,7 +4,12 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { FieldDecision, FillTaskState } from '@shared/contracts/task'
+import type {
+  FieldDecision,
+  FillTaskState,
+  TaskVersionDetail,
+  TaskVersionSummary
+} from '@shared/contracts/task'
 import { StyleProvider } from '../../app/providers/StyleProvider'
 
 const apiMocks = vi.hoisted(() => ({
@@ -14,7 +19,15 @@ const apiMocks = vi.hoisted(() => ({
     export: vi.fn(),
     reopenReview: vi.fn(),
     readArtifactContent: vi.fn(),
-    startRerun: vi.fn()
+    // 阶段 8 步骤 5：Excel 预览 Tab 消费 readOutputPreview（Main 读回输出产物矩阵）。
+    readOutputPreview: vi.fn(),
+    startRerun: vi.fn(),
+    // 阶段 8 步骤 6：历史版本查询（listVersions/getVersionDetail，只读）+ 写型 IPC
+    // 的负向哨兵（版本查看/对比全程必须零调用）。
+    listVersions: vi.fn(),
+    getVersionDetail: vi.fn(),
+    submitReview: vi.fn(),
+    confirm: vi.fn()
   },
   system: { copyText: vi.fn() },
   settings: {
@@ -117,11 +130,19 @@ const completedTask: FillTaskState = {
   ],
   report: {
     taskId: 'task-completed',
+    analysisVersion: 1,
+    sourceFiles: [{ sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'hash-source-1' }],
+    providerBinding: {
+      providerId: 'mock',
+      modelId: 'mock-model',
+      adapterVersion: '1.0.0'
+    },
     recognized: 2,
-    confirmed: 1,
-    userConfirmed: 1,
+    suggested: 1,
+    userModified: 1,
     inferred: 0,
     missing: 1,
+    conflicts: 0,
     risks: 1,
     completionRate: 50,
     sourceCoverageRate: 50,
@@ -409,6 +430,171 @@ describe('任务结果与产物导出', () => {
     expect(apiMocks.tasks.export).not.toHaveBeenCalled()
     expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
     expect(await screen.findByText('创建页编辑态')).toBeInTheDocument()
+  })
+})
+
+// ===== 阶段 8 步骤 5：结果页报告与预览增强 =====
+// 统计全指标渲染一致性、校验问题五类面板与字段定位联动、Excel 预览读真实输出产物
+//（成功矩阵/失败降级）、Provider 四元组与来源清单哈希短显、旧字段名消费点清零。
+describe('结果页报告与预览增强（阶段 8 步骤 5）', () => {
+  const matrixPreview = {
+    fileName: '奖学金申请_已填写_v2.xlsx',
+    sheetName: '申请表',
+    rows: [
+      ['', '姓名*', '联系电话'],
+      ['', '张明远', '13800000000']
+    ],
+    truncated: false,
+    mergedRegionCount: 2
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(completedTask)
+    apiMocks.tasks.readOutputPreview.mockResolvedValue(matrixPreview)
+  })
+
+  afterEach(() => cleanup())
+
+  it('统计区渲染报告全指标：七项计数与两项比率逐项与报告夹具一致，旧合并口径清零', async () => {
+    renderResultView()
+
+    // 两项比率沿用既有断言口径（两个 50% 并列）。
+    expect(await screen.findByText('来源覆盖率')).toBeInTheDocument()
+    expect(screen.getAllByText('50%')).toHaveLength(2)
+
+    // 七项计数与 completedTask.report 一一对应（recognized 2 / suggested 1 /
+    // userModified 1 / inferred 0 / missing 1 / conflicts 0 / risks 1）。
+    const counts = screen.getByLabelText('报告计数')
+    const items = Array.from(counts.querySelectorAll('li'))
+    expect(items).toHaveLength(7)
+    const expected: Array<[string, string]> = [
+      ['识别字段', '2'],
+      ['建议被采纳', '1'],
+      ['人工修改', '1'],
+      ['AI 推断', '0'],
+      ['缺失字段', '1'],
+      ['冲突字段', '0'],
+      ['校验风险', '1']
+    ]
+    for (const [label, value] of expected) {
+      const item = items.find(
+        (li) => li.querySelector('.result-metrics__count-label')?.textContent === label
+      )
+      expect(item).toBeDefined()
+      expect(item?.querySelector('.result-metrics__count-value')).toHaveTextContent(value)
+    }
+
+    // 旧四格合并口径（已确认字段 / AI 推断与缺失合并项）不再出现。
+    expect(screen.queryByText('已确认字段')).not.toBeInTheDocument()
+    expect(screen.queryByText('AI 推断 / 缺失')).not.toBeInTheDocument()
+  })
+
+  it('校验问题面板渲染五类徽标与计数，点击定位字段切到字段明细并高亮目标行', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.get.mockResolvedValue({
+      ...completedTask,
+      report: {
+        ...completedTask.report!,
+        issues: [
+          {
+            fieldId: 'field-note',
+            type: 'format',
+            severity: 'error',
+            message: '联系电话格式不合法'
+          },
+          {
+            fieldId: 'field-name',
+            type: 'logic',
+            severity: 'warning',
+            message: '入学时间晚于毕业时间'
+          }
+        ]
+      }
+    })
+    renderResultView()
+
+    // 五类徽标中本夹具命中两类（format/logic），头部计数按错误/警告分列。
+    expect(await screen.findByText('格式')).toBeInTheDocument()
+    expect(screen.getByText('逻辑')).toBeInTheDocument()
+    expect(screen.getByText('共 2 条：错误 1 · 警告 1')).toBeInTheDocument()
+    // error 条目挂 danger 修饰类（severity 视觉区分）。
+    expect(document.querySelector('.validation-issues__item--error')).not.toBeNull()
+
+    // 先切到 Excel Tab，验证定位请求会切回字段明细并滚动定位。
+    await user.click(screen.getByRole('tab', { name: 'Excel 预览' }))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    await user.click(screen.getByRole('button', { name: '定位字段 备注' }))
+    expect(await screen.findByRole('tab', { name: '字段明细' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    const locatedRow = document.getElementById('result-field-field-note')
+    expect(locatedRow).not.toBeNull()
+    expect(locatedRow).toHaveClass('result-preview__field--located')
+    // 定位行的候选/来源审计自动展开，方便对照。
+    expect(locatedRow?.querySelector('details')?.hasAttribute('open')).toBe(true)
+  })
+
+  it('侧栏展示 Provider 四元组、来源文件清单哈希短显与分析版本', async () => {
+    renderResultView()
+
+    expect(await screen.findByRole('heading', { name: '分析上下文' })).toBeInTheDocument()
+    // completedTask.report 的 Provider 四元组（capabilityVersion 未登记 → 如实标注）。
+    expect(screen.getByText('mock')).toBeInTheDocument()
+    expect(screen.getByText('mock-model')).toBeInTheDocument()
+    expect(screen.getByText('1.0.0')).toBeInTheDocument()
+    expect(screen.getByText('未登记')).toBeInTheDocument()
+    // 分析版本取报告契约字段（analysisVersion 1）。
+    expect(screen.getByText('v1')).toBeInTheDocument()
+    // 来源文件清单：文件名 + contentHash 前 8 位短显（完整哈希不出现）。
+    expect(screen.getByText('来源文件（1 份）')).toBeInTheDocument()
+    expect(screen.getByText('来源材料.pdf')).toBeInTheDocument()
+    expect(screen.getByText('hash-sou')).toBeInTheDocument()
+    expect(screen.queryByText('hash-source-1')).not.toBeInTheDocument()
+  })
+
+  it('Excel 预览读取真实输出产物：按最新 output_excel 产物调用并渲染矩阵与合并区说明', async () => {
+    const user = userEvent.setup()
+    renderResultView()
+
+    await user.click(await screen.findByRole('tab', { name: 'Excel 预览' }))
+    await waitFor(() => {
+      expect(apiMocks.tasks.readOutputPreview).toHaveBeenCalledWith(
+        'task-completed',
+        'task-completed-artifact-2'
+      )
+    })
+    expect(await screen.findByText('文件：奖学金申请_已填写_v2.xlsx')).toBeInTheDocument()
+    expect(
+      screen.getByText('申请表', { selector: '.result-preview__sheet-name' })
+    ).toBeInTheDocument()
+    expect(screen.getByText('合并区域 2 个')).toBeInTheDocument()
+    const matrix = screen.getByRole('table', { name: '输出文件预览矩阵' })
+    expect(within(matrix).getByText('张明远')).toBeInTheDocument()
+    expect(screen.queryByText(/预览已截断/)).not.toBeInTheDocument()
+  })
+
+  it('Excel 预览读取失败：错误态如实展示并以字段映射表降级（FILE_UNREADABLE 无重试按钮）', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.readOutputPreview.mockRejectedValue({
+      code: 'FILE_UNREADABLE',
+      message: '输出文件读取失败，可能已被移动或删除',
+      retryable: false
+    })
+    renderResultView()
+
+    await user.click(await screen.findByRole('tab', { name: 'Excel 预览' }))
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('输出文件读取失败，可能已被移动或删除')).toBeInTheDocument()
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument()
+    // 降级内容：既有字段映射表（写入结果列）可见。
+    expect(screen.getByText(/以下降级为报告中的字段映射信息/)).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: '写入结果' })).toBeInTheDocument()
+    expect(screen.getByText('张明远')).toBeInTheDocument()
   })
 })
 
@@ -973,5 +1159,288 @@ describe('结果页来源文件区与删除韧性', () => {
 
     expect(await screen.findByText('生成结果')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: '来源材料' })).not.toBeInTheDocument()
+  })
+})
+
+// ===== 阶段 8 步骤 6：历史版本查询、查看与两版本对比 =====
+// listVersions 驱动的版本选择器（当前版本标记）、历史版本只读详情态（写操作入口
+// 隐藏）、填表对比面板接线、来源材料区三态在历史详情态的回归、版本查询不可用的
+// 降级，以及"版本查看/对比全程零写型 IPC"的只读负向断言。
+describe('历史版本查询、查看与对比（阶段 8 步骤 6）', () => {
+  // 双版本摘要：v2 为当前版本（completedTask 快照无 analysisVersion，页面按摘要
+  // 最新版本兜底标记），v1 为可查看/可对比的历史版本。
+  const versionSummaries: TaskVersionSummary[] = [
+    {
+      analysisVersion: 2,
+      createdAt: '2026-09-01T02:00:00.000Z',
+      artifactCount: 1,
+      promptSnippet: '第二版提示词：突出实习经历与课程成绩，并保持语气正式。'
+    },
+    { analysisVersion: 1, createdAt: '2026-09-01T01:00:00.000Z', artifactCount: 1 }
+  ]
+
+  /** v1 历史版本详情夹具：与 completedTask 的 v2 报告字段形成可对比差异。 */
+  function historicalDetail(): TaskVersionDetail {
+    const decisions: FieldDecision[] = [
+      {
+        fieldId: 'field-name',
+        label: '申请人姓名',
+        required: true,
+        status: 'Confirmed',
+        candidates: [{ value: '张明远', sources: [profileSource] }],
+        proposedValue: '张明远',
+        sources: [profileSource],
+        finalValue: '张明远',
+        selectedCandidateIndex: 0,
+        userModified: false,
+        requiresReview: false
+      },
+      {
+        fieldId: 'field-note',
+        label: '备注',
+        required: false,
+        status: 'Missing',
+        candidates: [],
+        userModified: false,
+        requiresReview: false
+      }
+    ]
+    return {
+      analysisVersion: 1,
+      prompt: '第一版提示词：汇总两份材料。',
+      decisions,
+      issues: [],
+      report: {
+        taskId: 'task-completed',
+        analysisVersion: 1,
+        sourceFiles: [
+          { sourceId: 'source-1', fileName: '来源材料.pdf', contentHash: 'hash-source-1' }
+        ],
+        providerBinding: {
+          providerId: 'mock',
+          modelId: 'mock-model',
+          adapterVersion: '1.0.0'
+        },
+        recognized: 2,
+        suggested: 1,
+        userModified: 0,
+        inferred: 0,
+        missing: 1,
+        conflicts: 0,
+        risks: 0,
+        completionRate: 50,
+        sourceCoverageRate: 50,
+        fields: decisions,
+        issues: []
+      },
+      artifacts: [
+        {
+          artifactId: 'task-completed-artifact-1',
+          artifactType: 'output_excel',
+          version: 1,
+          fileName: '奖学金申请_已填写.xlsx',
+          createdAt: '2026-09-01T01:00:00.000Z'
+        }
+      ]
+    }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.tasks.get.mockResolvedValue(completedTask)
+    apiMocks.tasks.listVersions.mockResolvedValue(versionSummaries)
+    // 当前版本（v2）详情：字段与 completedTask.report 一致（备注缺失）。
+    apiMocks.tasks.getVersionDetail.mockImplementation((_taskId: string, analysisVersion: number) =>
+      Promise.resolve(historicalDetail()).then((detail) =>
+        analysisVersion === 1
+          ? detail
+          : {
+              ...detail,
+              analysisVersion: 2,
+              // v2 与 v1 的差异：姓名被人工改值 + 新增电话字段。
+              decisions: [
+                {
+                  ...detail.decisions[0],
+                  finalValue: '张明远（第二版）',
+                  userModified: true
+                },
+                detail.decisions[1],
+                {
+                  fieldId: 'field-phone',
+                  label: '联系电话',
+                  required: true,
+                  status: 'Confirmed',
+                  candidates: [{ value: '13800000000', sources: [profileSource] }],
+                  finalValue: '13800000000',
+                  selectedCandidateIndex: 0,
+                  userModified: false,
+                  requiresReview: false
+                }
+              ]
+            }
+      )
+    )
+  })
+
+  afterEach(() => cleanup())
+
+  it('completed 任务请求 listVersions 渲染版本选择器（当前版本标记）并激活版本历史产物条目', async () => {
+    const user = userEvent.setup()
+    renderResultView()
+
+    // 版本查询按 taskId 只读发起一次。
+    await waitFor(() => {
+      expect(apiMocks.tasks.listVersions).toHaveBeenCalledWith('task-completed')
+    })
+    expect(await screen.findByRole('heading', { name: '版本记录' })).toBeInTheDocument()
+    // 当前版本标记（v2）与历史条目（v1 的查看/对比入口）。
+    expect(screen.getByText('当前版本')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看历史版本 v1' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '与当前版本对比 v1' })).toBeInTheDocument()
+    expect(screen.getByText(/提示词：第二版提示词：突出实习经历/)).toBeInTheDocument()
+
+    // TaskHistoryPanel 版本历史区块被激活：跨版本结果产物条目渲染，点击切换导出选中。
+    await user.click(screen.getByRole('button', { name: '查看版本 v1 奖学金申请_已填写.xlsx' }))
+    expect(screen.getByLabelText('导出版本 v1 奖学金申请_已填写.xlsx')).toBeChecked()
+    // 只读负向：版本查询不触发任何写型 IPC。
+    expect(apiMocks.tasks.submitReview).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.confirm).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+  })
+
+  it('查看历史版本：getVersionDetail 按版本号调用，主区进入只读详情态且写操作入口隐藏', async () => {
+    const user = userEvent.setup()
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '查看历史版本 v1' }))
+    await waitFor(() => {
+      expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalledWith('task-completed', 1)
+    })
+
+    // 主区"正在查看历史版本 v1"态 + 该版本的只读详情四要素。
+    expect(await screen.findByText(/正在查看历史版本 v1（只读复现/)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '历史版本 v1 详情' })).toBeInTheDocument()
+    expect(screen.getByText('提示词快照')).toBeInTheDocument()
+    expect(screen.getByText('第一版提示词：汇总两份材料。')).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: '历史版本字段明细' })).toBeInTheDocument()
+    expect(screen.getByText('该版本产物（1 个）')).toBeInTheDocument()
+    // 当前版本统计区被历史版本详情替代（报告统计取 v1 报告：人工修改 0）。
+    expect(screen.getByText('历史版本 v1 详情')).toBeInTheDocument()
+
+    // 只读态：底部全部写操作/导出入口隐藏，唯一动作是返回当前版本。
+    expect(screen.queryByRole('button', { name: '返回审核并生成新版本' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重新执行' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^导出结果/ })).not.toBeInTheDocument()
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.export).not.toHaveBeenCalled()
+
+    // 返回当前版本：写操作入口恢复。
+    await user.click(screen.getByRole('button', { name: '返回当前版本' }))
+    expect(await screen.findByRole('button', { name: '返回审核并生成新版本' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^导出结果 v2$/ })).toBeInTheDocument()
+  })
+
+  it('与当前版本对比：字段级 diff 表渲染，全程零写型 IPC 调用', async () => {
+    const user = userEvent.setup()
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '与当前版本对比 v1' }))
+    // 对比两侧各按版本号取一次只读详情（当前 v2 与历史 v1）。
+    await waitFor(() => {
+      expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalledWith('task-completed', 2)
+      expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalledWith('task-completed', 1)
+    })
+
+    // 差异表：v2 相对 v1 = 姓名值变化 + 新增电话字段，共 2 处差异。
+    expect(await screen.findByText('共 2 处差异')).toBeInTheDocument()
+    expect(screen.getByText('值变化 1')).toBeInTheDocument()
+    expect(screen.getByText('新增字段 1')).toBeInTheDocument()
+    const table = screen.getByRole('table', { name: '两版本字段差异表' })
+    expect(table.querySelector('td')?.textContent).toBe('申请人姓名')
+    expect(screen.getByText('张明远（第二版）')).toBeInTheDocument()
+    expect(screen.getByText('张明远')).toBeInTheDocument()
+    expect(screen.getByText('13800000000')).toBeInTheDocument()
+    expect(screen.getByText('（无此字段）')).toBeInTheDocument()
+
+    // 只读负向：对比全程不触发任何写型 IPC。
+    expect(apiMocks.tasks.submitReview).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.confirm).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.reopenReview).not.toHaveBeenCalled()
+    expect(apiMocks.tasks.startRerun).not.toHaveBeenCalled()
+
+    // 关闭对比回到当前结果视图。
+    await user.click(screen.getByRole('button', { name: '关闭对比' }))
+    expect(await screen.findByText('结果预览')).toBeInTheDocument()
+  })
+
+  it('历史详情态下来源材料区三态保持：已删条目提示、回链徽标与副本缺失行仍正确', async () => {
+    const user = userEvent.setup()
+    // 注入三态来源文件（正常回链 / 条目已删 / 副本缺失），进入历史版本查看态。
+    apiMocks.tasks.get.mockResolvedValue({
+      ...completedTask,
+      sourceFiles: [
+        {
+          id: 'file-live',
+          taskId: 'task-completed',
+          role: 'source',
+          sourceId: 'source-live',
+          libraryOrigin: { entryId: 'entry-live', entryName: '本科成绩单', deleted: false },
+          fileName: '本科成绩单.pdf',
+          extension: '.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 1024,
+          contentHash: 'hash-live',
+          status: 'ready'
+        },
+        {
+          id: 'file-deleted',
+          taskId: 'task-completed',
+          role: 'source',
+          sourceId: 'source-deleted',
+          libraryOrigin: { entryId: 'entry-gone', entryName: '获奖证书', deleted: true },
+          fileName: '获奖证书.jpg',
+          extension: '.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 2048,
+          contentHash: 'hash-deleted',
+          status: 'ready'
+        }
+      ]
+    })
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '查看历史版本 v1' }))
+    expect(await screen.findByText(/正在查看历史版本 v1/)).toBeInTheDocument()
+
+    // 来源材料区仍在（历史详情态不隐藏），三态渲染不回归。
+    expect(screen.getByRole('heading', { name: '来源材料' })).toBeInTheDocument()
+    expect(screen.getByText('本科成绩单.pdf')).toBeInTheDocument()
+    expect(screen.getByText('获奖证书.jpg')).toBeInTheDocument()
+    // 已删条目提示条逐字出现，且该行没有回链徽标。
+    expect(
+      screen.getByText('该文件的原资料库条目已删除，任务中的副本不受影响。')
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /来自资料库 获奖证书/ })).not.toBeInTheDocument()
+    // 正常条目的回链徽标仍可点击进入条目详情。
+    expect(
+      screen.getByRole('button', { name: '来自资料库 本科成绩单，查看条目详情' })
+    ).toBeInTheDocument()
+  })
+
+  it('版本查询不可用（Main 侧未接线返回 undefined/失败）时版本区块隐藏且页面不受影响', async () => {
+    apiMocks.tasks.listVersions.mockReturnValue(undefined)
+    renderResultView()
+
+    expect(await screen.findByText('结果预览')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(apiMocks.tasks.listVersions).toHaveBeenCalled()
+    })
+    expect(screen.queryByRole('heading', { name: '版本记录' })).not.toBeInTheDocument()
+    // 版本历史产物条目不依赖版本查询，仍按任务产物渲染（区块激活不受降级影响）。
+    expect(
+      screen.getByRole('button', { name: '查看版本 v1 奖学金申请_已填写.xlsx' })
+    ).toBeInTheDocument()
   })
 })

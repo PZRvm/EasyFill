@@ -7,7 +7,6 @@ import type {
   TaskStatus,
   TaskType
 } from '@shared/contracts/task'
-import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError, type EasyFillError } from '@shared/errors'
 import { mockProvider } from '../mocks/mock-fixtures'
 
@@ -521,8 +520,10 @@ export function generationFailureForScenario(
 // ===== 分析产物夹具：FormSchema 与字段决策 =====
 
 // 五个固定表单字段的语义键；fieldId 按版本全新生成（form_field.id 是全局主键，
-// 跨版本复用同 id 会被 PK 拒绝——这是聚合仓储的已知约束）。
-type FieldKey = 'name' | 'school' | 'phone' | 'emergency-contact' | 'project-summary'
+// 跨版本复用同 id 会被 PK 拒绝——这是聚合仓储的已知约束）。validation_failure
+// 场景额外追加开始/结束日期两个字段键（时间倒挂对的真实校验检出形态）。
+type FieldKey =
+  'name' | 'school' | 'phone' | 'emergency-contact' | 'project-summary' | 'start-date' | 'end-date'
 
 function fieldIdFor(key: FieldKey, version: number): string {
   return `field-v${version}-${key}`
@@ -531,65 +532,87 @@ function fieldIdFor(key: FieldKey, version: number): string {
 /**
  * 生成目标工作簿结构快照（Mock 夹具形状，字段 id 按版本全新）。
  * workbookName 使用任务当前目标表文件名，如实反映"结构来自哪张表"。
+ * validation_failure 场景【阶段 8 步骤 3 归一】追加一对 dataType=date 的
+ * 开始/结束日期字段——供真实校验器的 logic 规则（时间倒挂）有可检出的输入面；
+ * 其余场景保持五字段夹具不变（场景外零行为漂移）。
  */
 export function buildFormSchema(
   taskId: string,
   workbookName: string,
-  version: number
+  version: number,
+  scenario: MockScenario = 'success'
 ): NonNullable<FillTaskState['formSchema']> {
-  return {
-    taskId,
-    workbookName,
-    fields: [
+  const fields: NonNullable<FillTaskState['formSchema']>['fields'] = [
+    {
+      id: fieldIdFor('name', version),
+      label: '申请人姓名',
+      sheet: '申请表',
+      targetRange: 'C4',
+      dataType: 'string',
+      required: true,
+      generative: false
+    },
+    {
+      id: fieldIdFor('school', version),
+      label: '所在学院',
+      sheet: '申请表',
+      targetRange: 'C5',
+      dataType: 'string',
+      required: true,
+      generative: false
+    },
+    {
+      id: fieldIdFor('phone', version),
+      label: '联系电话',
+      sheet: '申请表',
+      targetRange: 'F4',
+      dataType: 'string',
+      required: true,
+      generative: false
+    },
+    {
+      id: fieldIdFor('emergency-contact', version),
+      label: '紧急联系人',
+      sheet: '申请表',
+      targetRange: 'F5',
+      dataType: 'string',
+      required: true,
+      generative: false
+    },
+    {
+      id: fieldIdFor('project-summary', version),
+      label: '项目简介',
+      sheet: '申请表',
+      targetRange: 'B14:F18',
+      dataType: 'string',
+      required: false,
+      maxLength: 300,
+      generative: true
+    }
+  ]
+  if (scenario === 'validation_failure') {
+    fields.push(
       {
-        id: fieldIdFor('name', version),
-        label: '申请人姓名',
+        id: fieldIdFor('start-date', version),
+        label: '开始日期',
         sheet: '申请表',
-        targetRange: 'C4',
-        dataType: 'string',
-        required: true,
-        generative: false
-      },
-      {
-        id: fieldIdFor('school', version),
-        label: '所在学院',
-        sheet: '申请表',
-        targetRange: 'C5',
-        dataType: 'string',
-        required: true,
-        generative: false
-      },
-      {
-        id: fieldIdFor('phone', version),
-        label: '联系电话',
-        sheet: '申请表',
-        targetRange: 'F4',
-        dataType: 'string',
-        required: true,
-        generative: false
-      },
-      {
-        id: fieldIdFor('emergency-contact', version),
-        label: '紧急联系人',
-        sheet: '申请表',
-        targetRange: 'F5',
-        dataType: 'string',
-        required: true,
-        generative: false
-      },
-      {
-        id: fieldIdFor('project-summary', version),
-        label: '项目简介',
-        sheet: '申请表',
-        targetRange: 'B14:F18',
-        dataType: 'string',
+        targetRange: 'C6',
+        dataType: 'date',
         required: false,
-        maxLength: 300,
-        generative: true
+        generative: false
+      },
+      {
+        id: fieldIdFor('end-date', version),
+        label: '结束日期',
+        sheet: '申请表',
+        targetRange: 'C7',
+        dataType: 'date',
+        required: false,
+        generative: false
       }
-    ],
-    unrecognizedRegions: []
+    )
   }
+  return { taskId, workbookName, fields, unrecognizedRegions: [] }
 }
 
 /**
@@ -599,8 +622,18 @@ export function buildFormSchema(
  * 夹具固定需要两个"语义来源位"——第 1 份来源承担 profile 位、第 2 份（缺省回退
  * 第 1 份）承担 resume 位；SourceReference 携带真实 sourceId 与文件名，
  * location/excerpt 为演示字面值（本阶段不读取文件内容，如实标注为 Mock）。
+ *
+ * validation_failure 场景【阶段 8 步骤 3 校验双轨归一】：决策数据改为真实校验器
+ * （fill-validator）可检出的形态——联系电话两个候选均注入非法电话值（无论用户
+ * 选哪个候选都稳定命中 format 启发式 warning）、项目简介注入超长终值（length
+ * error）、追加一对开始/结束日期倒挂决策（logic warning）。夹具文案注入函数
+ * validationIssuesFor 已删除：issues 一律由真实校验器在 confirm 时产出。
  */
-export function buildDecisions(sources: readonly TaskFile[], version: number): FieldDecision[] {
+export function buildDecisions(
+  sources: readonly TaskFile[],
+  version: number,
+  scenario: MockScenario = 'success'
+): FieldDecision[] {
   const profile = sources[0]
   const resume = sources[1] ?? sources[0]
   const profileSource = {
@@ -615,7 +648,8 @@ export function buildDecisions(sources: readonly TaskFile[], version: number): F
     location: { section: '基本信息' },
     excerpt: '张明远，联系电话：13800000000；参与智能填表工具开发。'
   }
-  return [
+  const injectValidationFailure = scenario === 'validation_failure'
+  const decisions: FieldDecision[] = [
     {
       fieldId: fieldIdFor('name', version),
       label: '申请人姓名',
@@ -647,14 +681,27 @@ export function buildDecisions(sources: readonly TaskFile[], version: number): F
       label: '联系电话',
       required: true,
       status: 'Conflict',
-      candidates: [
-        { value: '13800000000', sources: [resumeSource], confidence: 0.92 },
-        { value: '13900000000', sources: [profileSource], confidence: 0.88 }
-      ],
-      alternatives: [
-        { value: '13800000000', sources: [resumeSource] },
-        { value: '13900000000', sources: [profileSource] }
-      ],
+      candidates: injectValidationFailure
+        ? [
+            // 两个候选均为"命中电话标签启发式但不符合保守电话格式"的形态：
+            // 模拟模型从简历里提取到自然语言而非号码的真实错误样本，用户无论
+            // 选择哪个候选，format 启发式都会稳定产出 warning。
+            { value: '联系方式见个人简历', sources: [resumeSource], confidence: 0.92 },
+            { value: '电话详见附件材料', sources: [profileSource], confidence: 0.88 }
+          ]
+        : [
+            { value: '13800000000', sources: [resumeSource], confidence: 0.92 },
+            { value: '13900000000', sources: [profileSource], confidence: 0.88 }
+          ],
+      alternatives: injectValidationFailure
+        ? [
+            { value: '联系方式见个人简历', sources: [resumeSource] },
+            { value: '电话详见附件材料', sources: [profileSource] }
+          ]
+        : [
+            { value: '13800000000', sources: [resumeSource] },
+            { value: '13900000000', sources: [profileSource] }
+          ],
       userModified: false,
       requiresReview: true
     },
@@ -674,34 +721,62 @@ export function buildDecisions(sources: readonly TaskFile[], version: number): F
       status: 'Inferred',
       candidates: [
         {
-          value: '负责易填通智能填表项目的需求分析与前端实现。',
+          value: injectValidationFailure
+            ? // 超长终值：超过 Form Schema 声明的 maxLength=300（码点计数），
+              // 真实校验器 length 规则（error）稳定命中。
+              '项目职责与成果说明段落。'.repeat(34)
+            : '负责易填通智能填表项目的需求分析与前端实现。',
           sources: [resumeSource],
           confidence: 0.74
         }
       ],
-      proposedValue: '负责易填通智能填表项目的需求分析与前端实现。',
+      proposedValue: injectValidationFailure
+        ? '项目职责与成果说明段落。'.repeat(34)
+        : '负责易填通智能填表项目的需求分析与前端实现。',
       sources: [resumeSource],
       reason: '根据项目经历中的职责描述进行摘要',
-      finalValue: '负责易填通智能填表项目的需求分析与前端实现。',
+      finalValue: injectValidationFailure
+        ? '项目职责与成果说明段落。'.repeat(34)
+        : '负责易填通智能填表项目的需求分析与前端实现。',
       selectedCandidateIndex: 0,
       userModified: false,
       requiresReview: true,
       inferenceReason: '根据项目经历中的职责描述进行摘要'
     }
   ]
-}
-
-/** validation_failure 场景的校验问题夹具（fieldId 与当前版本决策对齐）。 */
-export function validationIssuesFor(version: number): ValidationIssue[] {
-  return [
-    {
-      fieldId: fieldIdFor('phone', version),
-      type: 'format',
-      severity: 'error',
-      message: '联系电话格式不正确'
-    },
-    { type: 'logic', severity: 'warning', message: '请复核跨字段逻辑关系' }
-  ]
+  if (injectValidationFailure) {
+    // 时间倒挂对：开始日期晚于结束日期（labels 与 dataType=date 均满足
+    // pairDateRangeFields 配对口径），真实校验器 logic 规则（warning）稳定命中。
+    decisions.push(
+      {
+        fieldId: fieldIdFor('start-date', version),
+        label: '开始日期',
+        required: false,
+        status: 'Confirmed',
+        candidates: [{ value: '2027-09-01', sources: [resumeSource], confidence: 0.9 }],
+        proposedValue: '2027-09-01',
+        sources: [resumeSource],
+        finalValue: '2027-09-01',
+        selectedCandidateIndex: 0,
+        userModified: false,
+        requiresReview: false
+      },
+      {
+        fieldId: fieldIdFor('end-date', version),
+        label: '结束日期',
+        required: false,
+        status: 'Confirmed',
+        candidates: [{ value: '2026-09-01', sources: [resumeSource], confidence: 0.9 }],
+        proposedValue: '2026-09-01',
+        sources: [resumeSource],
+        finalValue: '2026-09-01',
+        selectedCandidateIndex: 0,
+        userModified: false,
+        requiresReview: false
+      }
+    )
+  }
+  return decisions
 }
 
 /** 分析完成后的待审状态：任一决策 requiresReview 则等待人工处理。 */

@@ -289,6 +289,14 @@ cleanup_status
 - Provider 不支持主动删除时记录预计过期时间和能力限制。
 - 清理失败进入可重试运维状态，不在用户日志中输出文件正文或凭据。
 
+阶段 8 落地口径（2026-09-07 冻结，零数据库结构变更——`provider_temporary_file` 表 0001 已建、`agent/providers/file_lifecycle.py` 机制阶段 5 已实现，本阶段接线为生产链路）：
+
+- **登记对象 = 服务端任务暂存文件（TaskFileStore）**：当前百炼 inline 传输无远端临时对象、Mock 空集语义，文件以适配后文本/images 直接进 `structured_generate`——服务端暂存（内存 + `data/tmp/<task_id>/` 磁盘兜底）是事实上的任务级临时文件。`provider_file_id = <file_name>#<content_hash 前 16 位>` 派生（上传按 file_name 声明、任务内唯一，三元组唯一约束天然满足）。Provider 层 `prepare_file`/`delete_temporary_file` 协议不动；School/native-file Provider 出现时同一台账机制承载真实远端引用（演进方向，本阶段不实现）。
+- **状态流转**：`pending → deleted | failed`；`failed → deleted | failed`（重试成功）或超期确认 `→ expired`。`expired` 语义 = 超过 `expires_at`（默认 TTL 24h）且物理清理已确认；物理清理失败 = `failed`（可重试运维态，`cleanup_error_code` 落脱敏码）。
+- **清理触发点**：任务终态/暂停钩子（generate completed/failed、analyze analyzed/failed、cancel）统一走 `api/tasks/service/temporary_file_service.py` 的 `cleanup_task`（台账行置态 + 既有 `TaskFileStore.remove` 幂等，单文件失败该行 failed 不中断批次）；失败路径暂存留存至任务终态，台账行如实 pending。
+- **过期扫描**：服务启动钩子（排既有"遗留 generating/analyzing 恢复"钩子之后——先置 failed 再清理，保证可恢复任务暂存不被误删）扫描 `expires_at ≤ now` 且 pending/failed 的行：尽力物理清理 → `deleted`/`expired`，失败 → `failed`；failed 行随每轮扫描自动重试。运行期不引入定时任务与新端点。
+- **暴露口径**：`GET /api/tasks/{id}` 存在登记行时附加脱敏 `temporary_files` 摘要（`file_name/is_target/cleanup_status/expires_at`，不含 hash 与远端 ID；见 `docs/api/tasks.md`）。
+
 ## 9. 鉴权与访问控制
 
 - 密码使用强哈希和随机盐。

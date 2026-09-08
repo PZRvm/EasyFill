@@ -1,3 +1,4 @@
+import { countGraphemes, takeGraphemes } from '../../utils/grapheme'
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type {
@@ -8,7 +9,9 @@ import type {
   TaskArtifact,
   TaskFile,
   TaskStatus,
-  TaskType
+  TaskType,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError } from '@shared/errors'
@@ -16,6 +19,7 @@ import type { EasyFillError } from '@shared/errors'
 import { fromStoredTime, nowStoredTime, toStoredTime, withTransaction } from '../index'
 import {
   getActiveAnalysisVersion,
+  getAnalysisVersionByNumber,
   insertAnalysisVersion,
   listAnalysisVersions
 } from './analysis-version-repository'
@@ -45,6 +49,8 @@ import type { StoredTaskArtifact, TaskArtifactType, NewTaskEvent } from './task-
 // 仅有的直接 SQL 是 fill_task 行（本模块自有表）与三处叶子仓储未提供、但聚合语义
 // 必需的语句——活动版本容量列刷新、活动版本 form_schema/field_decision 全量替换、
 // validation_issue 先删后插（见 saveAggregate 内注释）。
+// 阶段 8 步骤 6 追加版本只读查询（listTaskVersionSummaries / loadTaskVersionDetail，
+// 见"版本查询"分区注释）：同样组合叶子仓储，零写路径。
 //
 // ===== 聚合字段映射政策 =====
 //
@@ -437,18 +443,26 @@ export function deriveReportRef(
 }
 
 /**
- * 由决策与校验问题计算报告摘要并组装 FillReport（语义逐条对齐 Mock 的 createReport）：
- * - recognized=决策总数；confirmed/inferred 按状态计数；userConfirmed 按 userModified 计数；
- * - missing=无有效 finalValue 的决策数；risks=Conflict|Missing 状态计数；
- * - completionRate / sourceCoverageRate 按 Mock 的 toFixed(1) 取整方式计算，
- *   空决策集合时两个比率均为 100；
+ * 由决策与校验问题计算报告摘要并组装 FillReport（统计口径【阶段 8 定稿，计划契约核对第 1 条】）：
+ * - recognized=决策总数；inferred 按状态计数；missing=无有效 finalValue 的决策数；
+ * - suggested=状态 Confirmed 且未被人工修改（模型建议被直接采纳）；
+ * - userModified=userModified=true 的决策数（人工修改与冲突候选选择均计入）；
+ * - conflicts=当前状态为 Conflict 的决策数；risks=校验 issues 总数（校验风险口径）；
+ * - completionRate / sourceCoverageRate 按既有取整方式计算，空决策集合时两个比率均为 100；
  * - sourceCoverageRate 只统计 SourceReference 来源：直接来源、带来源候选且已有终值、
- *   或 Conflict 决策已选择的备选带来源，三层任一命中即计入。
+ *   或 Conflict 决策已选择的备选带来源，三层任一命中即计入；
+ * - analysisVersion/sourceFiles/providerBinding 由调用方传入任务上下文（spec §4.9 要求
+ *   报告自带版本、来源清单与 Provider 信息；报告为读回派生，每次重算）。
  */
 export function deriveFillReport(
   taskId: string,
   decisions: readonly FieldDecision[],
-  issues: readonly ValidationIssue[]
+  issues: readonly ValidationIssue[],
+  context: {
+    analysisVersion: number
+    sourceFiles: ReadonlyArray<{ sourceId: string; fileName: string; contentHash: string }>
+    providerBinding: FillTaskState['providerBinding']
+  }
 ): FillReport {
   const total = decisions.length
   const missing = decisions.filter((decision) => !decision.finalValue?.trim()).length
@@ -463,17 +477,139 @@ export function deriveFillReport(
   ).length
   return {
     taskId,
+    analysisVersion: context.analysisVersion,
+    sourceFiles: context.sourceFiles.map((file) => ({ ...file })),
+    providerBinding: { ...context.providerBinding },
     recognized: total,
-    confirmed: decisions.filter((decision) => decision.status === 'Confirmed').length,
-    userConfirmed: decisions.filter((decision) => decision.userModified).length,
+    suggested: decisions.filter(
+      (decision) => decision.status === 'Confirmed' && !decision.userModified
+    ).length,
+    userModified: decisions.filter((decision) => decision.userModified).length,
     inferred: decisions.filter((decision) => decision.status === 'Inferred').length,
     missing,
-    risks: decisions.filter((decision) => ['Conflict', 'Missing'].includes(decision.status)).length,
+    conflicts: decisions.filter((decision) => decision.status === 'Conflict').length,
+    risks: issues.length,
     completionRate: total === 0 ? 100 : Number((((total - missing) / total) * 100).toFixed(1)),
     sourceCoverageRate: total === 0 ? 100 : Number(((sourced / total) * 100).toFixed(1)),
     fields: structuredClone(decisions as FieldDecision[]),
     issues: structuredClone(issues as ValidationIssue[])
   }
+}
+
+// ===== 版本查询（阶段 8 步骤 6：历史版本详情与多版本对比，全部只读零写路径）=====
+
+/** 版本摘要中提示词片段的截断长度（计划口径 N≈40 字符，超出以省略号标注）。 */
+export const VERSION_PROMPT_SNIPPET_LENGTH = 40
+
+/**
+ * 提示词 → 版本摘要片段：前 N 字符，超长时追加省略号；空白折叠为单个空格，
+ * 避免多行提示词在摘要里展开成多行破坏列表排版。
+ */
+function toPromptSnippet(prompt: string): string {
+  const collapsed = prompt.replace(/\s+/g, ' ').trim()
+  // grapheme（用户感知字符）口径截断【审查 B2 残余收敛】：与 fill-validator
+  // 的 length 规则共用 countGraphemes/takeGraphemes——代理对与 ZWJ 组合序列
+  // 都不会在摘要尾部切开产出乱码。
+  if (countGraphemes(collapsed) <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
+  return `${takeGraphemes(collapsed, VERSION_PROMPT_SNIPPET_LENGTH)}…`
+}
+
+/**
+ * 版本列表摘要【阶段 8 步骤 6，只读】：每版本一行 TaskVersionSummary——
+ * 版本号 / 创建时间 / 该版本产物数（task_artifact 按 analysis_version_id 计数）/
+ * 提示词前 N 字符摘要（未填写提示词时省略键，契约 optional 语义）。
+ *
+ * 排序：最新版本在前（版本号降序）——版本选择器的呈现序，当前版本置顶便于标记。
+ * 任务不存在抛 TASK_NOT_FOUND（与行级读取统一语义）。
+ */
+export function listTaskVersionSummaries(
+  db: Database.Database,
+  taskId: string
+): TaskVersionSummary[] {
+  getTaskById(db, taskId)
+  const versions = listAnalysisVersions(db, taskId)
+  const artifacts = listTaskArtifacts(db, taskId)
+  return versions
+    .map((row) => {
+      const summary: TaskVersionSummary = {
+        analysisVersion: row.version,
+        createdAt: row.createdAt,
+        artifactCount: artifacts.filter((artifact) => artifact.analysisVersionId === row.id).length
+      }
+      if (row.prompt !== null) summary.promptSnippet = toPromptSnippet(row.prompt)
+      return summary
+    })
+    .sort((left, right) => right.analysisVersion - left.analysisVersion)
+}
+
+/**
+ * 按版本组装只读详情【阶段 8 步骤 6，只读】：该版本 decisions / issues / artifacts /
+ * prompt + 版本行 Binding → TaskVersionDetail；report 用 deriveFillReport 按该版本
+ * 数据重算（读回派生既有机制，与 loadAggregate 同一函数）。
+ *
+ * 上下文口径（如实登记）：
+ * - providerBinding 取该版本行（provider/model/adapter/capability 随版本行冻结，
+ *   历史版本呈现的是当时的事实，capabilityVersion 空串占位读回省略键）；
+ * - sourceFiles 取当前 task_file 现状——task_file 不版本化是既有语义（文件集合变化
+ *   表达为版本 +1，旧行无法回溯历史文件集合），历史版本的报告来源清单以现状为准；
+ * - issues 仅活动版本返回当前清单：validation_issue 是任务级先删后插（不随版本行
+ *   留存，appendValidationIssue 的 analysis_version_id 恒 NULL），历史版本的校验问题
+ *   已被后续版本覆盖，如实返回空数组，不把当前版本的问题伪装成历史事实；
+ * - 生成任务 decisions 恒空，report 仍按空决策集合重算（契约 report 必填，
+ *   统计口径为 recognized=0、比率 100，与 loadAggregate 对空决策的语义一致）。
+ *
+ * 任务不存在或没有该版本号均抛 TASK_NOT_FOUND（错误码复用既有清单，零新增）。
+ */
+export function loadTaskVersionDetail(
+  db: Database.Database,
+  taskId: string,
+  analysisVersion: number
+): TaskVersionDetail {
+  const taskRow = getTaskById(db, taskId)
+  const versionRow = getAnalysisVersionByNumber(db, taskId, analysisVersion)
+  if (!versionRow) {
+    throw createEasyFillError(
+      'TASK_NOT_FOUND',
+      `任务没有分析版本 ${analysisVersion}：${taskId}`,
+      false
+    )
+  }
+
+  const decisions = getFieldDecisions(db, versionRow.id)
+  // 校验问题的版本口径见函数头注释：仅活动版本返回当前清单，历史版本如实为空。
+  const issues =
+    taskRow.activeAnalysisVersion === analysisVersion ? listValidationIssues(db, taskId) : []
+  const artifacts = listTaskArtifacts(db, taskId)
+    .filter((artifact) => artifact.analysisVersionId === versionRow.id)
+    .map((artifact) => toArtifactDto(artifact))
+  // 来源清单按 task_file 现状组装（既有语义：task_file 不版本化）。
+  const sourceFiles = getTaskFiles(db, taskId).flatMap((file) =>
+    file.sourceId
+      ? [{ sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }]
+      : []
+  )
+  const providerBinding: FillTaskState['providerBinding'] = {
+    providerId: versionRow.providerId,
+    modelId: versionRow.modelId,
+    adapterVersion: versionRow.adapterVersion,
+    // capabilityVersion 契约可选：空串占位（无绑定时）读回省略键，与 loadAggregate 同口径。
+    ...(versionRow.capabilityVersion ? { capabilityVersion: versionRow.capabilityVersion } : {})
+  }
+
+  const detail: TaskVersionDetail = {
+    analysisVersion: versionRow.version,
+    decisions,
+    issues,
+    report: deriveFillReport(taskId, decisions, issues, {
+      analysisVersion: versionRow.version,
+      sourceFiles,
+      providerBinding
+    }),
+    artifacts
+  }
+  // 提示词快照随版本行冻结：未填写（NULL）时省略键，与契约 optional 语义一致。
+  if (versionRow.prompt !== null) detail.prompt = versionRow.prompt
+  return detail
 }
 
 // ===== saveAggregate =====
@@ -807,12 +943,21 @@ export function loadAggregate(db: Database.Database, taskId: string): FillTaskSt
 
   // 结果域四键联动：活动版本存在输出产物 ⇔ report/outputFileRef/reportRef/outputFileName
   // 同时出现（版本 +1 后旧产物保留为历史，结果域随之消失，对齐 Mock 语义）。
+  // 报告上下文（版本/来源清单/Provider）取自当前聚合态——读回派生，每次重算。
   const latestOutput = latestOutputArtifact(storedArtifacts, activeVersion.id)
   if (latestOutput) {
     state.outputFileRef = `artifact://${latestOutput.artifactId}`
     state.reportRef = `report://${taskId}-v${latestOutput.version}`
     state.outputFileName = latestOutput.fileName
-    state.report = deriveFillReport(taskId, decisions, validationIssues)
+    state.report = deriveFillReport(taskId, decisions, validationIssues, {
+      analysisVersion: activeVersion.version,
+      sourceFiles: sourceFiles.flatMap((file) =>
+        file.sourceId
+          ? [{ sourceId: file.sourceId, fileName: file.fileName, contentHash: file.contentHash }]
+          : []
+      ),
+      providerBinding: state.providerBinding
+    })
   }
 
   if (storedArtifacts.length > 0) {

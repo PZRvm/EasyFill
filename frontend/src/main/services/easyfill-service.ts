@@ -10,15 +10,19 @@ import { appSettingsUpdateInputSchema } from '@shared/contracts/settings'
 import type { StartupCheckResult, StartupServiceStatus } from '@shared/contracts/startup'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type {
+  CleanupSummary,
   CreateTaskDraftInput,
   FieldDraftTriggerAck,
   FieldDraftWatchSnapshot,
   FillTaskState,
+  OutputPreview,
   ReviewInput,
   TaskArtifactContent,
   TaskFile,
   TaskListQuery,
-  TaskStatus
+  TaskStatus,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from '@shared/contracts/task'
 import {
   addSourceFilesFromLibraryInputSchema,
@@ -37,6 +41,7 @@ import {
   type GenerationWatchSnapshot
 } from '@shared/contracts/generation-stream'
 import type { FieldDecision } from '@shared/contracts/task'
+import type { ValidationIssue } from '@shared/contracts/report'
 import { createEasyFillError, normalizeEasyFillError, type EasyFillError } from '@shared/errors'
 import { createAuthApi } from '../apis/auth-api'
 import { createProviderApi } from '../apis/provider-api'
@@ -57,9 +62,11 @@ import {
   deriveFillReport,
   getTaskById,
   listAllTaskIds,
+  listTaskVersionSummaries,
   listTasksByOwner,
   listTasksByOwnerPage,
   loadAggregate,
+  loadTaskVersionDetail,
   saveAggregate,
   updateTaskCore
 } from '../database/repositories/task-repository'
@@ -101,19 +108,37 @@ import {
   retryableForErrorCode,
   reviewStatusFor,
   stepsAt,
-  stepsForReviewPhase,
-  validationIssuesFor
+  stepsForReviewPhase
 } from './analysis-mock-engine'
 import type { MockScenario } from './analysis-mock-engine'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
 // form-schema 模块【阶段 6 步骤 3】（只读复用）：目标 Excel 真实读取与 Form Schema
 // 构建。别名导入避免与 mock 引擎的同名夹具构造（buildFormSchema(taskId, name, version)）混淆。
-import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form-schema'
+import {
+  buildFormSchema as buildWorkbookFormSchema,
+  loadWorkbookFromBytes,
+  readWorkbook
+} from './form-schema'
 // excel-writer 写入器【阶段 7 步骤 2 交付，本层只消费不修改】：real 确认链路的
 // 白名单写入与输出命名纯函数（OUT-001/OUT-002 的执行方在写入器，编排时序在服务层）。
-import { topLeftAddressOf, writeFilledWorkbook } from './excel-writer/write-filled-workbook'
+import ExcelJS from 'exceljs'
+import {
+  isEmptyFinalValue,
+  topLeftAddressOf,
+  writeFilledWorkbook
+} from './excel-writer/write-filled-workbook'
 import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
+// 值语义等价判定公共纯函数【阶段 8 步骤 2 交付，本层消费】：写入一致性校验与
+// 同版本重试的幂等复用判定（filledOutputAlreadyMaterialized）同源共用一套口径。
+import { compareCellValue } from './excel-writer/compare-cell-value'
+// 确定性校验器【阶段 8 步骤 2 交付，本层消费不修改】：confirm 链路（mock/real
+// 双轨归一）在写入成功后执行五类规则——validateFill 四类值规则（纯同步）+
+// validateWriteConsistency 读回核对（输出字节由本层读取后传入，读回失败如实上抛）。
+import { validateFill, validateWriteConsistency } from './fill-validator/validate-fill'
+// 输出产物预览矩阵【阶段 8 步骤 5】：readOutputPreview 的纯函数依赖（字节 → 矩阵），
+// 服务层只负责会话/归属校验与物理读取，解析口径在模块内闭环。
+import { readOutputMatrix } from './output-preview/read-output-matrix'
 import { buildFilledOutputFileName, buildFilledReportFileName } from './excel-writer/output-naming'
 import {
   GenerationStreamSessions,
@@ -235,6 +260,31 @@ const FILE_MISSING_ERROR_CODE = 'FILE_MISSING'
 /** 覆盖确认审计登记失败降级的 task_event 类型（审计尽力而为，不阻断已完成的确认）。 */
 const OVERWRITE_AUDIT_FAILED_EVENT = 'overwrite_confirm_audit_failed'
 
+/**
+ * 写入一致性无法核对时的降级 issue【阶段 8 步骤 3 裁决】：输出文件读回失败
+ * （物理缺失/损坏/非 xlsx——mock 演示链路的原件字节副本占位即此形态）按
+ * FILE_UNREADABLE 语义处理，但此时写入已成功、任务状态不能丢——如实降级为
+ * 一条任务级 warning（不虚构核对通过），不阻断完成；用户可导出产物自行复核。
+ */
+const WRITE_CONSISTENCY_UNREADABLE_ISSUE: ValidationIssue = {
+  type: 'write_consistency',
+  severity: 'warning',
+  message: '写入一致性无法核对（输出文件读取失败），请导出结果文件后自行复核'
+}
+
+/**
+ * mock 演示链路的写一致性口径【审查 B1 裁决，2026-09-08】：mock 输出恒为
+ * 原件字节副本占位（非写入器产物），逐格值核对在该语境不适用——无论原件
+ * 是否可按 xlsx 读回，一律收敛为这条解释性 warning，不产出"请返回审核复核"
+ * 却无用户修复路径的逐字段 error（真实链路仍对写入器产物逐格核对）。
+ */
+const MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE: ValidationIssue = {
+  type: 'write_consistency',
+  severity: 'warning',
+  message:
+    'Mock 演示链路的输出产物为原件副本占位（未执行真实写入），写入一致性核对不适用；真实链路由写入器产物逐格核对。'
+}
+
 /** 产物正文读取上限（1MiB = 1_048_576 字节）：超出截断并置 truncated=true
  *  （契约 taskArtifactContentSchema）。system.ts 的 COPY_TEXT_MAX_LENGTH 与本上限
  *  数值对齐（字符数 ≥ 字节数口径），保证读到的正文总能走 system.copyText 复制。 */
@@ -266,6 +316,16 @@ function isNodeErrorWithCode(error: unknown, code: string): boolean {
 /** 缓冲区 SHA-256（产物事实指纹；与 writeTaskTextFile 的文本哈希同构造）。 */
 function sha256Bytes(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
+}
+
+/**
+ * 幂等复用判定中 keep_empty（未写入）面的格值归一：空值收敛为 ''，其余按
+ * String 归一（Date 等原生形态两侧同进程确定性一致；富文本等对象形态两侧同为
+ * '[object Object]'，仅用于"两侧是否同一原件形态"的严格比较，不做语义解析）。
+ */
+function normalizeCellForCompare(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  return String(value)
 }
 
 function nowIso(): string {
@@ -1544,14 +1604,17 @@ export class EasyFillService {
     }
 
     // 决策/FormSchema 的字段 id 按版本全新生成（form_field.id 全局主键约束）。
+    // 场景透传【阶段 8 步骤 3】：validation_failure 场景的夹具数据在引擎内注入
+    // 可检出形态（非法电话候选/超长终值/时间倒挂对），供 confirm 时的真实校验器
+    // 检出；其余场景夹具形状与既有完全一致。
     const version = current.analysisVersion ?? 1
-    const decisions = buildDecisions(current.sourceFiles ?? [], version)
+    const decisions = buildDecisions(current.sourceFiles ?? [], version, this.scenario)
     // originalFileName 契约放宽后可能缺省（生成任务/未选目标）；Form Schema 构建仅在
     // 填表链路发生，此处置信目标文件存在，兜底防止 undefined 进入快照。
     const workbookName = current.originalFileName ?? current.targetFile?.fileName ?? '未命名工作簿'
     const next: FillTaskState = {
       ...started,
-      formSchema: buildFormSchema(taskId, workbookName, version),
+      formSchema: buildFormSchema(taskId, workbookName, version, this.scenario),
       decisions,
       status: reviewStatusFor(decisions),
       progress: 82,
@@ -1847,12 +1910,18 @@ export class EasyFillService {
       'target_workbook'
     )
 
-    // 校验问题（validation_failure 场景注入）与报告 JSON 落盘。
-    const issues =
-      this.scenario === 'validation_failure'
-        ? validationIssuesFor(current.analysisVersion ?? 1)
-        : []
-    const report = deriveFillReport(taskId, current.decisions, issues)
+    // 校验与报告管线【阶段 8 步骤 3 双轨归一】：与 real 链路共用同一校验器——
+    // validateConfirmedFill 对 mock 的原件字节副本输出做同样的读回核对（占位字节
+    // 非 xlsx 时按读回失败降级为 warning，见该函数注释）；validation_failure 场景
+    // 的决策数据已在分析期由引擎注入可检出形态（非法电话/超长值/时间倒挂对），
+    // 夹具文案注入（validationIssuesFor）已删除，issues 一律来自真实校验器。
+    const issues = await this.validateConfirmedFill(current, outputCopy.pathRef, undefined, true)
+    const report = deriveFillReport(
+      taskId,
+      current.decisions,
+      issues,
+      this.reportContextFor(current)
+    )
     const reportCopy = await this.writeTaskTextFile(
       taskId,
       JSON.stringify(report, null, 2),
@@ -1914,20 +1983,27 @@ export class EasyFillService {
     return this.loadTaskState(taskId)
   }
 
-  // ===== 内部：real 模式填表确认真实写入链路【阶段 7 步骤 6】 =====
+  // ===== 内部：real 模式填表确认真实写入链路【阶段 7 步骤 6 / 阶段 8 步骤 3 校验接入】 =====
   //
-  // 时序（单次 confirm IPC 内同步完成，无中间态落库——落库 filling 会引入崩溃后
-  // "填写中"卡死的恢复洞，filling 枚举保留给未来异步写入）：
+  // 时序（单次 confirm IPC 内同步完成，无中间态落库——落库 filling/validating 会引入
+  // 崩溃后"填写中/校验中"卡死的恢复洞，两枚举均保留给未来异步阶段，裁决与 filling
+  // 同口径在 frontend-structure.md §8 登记）：
   // 1. 门禁复核已由 confirmTask 入口完成（必填/Conflict 阻断）；
   // 2. findOriginalPathRef 定位当前活动版本原件副本并读字节（原件不可变，OUT-002）；
   // 3. 按 Form Schema 白名单组装字段终值清单（空值/keep_empty 交写入器跳过）；
   // 4. writeFilledWorkbook 在内存产出新字节 → 确定性路径幂等落盘；
-  // 5. resumeTask 上送服务端收口（analyzed → completed，幂等/append 由服务端保证）；
-  // 6. 成功后一次性保存：产物两行（output_excel + report）+ 覆盖确认 user_action
+  // 5. 校验序列【阶段 8】：validateFill（四类值规则）+ validateWriteConsistency
+  //    （读回已写输出文件字节核对白名单目标格）→ issues 落 validation_issue 表
+  //    （既有先删后插通道）并随报告组装；校验 issue 不阻断完成（如实进报告，
+  //    用户经"返回审核"修正后生成新产物版本）；读回失败按 FILE_UNREADABLE 语义
+  //    降级为 warning issue（写入已成功，不虚构核对通过也不丢任务状态）；
+  // 6. resumeTask 上送服务端收口（analyzed → completed，幂等/append 由服务端保证）；
+  // 7. 成功后一次性保存：产物两行（output_excel + report）+ 覆盖确认 user_action
   //    留痕 + completed/progress 100。
   // 失败语义（任何一步失败都不保存任务状态、不伪造 completed）：
   // - 写入器/原件读取失败 → EXCEL_WRITE_FAILED（retryable，停留 awaiting_confirmation）；
   // - 白名单违规 → WRITE_RANGE_FORBIDDEN（retryable=false，文案提示检查目标表）；
+  // - 校验序列不产生失败（issues 是数据不是异常，读回失败走 warning 降级）；
   // - resume 失败 → 同停留态，已写输出文件保留，错误信息说明可重试；
   //   同版本重试复用确定性路径与已写文件（白名单目标格等价即跳过重写）。
 
@@ -1983,6 +2059,10 @@ export class EasyFillService {
     const resultBuffer = await writeFilledWorkbook({ originalBuffer, fields: writeFields })
     const outputFact = await this.materializeFilledOutput(outputPathRef, resultBuffer, writeFields)
 
+    // 校验序列【阶段 8 步骤 3】：写入成功后、resume 上送前执行（时序见本区块头
+    // 注释第 5 步）。issues 是数据不是异常——不阻断 resume 与完成。
+    const issues = await this.validateConfirmedFill(current, outputFact.pathRef, writeFields)
+
     // resume 上送：服务端复核字段集合后收口 completed；失败停留 awaiting_confirmation
     // （已写输出保留），传输类失败统一改写为"可重试"口径的错误信息。
     // analysis_version 的权威来源是服务端计数器：本地 analysisVersion 按"输入集合
@@ -2015,10 +2095,14 @@ export class EasyFillService {
     const now = nowIso()
     // 报告命名统一走 excel-writer 的命名模块（与 mock 链路同口径，产物名不漂移）。
     const reportFileName = buildFilledReportFileName(resultBaseName, outputVersion)
-    // 校验问题清单如实为空：确定性校验器属阶段 8（计划 §2.2 明确不做），
-    // 本阶段 report 沿用 deriveFillReport 既有口径、issues 不虚构。
-    const issues: FillTaskState['validationIssues'] = []
-    const report = deriveFillReport(taskId, current.decisions, issues)
+    // issues 来自上方真实校验序列（validateFill + validateWriteConsistency 读回核对），
+    // 随报告 JSON 落盘并经 saveTaskState 的先删后插通道写 validation_issue 表。
+    const report = deriveFillReport(
+      taskId,
+      current.decisions,
+      issues,
+      this.reportContextFor(current)
+    )
     const reportCopy = await this.writeTaskTextFile(
       taskId,
       JSON.stringify(report, null, 2),
@@ -2143,13 +2227,63 @@ export class EasyFillService {
   }
 
   /**
+   * confirm 链路的统一校验序列【阶段 8 步骤 3，mock/real 双轨归一】：
+   * 1. validateFill——四类值规则（required/format/length/logic），输入当前
+   *    FormSchema 字段与冻结决策终值，纯同步、不触碰文件；
+   * 2. validateWriteConsistency——写入一致性核对：从磁盘真读回输出产物字节
+   *    （非内存字节——只有真读回才能捕获"物化丢失/落盘损坏"形态），与
+   *    assembleFilledFields 同一白名单清单逐格比对（compareCellValue 语义等价）。
+   *
+   * mock 演示链路（mockPlaceholderOutput=true）不进入读回核对：产物为原件
+   * 副本占位，值核对不适用，收敛为单条解释性 warning（审查 B1，见
+   * MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE 注释）。
+   *
+   * 读回失败（物理读取失败或字节非 xlsx 解析失败）的裁决：按 FILE_UNREADABLE
+   * 语义处理但不上抛——此时写入已成功（real 链路）或产物即占位副本（mock 演示
+   * 链路，原件字节副本本就不是写入器产物），如实降级为一条任务级 warning
+   * （WRITE_CONSISTENCY_UNREADABLE_ISSUE，不虚构核对通过），不阻断完成、不丢
+   * 任务状态；validateWriteConsistency 内部对"工作表缺失/值不等价"产出的
+   * write_consistency error 原样透传（那是真实可复核的核对结论）。
+   */
+  private async validateConfirmedFill(
+    current: FillTaskState,
+    outputPathRef: string,
+    fields: readonly FilledFieldWrite[] = this.assembleFilledFields(current),
+    mockPlaceholderOutput = false
+  ): Promise<ValidationIssue[]> {
+    // 值规则四类：Form Schema 缺失（防御分支，awaiting_confirmation 恒有 Schema）
+    // 时仅剩决策自带信息可校验，不虚构字段元数据。
+    const valueIssues = validateFill({
+      fields: current.formSchema?.fields ?? [],
+      decisions: current.decisions
+    })
+    if (mockPlaceholderOutput) {
+      // mock 演示链路（审查 B1）：产物为原件副本占位，值核对整体不适用——
+      // 单条解释性 warning 如实说明口径，不产出无修复路径的逐字段 error。
+      return [...valueIssues, MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE]
+    }
+    let writeIssues: ValidationIssue[]
+    try {
+      const outputBytes = await readFile(this.store.resolve(outputPathRef))
+      // validateWriteConsistency 的入参契约是可变数组形态（模块冻结只读消费），
+      // 这里以浅拷贝适配 readonly 视图，不改变校验语义。
+      writeIssues = await validateWriteConsistency({
+        outputBuffer: outputBytes,
+        fields: [...fields]
+      })
+    } catch {
+      writeIssues = [WRITE_CONSISTENCY_UNREADABLE_ISSUE]
+    }
+    return [...valueIssues, ...writeIssues]
+  }
+
+  /**
    * 输出文件幂等落盘：确定性路径已存在且与本次将写结果在白名单目标格上等价 →
    * 跳过重写复用既有字节（同版本重试，resume 是唯一失败点时的优化路径）；
    * 其余情形（首写/决策已变化/既有文件不可读）覆盖写入新字节。
    * 说明：exceljs 产出字节含 zip 时间戳、跨运行不确定，无法按字节 Hash 直接比对，
-   * 故按"写入语义面"（白名单左上格值）判定等价——两侧同为写入器产物、经同一
-   * readWorkbook 归一化，keep_empty 字段两侧均保持原件值，可检测"上次写过、本次
-   * 改为保持为空"的陈旧值形态。
+   * 故按"写入语义面"（白名单目标格值）判定等价——等价判定与写入一致性校验
+   * 同源消费 compareCellValue 公共函数（阶段 8 步骤 3 接线，见下方私有判定）。
    */
   private async materializeFilledOutput(
     outputPathRef: string,
@@ -2169,24 +2303,54 @@ export class EasyFillService {
     return { pathRef: outputPathRef, contentHash: sha256Bytes(resultBuffer) }
   }
 
-  /** 白名单目标格等价判定（复用判定专用，见 materializeFilledOutput 注释）。 */
+  // exceljs 类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node 的
+  // Buffer 泛型不兼容；运行时 load 接受任意 Buffer 字节（收窄类型见模块级
+  // XlsxLoadInput，write-filled-workbook / read-workbook 同法）。
+
+  /**
+   * 白名单目标格等价判定（复用判定专用，见 materializeFilledOutput 注释）：
+   * 既有输出与本次将写结果在写入语义面等价即视为已物化。
+   * - 非空终值：与 write_consistency 校验同源消费 compareCellValue——期望侧为
+   *   审核冻结终值（本次结果刚由写入器从同一终值产出），实际侧为既有输出的
+   *   exceljs 原生读回值（Date 等原生形态才能进入 date 比较分支）；
+   * - 空终值（keep_empty）：写入器不触碰该格，"本次结果"与"既有输出"的该格都
+   *   应保持原件值——保持严格全等判定（陈旧值检测：上次写过、本次改为保持为空
+   *   的形态必须触发覆盖重写，compareCellValue 的空值恒等价语义不适合此面）。
+   */
   private async filledOutputAlreadyMaterialized(
     existing: Buffer,
     result: Buffer,
     fields: readonly FilledFieldWrite[]
   ): Promise<boolean> {
     try {
-      const existingBook = await readWorkbook(existing, 'pending-output')
-      const resultBook = await readWorkbook(result, 'pending-result')
+      // 类型收窄与 load 调用统一走 read-workbook 导出（审查 D1 收敛）
+      const existingBook = await loadWorkbookFromBytes(existing)
+      const resultBook = await loadWorkbookFromBytes(result)
+      const cellValueOf = (
+        book: ExcelJS.Workbook,
+        field: FilledFieldWrite
+      ): { found: boolean; value: unknown } => {
+        const sheet = book.getWorksheet(field.sheet)
+        if (!sheet) return { found: false, value: null }
+        return { found: true, value: sheet.getCell(topLeftAddressOf(field.targetRange)).value }
+      }
       return fields.every((field) => {
-        // 写入只发生在 targetRange 左上格：比较面与写入面严格一致（地址大写归一
-        // 口径收敛在 excel-writer 的 topLeftAddressOf，与写入器共用 A1 编解码）。
-        const address = topLeftAddressOf(field.targetRange)
-        const valueOf = (book: typeof existingBook): string => {
-          const sheet = book.sheets.find((item) => item.name === field.sheet)
-          return sheet?.cells.find((cell) => cell.address === address)?.value ?? ''
+        // keep_empty 谓词为 excel-writer 共享导出（审查 D2 收敛）
+        if (isEmptyFinalValue(field.finalValue)) {
+          // 未写入面：两本工作簿的该格都应是原件值（工作表缺失视为不可比，按
+          // 未物化处理覆盖重写——安全默认）。
+          const existingCell = cellValueOf(existingBook, field)
+          const resultCell = cellValueOf(resultBook, field)
+          if (!existingCell.found || !resultCell.found) return false
+          return (
+            normalizeCellForCompare(existingCell.value) ===
+            normalizeCellForCompare(resultCell.value)
+          )
         }
-        return valueOf(existingBook) === valueOf(resultBook)
+        // 写入面：语义等价判定消费公共函数（与 write_consistency 同源）。
+        const existingCell = cellValueOf(existingBook, field)
+        if (!existingCell.found) return false
+        return compareCellValue(field.dataType, field.finalValue, existingCell.value)
       })
     } catch {
       // 既有输出不可读（损坏/被占用）：按未物化处理，覆盖重写（安全默认）
@@ -3332,6 +3496,125 @@ export class EasyFillService {
       throw taskError('TASK_ARTIFACT_READ_FAILED', '产物正文文件读取失败，可能已被移动或删除', true)
     }
     return truncateUtf8Text(text, ARTIFACT_CONTENT_MAX_BYTES)
+  }
+
+  /**
+   * 报告上下文（阶段 8 契约核对第 1 条）：confirm 链路组装报告时补充任务级
+   * 版本/来源清单/Provider 信息，与仓储 loadAggregate 读回派生共用同一口径。
+   * 版本缺省回落 1 与 mock 场景注入的既有防御语义一致（confirm 时版本恒已设置）。
+   */
+  private reportContextFor(state: FillTaskState): {
+    analysisVersion: number
+    sourceFiles: { sourceId: string; fileName: string; contentHash: string }[]
+    providerBinding: FillTaskState['providerBinding']
+  } {
+    return {
+      analysisVersion: state.analysisVersion ?? 1,
+      sourceFiles: (state.sourceFiles ?? []).flatMap((file) =>
+        file.sourceId
+          ? {
+              sourceId: file.sourceId,
+              fileName: file.fileName,
+              contentHash: file.contentHash
+            }
+          : []
+      ),
+      providerBinding: state.providerBinding
+    }
+  }
+
+  // ===== 阶段 8 新 IPC 的服务方法（通道与契约已在计划步骤 1 冻结并注册 handler）=====
+  // 四方法均已接入真实实现：readOutputPreview（步骤 5）、getCleanupSummary
+  // （步骤 3）、listVersions/getVersionDetail（步骤 6，仓储只读查询）。
+
+  /**
+   * 读取输出 Excel 产物的预览矩阵【阶段 8 步骤 5】：仅 output_excel 产物可预览，
+   * 归属校验沿用 readArtifactContent 先例（TASK_ARTIFACT_NOT_FOUND /
+   * TASK_ARTIFACT_NOT_READABLE）；经产物 pathRef 读字节后交给纯函数模块
+   * readOutputMatrix（200×40 截断如实标注）。物理读取失败抛 FILE_UNREADABLE
+   * （不可重试，输出文件可能被移动——产物登记后用户可在导出目录外自行处置），
+   * 不设任务状态门槛（旧版本产物只读可查，与 readArtifactContent 同语义）。
+   */
+  async readOutputPreview(taskId: string, artifactId: string): Promise<OutputPreview> {
+    this.assertSession()
+    // 任务不存在抛 TASK_NOT_FOUND（沿用仓储行级读取的统一语义）。
+    getTaskById(this.db, taskId)
+    const artifact = listTaskArtifacts(this.db, taskId).find(
+      (item) => item.artifactId === artifactId
+    )
+    if (!artifact) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    if (artifact.artifactType !== 'output_excel') {
+      throw taskError('TASK_ARTIFACT_NOT_READABLE', '仅支持预览已填写的 Excel 输出产物', false)
+    }
+    const pathRef = getArtifactPathRef(this.db, taskId, artifactId)
+    if (!pathRef) {
+      throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
+    }
+    let bytes: Buffer
+    try {
+      bytes = await readFile(this.store.resolve(pathRef))
+    } catch {
+      // 物理文件缺失/不可读：FILE_UNREADABLE（不可重试，计划步骤 1 契约点 8 登记
+      // 的客户端读回场景），文案说明输出文件可能被移动，不让 Node 原始错误外泄。
+      throw taskError('FILE_UNREADABLE', '输出文件读取失败，可能已被移动或删除', false)
+    }
+    const matrix = await readOutputMatrix(bytes)
+    // fileName 由调用方从产物行注入（xlsx 字节内无原始文件名可恢复）。
+    return { fileName: artifact.fileName, ...matrix }
+  }
+
+  /**
+   * 删除前清理范围摘要【阶段 8 步骤 3 实现】：
+   * - 本地计数恒可得：该任务的 task_file 行数（目标 + 来源副本）与 task_artifact
+   *   行数（跨版本全量产物）直接查库聚合；
+   * - remoteFiles 仅 real 模式且远端登记存在时经 GET /tasks/{id} 的
+   *   temporary_files 摘要映射（camelCase 契约形状）；无登记行时服务端省略该键，
+   *   映射为空数组（远端确无临时文件，与"查不到"区分）；
+   * - mock 模式 / 任务尚未远程登记 / 远端查询失败 → remoteFiles: null（如实降级，
+   *   调用方呈现"无法获取"文案，绝不伪造"已清理"状态）。
+   */
+  async getCleanupSummary(taskId: string): Promise<CleanupSummary> {
+    this.assertSession()
+    const record = getTaskById(this.db, taskId)
+    const localFileCount = getTaskFiles(this.db, taskId).length
+    const localArtifactCount = listTaskArtifacts(this.db, taskId).length
+    const localCounts = { localFileCount, localArtifactCount }
+    if (!this.isRealBackend || !record.remoteTaskId) {
+      return { ...localCounts, remoteFiles: null }
+    }
+    try {
+      const status = await createTaskApi({ client: this.backendClient() }).getTaskStatus(
+        record.remoteTaskId
+      )
+      return { ...localCounts, remoteFiles: status.temporaryFiles ?? [] }
+    } catch {
+      // 远端不可达/查询失败：本地计数仍返回，远端面如实置 null（计划 §2.3 清理
+      // 状态诚实原则——不可达时标注"无法获取"而非伪造状态）。
+      return { ...localCounts, remoteFiles: null }
+    }
+  }
+
+  /**
+   * 历史版本列表【阶段 8 步骤 6，波次 3 由主会话接线】：只读查询 analysis_version
+   * 摘要（版本号/时间/产物数/提示词片段），仓储函数已断言零写路径；会话语义与其
+   * 他任务查询一致（任务不存在抛 TASK_NOT_FOUND）。
+   */
+  async listVersions(taskId: string): Promise<TaskVersionSummary[]> {
+    this.assertSession()
+    return listTaskVersionSummaries(this.db, taskId)
+  }
+
+  /**
+   * 指定版本只读详情【阶段 8 步骤 6，波次 3 由主会话接线】：按版本号取决策/校验
+   * 问题/重算报告/产物清单与提示词快照（report 经 deriveFillReport 按该版本数据
+   * 重算；历史版本 issues 按数据模型事实如实返回空——validation_issue 任务级
+   * 先删后插不随版本留存）。零写路径，供版本对比与历史查看消费。
+   */
+  async getVersionDetail(taskId: string, analysisVersion: number): Promise<TaskVersionDetail> {
+    this.assertSession()
+    return loadTaskVersionDetail(this.db, taskId, analysisVersion)
   }
 
   async deleteTask(taskId: string): Promise<void> {

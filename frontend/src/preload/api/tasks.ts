@@ -1,13 +1,17 @@
 import { ipcRenderer } from 'electron'
 import type {
+  CleanupSummary,
   CreateTaskDraftInput,
   FieldDraftTriggerAck,
   FieldDraftWatchSnapshot,
   FillTaskState,
+  OutputPreview,
   ReviewInput,
   TaskArtifactContent,
   TaskFile,
-  TaskListQuery
+  TaskListQuery,
+  TaskVersionDetail,
+  TaskVersionSummary
 } from '@shared/contracts/task'
 import type { PagedResult } from '@shared/contracts/pagination'
 import type {
@@ -206,7 +210,17 @@ export const tasksApi = Object.freeze({
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.tasks.stateChanged, handlePush)
     }
-  }
+  },
+  // 阶段 8（校验、报告、历史与清理）追加四方法：只转发结构化 ID/版本号到固定
+  // Channel，出参经 Main 侧冻结契约校验（contracts/task.ts 阶段 8 段）。
+  readOutputPreview: (taskId: string, artifactId: string): Promise<OutputPreview> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.readOutputPreview, { taskId, artifactId }),
+  getCleanupSummary: (taskId: string): Promise<CleanupSummary> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.getCleanupSummary, { taskId }),
+  listVersions: (taskId: string): Promise<TaskVersionSummary[]> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.listVersions, { taskId }),
+  getVersionDetail: (taskId: string, analysisVersion: number): Promise<TaskVersionDetail> =>
+    invokeEasyFill(IPC_CHANNELS.tasks.getVersionDetail, { taskId, analysisVersion })
 })
 
 /** tasks:state-changed 推送负载：状态口径单一来自 tasks:get，推送本身不携带业务数据。 */
