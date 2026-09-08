@@ -190,3 +190,56 @@ describe('VersionDetailView（历史版本只读详情）', () => {
     expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('VersionDetailView B4 口径（决策被重跑清除的呈现）', () => {
+  beforeEach(() => {
+    // reset 而非 clear：彻底移除 mock 实现，杜绝上一 describe 用例设置的
+    // mockResolvedValue 经 hoisted 单例渗入本组用例（实证需要）。
+    vi.resetAllMocks()
+  })
+
+  afterEach(() => cleanup())
+
+  it('B4：决策被重跑清除的版本（有产物零决策）隐藏统计区并说明清除口径', async () => {
+    // 审查 B4 最小修复：空决策若照常渲染统计会算出"完成度 100%"误导——
+    // 改为不渲染 ResultMetrics，并以说明文案区分"曾写入产物但决策被清除"
+    // 与"未进入分析产出"两种空态。
+    apiMocks.tasks.getVersionDetail.mockResolvedValue(
+      buildDetail({
+        decisions: [],
+        report: { ...buildDetail().report, fields: [], issues: [], recognized: 0, risks: 0 }
+      })
+    )
+    await renderDetail('form_fill')
+
+    await waitFor(() => {
+      expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalled()
+    })
+    // 统计区不渲染（避免空决策的 100% 完成度误导）。
+    expect(screen.queryByRole('region', { name: '结果指标' })).not.toBeInTheDocument()
+    // 有产物 → 清除口径说明（替代旧"没有字段决策记录"）。
+    expect(
+      screen.getByText(/字段决策记录已随重新执行清除.+仅产物清单与提示词快照可查/)
+    ).toBeInTheDocument()
+    expect(screen.getByText('字段决策记录已随重新执行清除。')).toBeInTheDocument()
+    // 产物清单仍在（被清除的版本仍可查产物与提示词）。
+    expect(await screen.findByText(/该版本产物（2 个）/)).toBeInTheDocument()
+  })
+
+  it('B4：零决策且零产物的准备期版本保持"未进入分析产出"口径', async () => {
+    apiMocks.tasks.getVersionDetail.mockResolvedValue(
+      buildDetail({
+        decisions: [],
+        artifacts: [],
+        report: { ...buildDetail().report, fields: [], issues: [], recognized: 0, risks: 0 }
+      })
+    )
+    await renderDetail('form_fill')
+
+    await waitFor(() => {
+      expect(apiMocks.tasks.getVersionDetail).toHaveBeenCalled()
+    })
+    expect(screen.getByText('该版本没有字段决策记录（未进入分析产出）。')).toBeInTheDocument()
+    expect(screen.queryByText(/已随重新执行清除/)).not.toBeInTheDocument()
+  })
+})

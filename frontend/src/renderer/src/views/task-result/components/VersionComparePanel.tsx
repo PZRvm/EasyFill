@@ -400,6 +400,16 @@ export function VersionComparePanel({
         />
       ) : taskType === 'form_fill' ? (
         <div className="version-compare__body">
+          {/* 审查 B4：历史侧决策被重跑清除时（零决策）差异表的"新增字段"全部
+              源自记录缺失而非真实新增——先说明口径再看差异。 */}
+          {targetDetail &&
+          currentDetail &&
+          targetDetail.decisions.length === 0 &&
+          currentDetail.decisions.length > 0 ? (
+            <p className="version-compare__empty" role="status">
+              {`历史版本 v${targetVersion} 的字段决策记录已随重新执行清除，无法逐字段对比——下方"新增字段"仅表示当前版本有记录，不代表真实新增；该版本的产物与提示词可经"查看该版本"访问。`}
+            </p>
+          ) : null}
           <p className="version-compare__count" role="status">
             <span className="version-compare__count--total">共 {diffRows.length} 处差异</span>
             <span>值变化 {diffSummary.valueChanges}</span>

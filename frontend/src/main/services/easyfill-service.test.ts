@@ -2034,10 +2034,11 @@ describe('EasyFillService 韧性：副本缺失与资料库回链', () => {
 
 // ===== 阶段 8 步骤 3：confirm 链路统一校验与报告（mock 双轨归一 + 清理摘要） =====
 describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', () => {
-  it('读回失败降级：占位副本输出无法按 xlsx 读回 → 单条 write_consistency warning，任务仍 completed', async () => {
-    // mock 演示链路的输出是原件字节副本占位（本用例的目标表是纯文本占位字节），
-    // 真读回核对无法解析——按 FILE_UNREADABLE 语义降级：如实记录 warning（不虚构
-    // 核对通过）、不阻断完成、产物与报告照常登记。
+  it('mock 占位口径（B1）：演示链路产物为原件副本占位 → 单条解释性 warning，任务仍 completed', async () => {
+    // 审查 B1 裁决：mock 输出恒为原件字节副本（非写入器产物），值核对在该语境
+    // 不适用——无论原件能否按 xlsx 读回，一律收敛为单条解释性 warning（本用例
+    // 目标表是纯文本占位字节，覆盖"原件不可读"形态），不阻断完成、产物与报告
+    // 照常登记。
     const ws = await setup()
     const taskId = await driveToReview(ws.service)
     ws.service.submitReview(taskId, REVIEW_INPUT)
@@ -2048,10 +2049,10 @@ describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', ()
       {
         type: 'write_consistency',
         severity: 'warning',
-        message: expect.stringContaining('写入一致性无法核对')
+        message: expect.stringContaining('写入一致性核对不适用')
       }
     ])
-    // 值规则四类零命中（成功场景决策值全部合法），issues 恰为读回降级一条。
+    // 值规则四类零命中（成功场景决策值全部合法），issues 恰为占位说明一条。
     expect(confirmed.report).toMatchObject({ risks: 1 })
     expect(confirmed.report?.issues).toHaveLength(1)
     // 产物不受降级影响：输出与报告两行照常登记。
@@ -2103,7 +2104,7 @@ describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', ()
     const confirmed = await ws.service.confirmTask(taskId)
     // 校验 issue 不阻断完成：用户经"返回审核"修正后生成新产物版本（既有链路）。
     expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
-    // 真实校验器输出（顺序确定：决策声明序的值规则 → logic 配对 → 读回降级）；
+    // 真实校验器输出（顺序确定：决策声明序的值规则 → logic 配对 → mock 占位说明）；
     // message 文案从宽（另行断言非空），类型/严重度/字段定位逐条可断。
     expect(
       confirmed.validationIssues?.map((issue) => ({
@@ -2121,33 +2122,26 @@ describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', ()
     for (const issue of confirmed.validationIssues ?? []) {
       expect(issue.message.length).toBeGreaterThan(0)
     }
-    expect(confirmed.validationIssues?.[3]?.message).toContain('写入一致性无法核对')
+    expect(confirmed.validationIssues?.[3]?.message).toContain('写入一致性核对不适用')
     expect(confirmed.report?.risks).toBe(4)
   })
 
-  it('写不一致注入：真实 xlsx 原件副本的输出与终值偏差 → write_consistency error 进报告且任务仍 completed', async () => {
-    // 构造真实 xlsx 目标表：申请表工作表的 mock 夹具目标格预置"旧值"——mock 输出
-    // 是原件字节副本（写入演示链路不真写值），读回核对逐格不等价 → 每个已填字段
-    // 产出一条 write_consistency error（真实可复核的核对结论，非降级）。
+  it('B1 口径回归：真实 xlsx 原件与终值偏差也不产出逐字段 write_consistency error（mock 收敛为占位 warning）', async () => {
+    // 审查 B1：旧断言锁定的"mock 链路逐字段 error"在演示语境无用户修复路径
+    // （mock 输出恒为原件副本、永不写入终值），已裁决降级为单条解释性 warning。
+    // 本用例构造与旧用例相同的"预置旧值的真实 xlsx 目标表"验证新口径：即便
+    // 原件可按 xlsx 读回且逐格不等价，mock 链路也不产出 error——逐格偏差检出
+    // 本身由 fill-validator 模块测试锁定（validateWriteConsistency 矩阵），
+    // real 链路的真读回核对由 real 测试与 E2E 导出读回三重断言背书。
     const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-write-mismatch-'))
     const workbook = new ExcelJS.Workbook()
     const sheet = workbook.addWorksheet('申请表')
     sheet.getCell('B4').value = '申请人姓名'
-    sheet.getCell('B5').value = '所在学院'
-    sheet.getCell('E4').value = '联系电话'
-    sheet.getCell('E5').value = '紧急联系人'
-    sheet.getCell('A14').value = '项目简介'
     sheet.getCell('C4').value = '旧姓名值'
-    sheet.getCell('C5').value = '旧学院值'
-    sheet.getCell('F4').value = '旧电话值'
-    sheet.getCell('F5').value = '旧联系人值'
-    sheet.getCell('B14').value = '旧简介值'
     const mismatchTarget = join(rootDir, '奖学金申请.xlsx')
     await writeFile(mismatchTarget, Buffer.from(new Uint8Array(await workbook.xlsx.writeBuffer())))
 
     try {
-      // setup 建好工作区后先关闭默认实例，再以"构造夹具为目标表"的脚本重建——
-      // 默认对话框脚本在任何文件动作发生前已被替换，不会消费 ws.targetPath。
       const ws = await setup()
       ws.service.close()
       const service = ws.reopen(
@@ -2158,21 +2152,18 @@ describe('EasyFillService confirm 校验双轨归一（阶段 8 步骤 3）', ()
       const confirmed = await service.confirmTask(taskId)
 
       expect(confirmed).toMatchObject({ status: 'completed', progress: 100 })
-      // 值规则零命中（决策值合法）；五个已填字段读回全部与终值偏差 → error。
+      // 唯一的 write_consistency 条目是占位说明 warning，零逐字段 error。
+      const writeIssues = confirmed.validationIssues?.filter(
+        (issue) => issue.type === 'write_consistency'
+      )
+      expect(writeIssues).toHaveLength(1)
+      expect(writeIssues?.[0]).toMatchObject({ severity: 'warning' })
+      expect(writeIssues?.[0]?.message).toContain('写入一致性核对不适用')
       expect(
-        confirmed.validationIssues?.map((issue) => ({
-          fieldId: issue.fieldId,
-          type: issue.type,
-          severity: issue.severity
-        }))
-      ).toEqual([
-        { fieldId: 'field-v3-name', type: 'write_consistency', severity: 'error' },
-        { fieldId: 'field-v3-school', type: 'write_consistency', severity: 'error' },
-        { fieldId: 'field-v3-phone', type: 'write_consistency', severity: 'error' },
-        { fieldId: 'field-v3-emergency-contact', type: 'write_consistency', severity: 'error' },
-        { fieldId: 'field-v3-project-summary', type: 'write_consistency', severity: 'error' }
-      ])
-      expect(confirmed.report?.risks).toBe(5)
+        confirmed.validationIssues?.some(
+          (issue) => issue.type === 'write_consistency' && issue.severity === 'error'
+        )
+      ).toBe(false)
     } finally {
       await rm(rootDir, { recursive: true, force: true })
     }

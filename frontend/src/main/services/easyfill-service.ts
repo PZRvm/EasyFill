@@ -115,11 +115,19 @@ import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
 // form-schema 模块【阶段 6 步骤 3】（只读复用）：目标 Excel 真实读取与 Form Schema
 // 构建。别名导入避免与 mock 引擎的同名夹具构造（buildFormSchema(taskId, name, version)）混淆。
-import { buildFormSchema as buildWorkbookFormSchema, readWorkbook } from './form-schema'
+import {
+  buildFormSchema as buildWorkbookFormSchema,
+  loadWorkbookFromBytes,
+  readWorkbook
+} from './form-schema'
 // excel-writer 写入器【阶段 7 步骤 2 交付，本层只消费不修改】：real 确认链路的
 // 白名单写入与输出命名纯函数（OUT-001/OUT-002 的执行方在写入器，编排时序在服务层）。
 import ExcelJS from 'exceljs'
-import { topLeftAddressOf, writeFilledWorkbook } from './excel-writer/write-filled-workbook'
+import {
+  isEmptyFinalValue,
+  topLeftAddressOf,
+  writeFilledWorkbook
+} from './excel-writer/write-filled-workbook'
 import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
 // 值语义等价判定公共纯函数【阶段 8 步骤 2 交付，本层消费】：写入一致性校验与
 // 同版本重试的幂等复用判定（filledOutputAlreadyMaterialized）同源共用一套口径。
@@ -264,6 +272,19 @@ const WRITE_CONSISTENCY_UNREADABLE_ISSUE: ValidationIssue = {
   message: '写入一致性无法核对（输出文件读取失败），请导出结果文件后自行复核'
 }
 
+/**
+ * mock 演示链路的写一致性口径【审查 B1 裁决，2026-09-08】：mock 输出恒为
+ * 原件字节副本占位（非写入器产物），逐格值核对在该语境不适用——无论原件
+ * 是否可按 xlsx 读回，一律收敛为这条解释性 warning，不产出"请返回审核复核"
+ * 却无用户修复路径的逐字段 error（真实链路仍对写入器产物逐格核对）。
+ */
+const MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE: ValidationIssue = {
+  type: 'write_consistency',
+  severity: 'warning',
+  message:
+    'Mock 演示链路的输出产物为原件副本占位（未执行真实写入），写入一致性核对不适用；真实链路由写入器产物逐格核对。'
+}
+
 /** 产物正文读取上限（1MiB = 1_048_576 字节）：超出截断并置 truncated=true
  *  （契约 taskArtifactContentSchema）。system.ts 的 COPY_TEXT_MAX_LENGTH 与本上限
  *  数值对齐（字符数 ≥ 字节数口径），保证读到的正文总能走 system.copyText 复制。 */
@@ -296,11 +317,6 @@ function isNodeErrorWithCode(error: unknown, code: string): boolean {
 function sha256Bytes(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
-
-// exceljs 类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node 的 Buffer
-// 泛型不兼容；运行时 load 接受任意 Buffer 字节，用参数类型提取做受控收窄
-//（write-filled-workbook / read-workbook 同法，供幂等复用判定的原生读回使用）。
-type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
 
 /**
  * 幂等复用判定中 keep_empty（未写入）面的格值归一：空值收敛为 ''，其余按
@@ -1899,7 +1915,7 @@ export class EasyFillService {
     // 非 xlsx 时按读回失败降级为 warning，见该函数注释）；validation_failure 场景
     // 的决策数据已在分析期由引擎注入可检出形态（非法电话/超长值/时间倒挂对），
     // 夹具文案注入（validationIssuesFor）已删除，issues 一律来自真实校验器。
-    const issues = await this.validateConfirmedFill(current, outputCopy.pathRef)
+    const issues = await this.validateConfirmedFill(current, outputCopy.pathRef, undefined, true)
     const report = deriveFillReport(
       taskId,
       current.decisions,
@@ -2218,6 +2234,10 @@ export class EasyFillService {
    *    （非内存字节——只有真读回才能捕获"物化丢失/落盘损坏"形态），与
    *    assembleFilledFields 同一白名单清单逐格比对（compareCellValue 语义等价）。
    *
+   * mock 演示链路（mockPlaceholderOutput=true）不进入读回核对：产物为原件
+   * 副本占位，值核对不适用，收敛为单条解释性 warning（审查 B1，见
+   * MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE 注释）。
+   *
    * 读回失败（物理读取失败或字节非 xlsx 解析失败）的裁决：按 FILE_UNREADABLE
    * 语义处理但不上抛——此时写入已成功（real 链路）或产物即占位副本（mock 演示
    * 链路，原件字节副本本就不是写入器产物），如实降级为一条任务级 warning
@@ -2228,7 +2248,8 @@ export class EasyFillService {
   private async validateConfirmedFill(
     current: FillTaskState,
     outputPathRef: string,
-    fields: readonly FilledFieldWrite[] = this.assembleFilledFields(current)
+    fields: readonly FilledFieldWrite[] = this.assembleFilledFields(current),
+    mockPlaceholderOutput = false
   ): Promise<ValidationIssue[]> {
     // 值规则四类：Form Schema 缺失（防御分支，awaiting_confirmation 恒有 Schema）
     // 时仅剩决策自带信息可校验，不虚构字段元数据。
@@ -2236,6 +2257,11 @@ export class EasyFillService {
       fields: current.formSchema?.fields ?? [],
       decisions: current.decisions
     })
+    if (mockPlaceholderOutput) {
+      // mock 演示链路（审查 B1）：产物为原件副本占位，值核对整体不适用——
+      // 单条解释性 warning 如实说明口径，不产出无修复路径的逐字段 error。
+      return [...valueIssues, MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE]
+    }
     let writeIssues: ValidationIssue[]
     try {
       const outputBytes = await readFile(this.store.resolve(outputPathRef))
@@ -2297,10 +2323,9 @@ export class EasyFillService {
     fields: readonly FilledFieldWrite[]
   ): Promise<boolean> {
     try {
-      const existingBook = new ExcelJS.Workbook()
-      await existingBook.xlsx.load(existing as unknown as XlsxLoadInput)
-      const resultBook = new ExcelJS.Workbook()
-      await resultBook.xlsx.load(result as unknown as XlsxLoadInput)
+      // 类型收窄与 load 调用统一走 read-workbook 导出（审查 D1 收敛）
+      const existingBook = await loadWorkbookFromBytes(existing)
+      const resultBook = await loadWorkbookFromBytes(result)
       const cellValueOf = (
         book: ExcelJS.Workbook,
         field: FilledFieldWrite
@@ -2310,11 +2335,8 @@ export class EasyFillService {
         return { found: true, value: sheet.getCell(topLeftAddressOf(field.targetRange)).value }
       }
       return fields.every((field) => {
-        const isKeepEmpty =
-          field.finalValue === null ||
-          field.finalValue === undefined ||
-          field.finalValue.trim() === ''
-        if (isKeepEmpty) {
+        // keep_empty 谓词为 excel-writer 共享导出（审查 D2 收敛）
+        if (isEmptyFinalValue(field.finalValue)) {
           // 未写入面：两本工作簿的该格都应是原件值（工作表缺失视为不可比，按
           // 未物化处理覆盖重写——安全默认）。
           const existingCell = cellValueOf(existingBook, field)

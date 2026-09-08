@@ -32,6 +32,18 @@ const UNREADABLE_MESSAGE = '目标文件无法读取：文件可能已损坏、�
 // 参数类型提取做一次受控收窄，避免 as any 扩散。
 type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
 
+/**
+ * 从字节加载 ExcelJS 工作簿【审查 D1 收敛点】：类型收窄（XlsxLoadInput）与
+ * load 调用的唯一实现——excel-writer / fill-validator / output-preview /
+ * easyfill-service 此前各自复制同一收窄模式（五处），现统一消费本导出，
+ * 单元格语义读回仍走 readWorkbook（本函数只负责"能 load"这一层）。
+ */
+export async function loadWorkbookFromBytes(buffer: Buffer): Promise<ExcelJS.Workbook> {
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.load(buffer as unknown as XlsxLoadInput)
+  return workbook
+}
+
 /** 读回后的单元格：address 为 A1 形态（如 'B3'），value 为统一字符串化结果。 */
 export interface ReadWorkbookCell {
   address: string
@@ -92,10 +104,9 @@ export async function readWorkbook(buffer: Buffer, workbookName: string): Promis
   }
   assertXlsxBuffer(buffer)
 
-  const workbook = new ExcelJS.Workbook()
   let loaded: ExcelJS.Workbook
   try {
-    loaded = await workbook.xlsx.load(buffer as unknown as XlsxLoadInput)
+    loaded = await loadWorkbookFromBytes(buffer)
   } catch {
     // zip 解析失败（损坏/截断等）：统一文件级拒绝，不猜测、不降级
     throw createEasyFillError('FILE_UNREADABLE', UNREADABLE_MESSAGE, false)

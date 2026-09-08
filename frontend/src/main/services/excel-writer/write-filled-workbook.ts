@@ -5,6 +5,7 @@ import {
   decodeA1Address,
   decodeA1Range,
   encodeA1Address,
+  loadWorkbookFromBytes,
   type A1Range
 } from '../form-schema/read-workbook'
 
@@ -91,9 +92,28 @@ interface PreparedWrite {
   field: FilledFieldWrite
 }
 
-// exceljs 的类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node 的 Buffer
-// 泛型不兼容；运行时接口接受任意 Buffer 字节，用参数类型提取做受控收窄（read-workbook 同法）。
-type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
+/**
+ * 空终值谓词【审查 D2 收敛点】：null/undefined/纯空白 = keep_empty（写入器
+ * 跳过不写）。写入器、fill-validator、compare-cell-value、easyfill-service
+ * 此前各自内联同一判定（三处），现统一消费本导出——空值口径单一来源。
+ */
+export function isEmptyFinalValue(
+  value: string | null | undefined
+): value is '' | null | undefined {
+  return value === null || value === undefined || value.trim() === ''
+}
+
+/**
+ * 写入器同源 ISO 日期解析【审查 D2 收敛点】：非法形态返回 null。parseFinalValue
+ * 的 date 分支、fill-validator 的 parseIsoDateOrNull、compare-cell-value 的
+ * dateSemanticallyEquals 此前两份实现（判定式逐字一致），现收敛为这一份。
+ */
+export function parseIsoDateOrNull(value: string): Date | null {
+  const trimmed = value.trim()
+  if (!ISO_DATE_PATTERN.test(trimmed)) return null
+  const parsed = new Date(trimmed)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
 
 // ISO 日期形态已由 build-form-schema 导出（识别与写入同源，见该常量注释），
 // 此处直接复用，不再保留本地副本。
@@ -199,10 +219,10 @@ async function loadWorkbookForWrite(buffer: Buffer): Promise<ExcelJS.Workbook> {
     throw writeFailed(WRITE_LOAD_FAILED_MESSAGE)
   }
 
-  const workbook = new ExcelJS.Workbook()
   let loaded: ExcelJS.Workbook
   try {
-    loaded = await workbook.xlsx.load(buffer as unknown as XlsxLoadInput)
+    // 类型收窄与 load 调用统一走 read-workbook 导出（审查 D1 收敛）
+    loaded = await loadWorkbookFromBytes(buffer)
   } catch {
     // zip 解析失败（损坏、截断）：统一文件级拒绝，不猜测、不降级
     throw writeFailed(WRITE_LOAD_FAILED_MESSAGE)
@@ -332,7 +352,7 @@ export function parseFinalValue(
   dataType: FilledFieldDataType,
   raw: string | null | undefined
 ): FinalValueParseResult {
-  if (raw === null || raw === undefined || raw.trim() === '') {
+  if (isEmptyFinalValue(raw)) {
     return { ok: true, value: null }
   }
 
@@ -353,11 +373,8 @@ export function parseFinalValue(
       return { ok: true, value: normalized === 'true' }
     }
     case 'date': {
-      const trimmed = raw.trim()
-      if (ISO_DATE_PATTERN.test(trimmed)) {
-        const parsed = new Date(trimmed)
-        if (!Number.isNaN(parsed.getTime())) return { ok: true, value: parsed }
-      }
+      const parsed = parseIsoDateOrNull(raw)
+      if (parsed !== null) return { ok: true, value: parsed }
       return { ok: false, kind: 'date' }
     }
     default: {

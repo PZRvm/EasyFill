@@ -578,3 +578,117 @@ class TestFailureRetentionSemantics:
         assert task is not None and task.status == "failed"
         assert set(_rows_by_file_name(session_factory, task_id).values()) == {("deleted", None)}
         assert store.load(task_id) == []
+
+
+class TestReviewHardening:
+    """审查 R1/R2/R3 加固用例（阶段 8 修复轮，2026-09-08）。"""
+
+    def test_r1_conditional_update_never_overwrites_terminal(self, session_factory):
+        """R1：条件 UPDATE 落空返回 False——终态行不被过期源态条件覆盖。"""
+        repo = ProviderTemporaryFileRepository(session_factory)
+        task_id, version = _make_task(session_factory)
+        row = repo.register(
+            remote_task_id=task_id,
+            analysis_version=version,
+            provider_id="mock",
+            provider_file_id="f#abc",
+            content_hash="a" * 64,
+            expires_at=datetime(2026, 9, 8, 12, 0, 0),
+        )
+        assert repo.transition_cleanup_status(
+            row.id, cleanup_status="deleted", allowed_sources=("pending",)
+        )
+        # 模拟并发窗口：读侧看到 pending、写侧行已终态——源态条件 UPDATE 落空
+        assert (
+            repo.transition_cleanup_status(
+                row.id, cleanup_status="failed", allowed_sources=("pending",)
+            )
+            is False
+        )
+        with session_factory() as session:
+            fresh = session.get(
+                __import__(
+                    "src.persistence.models", fromlist=["ProviderTemporaryFile"]
+                ).ProviderTemporaryFile,
+                row.id,
+            )
+            assert fresh.cleanup_status == "deleted", "终态不回退不变量在数据库层闭合"
+
+    def test_r2_duplicate_register_converges_to_reuse(self, session_factory):
+        """R2：同一三元组二次登记按复用语义收敛（不抛 IntegrityError）。"""
+        repo = ProviderTemporaryFileRepository(session_factory)
+        task_id, version = _make_task(session_factory, login_suffix="r2")
+        common = dict(
+            remote_task_id=task_id,
+            analysis_version=version,
+            provider_id="mock",
+            provider_file_id="dup#key",
+            content_hash="b" * 64,
+            expires_at=datetime(2026, 9, 8, 13, 0, 0),
+        )
+        first = repo.register(**common)
+        second = repo.register(**common)
+        assert second.id == first.id, "冲突命中返回首写方行"
+        assert repo.list_by_task(task_id)[0].provider_file_id == "dup#key"
+
+    def test_r3_cleanup_collects_straggler_rows_registered_after_snapshot(
+        self, session_factory, monkeypatch
+    ):
+        """R3 兜底复查：快照后并发达成的登记行在本次清理内一并收口。"""
+        task_id, version = _make_task(session_factory, login_suffix="r3")
+        service = TemporaryFileService(
+            session_factory, file_store=RecordingStore(failures_at=set())
+        )
+        repo = service._repository
+        row_a = repo.register(
+            remote_task_id=task_id,
+            analysis_version=version,
+            provider_id="mock",
+            provider_file_id="a#snap",
+            content_hash="c" * 64,
+            expires_at=datetime(2026, 9, 8, 14, 0, 0),
+        )
+        repo.register(
+            remote_task_id=task_id,
+            analysis_version=version,
+            provider_id="mock",
+            provider_file_id="b#late",
+            content_hash="d" * 64,
+            expires_at=datetime(2026, 9, 8, 14, 0, 0),
+        )
+        # 第一次快照只见 A；第二次（兜底复查）看到 A(已删) + 迟到的 B
+        real_list = repo.list_by_task
+
+        def staged_list(task_id_arg, **kwargs):
+            nonlocal staged_first
+            rows = real_list(task_id_arg, **kwargs)
+            if staged_first:
+                staged_first = False
+                return [row for row in rows if row.id == row_a.id]
+            return rows
+
+        staged_first = True
+        monkeypatch.setattr(service._repository, "list_by_task", staged_list)
+        outcome = service.cleanup_task(task_id)
+        assert outcome.deleted == 2, "迟到行在兜底复查中一并收口 deleted"
+        monkeypatch.undo()
+        statuses = {row.provider_file_id: row.cleanup_status for row in real_list(task_id)}
+        assert statuses["a#snap"] == "deleted"
+        assert statuses["b#late"] == "deleted"
+
+    def test_r3_terminal_task_late_registration_skipped_and_store_cleaned(self, session_factory):
+        """R3 迟到登记门：终态任务的上传登记零行落库且物理暂存被清理。"""
+        task_id, version = _make_task(session_factory, login_suffix="r3b")
+        store = RecordingStore(failures_at=set())
+        service = TemporaryFileService(session_factory, file_store=store)
+        # 任务置 cancelled（终态）：迟到上传按门跳过登记
+        RemoteTaskRepository(session_factory).update_status(task_id, status="cancelled")
+        registered = service.register_task_files(
+            remote_task_id=task_id,
+            analysis_version=version,
+            provider_id="mock",
+            files=[StagedFileEntry(file_name="材料.txt", content_hash="e" * 64)],
+        )
+        assert registered == 0
+        assert service._repository.list_by_task(task_id) == []
+        assert task_id in store.calls, "迟到上传写入的物理暂存一并清理"

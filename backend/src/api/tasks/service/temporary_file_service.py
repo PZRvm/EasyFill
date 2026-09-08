@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.agent.providers.file_lifecycle import (
@@ -56,7 +57,7 @@ from src.persistence.db import (
     create_session_factory,
     with_transaction,
 )
-from src.persistence.models import ProviderTemporaryFile, beijing_now
+from src.persistence.models import ProviderTemporaryFile, RemoteTask, beijing_now
 from src.persistence.repositories import ProviderTemporaryFileRepository
 
 _logger = logging.getLogger(__name__)
@@ -65,6 +66,12 @@ _logger = logging.getLogger(__name__)
 # 与状态机单一来源对齐——pending/failed 可清理，deleted/expired 终态跳过
 NON_TERMINAL_CLEANUP_STATUSES: frozenset[str] = frozenset(
     status for status, targets in CLEANUP_TRANSITIONS.items() if targets
+)
+
+# 迟到登记门的状态集合：这些终态任务的暂存已被清理点收口，此后到达的上传
+# 登记一律跳过（审查 R3——upload 与 cancel 并发交错窗口）
+TERMINAL_TASK_STATUSES_FOR_REGISTER: frozenset[str] = frozenset(
+    {"cancelled", "completed", "failed"}
 )
 
 # 过期扫描的候选状态值域（与 backend-structure §8 冻结口径一致：failed 随
@@ -191,6 +198,22 @@ class TemporaryFileService:
             derive_provider_file_id(entry.file_name, entry.content_hash) for entry in files
         }
         with self._session_factory() as session, with_transaction(session):
+            # 审查 R3 迟到登记门：upload 的 store→register 与任务终态清理并发
+            # 交错时（如上传进行中任务被取消），终态任务不再登记台账行（登记
+            # 即失真——物理暂存已随清理移除），并把本次上传写入的物理暂存
+            # 一并清掉，避免"行 pending 但目录已消失"与孤儿目录两种失真。
+            task_status = session.scalar(
+                select(RemoteTask.status).where(RemoteTask.id == remote_task_id)
+            )
+            if task_status in TERMINAL_TASK_STATUSES_FOR_REGISTER:
+                session.rollback()
+                self._file_store.remove(remote_task_id)
+                _logger.info(
+                    "终态任务（%s）的迟到登记被跳过，物理暂存已清理：task=%s",
+                    task_status,
+                    remote_task_id,
+                )
+                return 0
             existing = self._repository.list_by_task(remote_task_id, session=session)
             for row in existing:
                 # 旧非终态行且不属于本批（含旧 Analysis Version 遗留）：物理
@@ -243,13 +266,28 @@ class TemporaryFileService:
             for row in self._repository.list_by_task(task_id)
             if row.cleanup_status in NON_TERMINAL_CLEANUP_STATUSES
         ]
-        if not rows:
-            # 无台账行（未上传即取消、历史任务等）：物理清理语义仍执行
-            self._file_store.remove(task_id)
-            return CleanupOutcome()
         counts = _MutableOutcome()
         for row in rows:
             self._cleanup_single_row(row, counts)
+        # 审查 R3 兜底复查：快照读取后、任务目录删除前并发达成的登记行
+        # （upload 的 store→register 与本清理交错）在此按同一逐行口径收口
+        # 只处理快照之外的新行；首轮失败行保持 failed 可重试语义（由启动
+        # 扫描重试），不在此即时重试。
+        # （file_store.remove 幂等——迟到行对应的物理文件无论在目录删除前
+        # 还是删除后写入，都一并清理，行状态与物理事实一致）。复查之后落行
+        # 的极窄残余窗口由迟到登记门（register 前置状态校验）与 TTL 扫描兜底。
+        processed_ids = {row.id for row in rows}
+        late_rows = [
+            row
+            for row in self._repository.list_by_task(task_id)
+            if row.cleanup_status in NON_TERMINAL_CLEANUP_STATUSES and row.id not in processed_ids
+        ]
+        for row in late_rows:
+            self._cleanup_single_row(row, counts)
+        if not rows and not late_rows:
+            # 无台账行（未上传即取消、历史任务等）：物理清理语义仍执行
+            self._file_store.remove(task_id)
+            return CleanupOutcome()
         return CleanupOutcome(deleted=counts.deleted, failed=counts.failed, skipped=counts.skipped)
 
     # ---- 启动过期扫描 -------------------------------------------------------
@@ -371,10 +409,11 @@ class TemporaryFileService:
     ) -> str:
         """经状态机流转一行状态；并发/重复清理撞终态按 skipped 收尾不抛错。
 
-        TemporaryFileManager 是状态机唯一入口（方向校验 + 行级独立事务）。
-        TemporaryFileLifecycleError 覆盖两类幂等场景：行已被并发清理流转为
-        终态（如 cancel 与后台收口竞争）、failed 行重试再失败（failed →
-        failed 非法，行保持 failed 即事实）——均按当前状态收尾，不上抛。
+        TemporaryFileManager 是状态机唯一入口（方向校验 + 行级独立事务，
+        落库为源态条件 UPDATE——审查 R1：并发竞争落空返回 False，一并按
+        skipped 收敛）。TemporaryFileLifecycleError 覆盖明确的编排误用
+        （预检即非法的方向）；failed 行重试再失败（failed → failed 非法，
+        行保持 failed 即事实）按当前状态收尾，不上抛。
         """
         try:
             if target == "failed":

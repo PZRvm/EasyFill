@@ -96,7 +96,14 @@ class TemporaryFileManager:
         *,
         cleanup_error_code: str | None = None,
     ) -> bool:
-        """带方向校验的状态流转；记录不存在返回 False，非法方向抛 ValueError。"""
+        """带方向校验的状态流转；记录不存在或并发竞争落空返回 False。
+
+        审查 R1 加固：方向预检只拦截明确的编排误用（非法方向抛
+        TemporaryFileLifecycleError）；真正落库走条件 UPDATE（允许源态作
+        WHERE 条件，与预检读到的源态一致）——预检与写入之间行被并发流转
+        时 UPDATE 落空返回 False（按 skipped 收敛），不会覆盖并发方已写入
+        的终态，"deleted/expired 不回退"不变量在数据库层闭合。
+        """
         with self._session_factory() as session:
             record = session.get(ProviderTemporaryFile, record_id)
             if record is None:
@@ -107,9 +114,14 @@ class TemporaryFileManager:
                     f"非法清理状态流转 {record.cleanup_status!r} -> {target!r}，"
                     f"允许目标：{sorted(allowed)}"
                 )
-        # 方向校验通过后经仓储落库（值域校验在仓储内完成）
+            sources = frozenset({record.cleanup_status})
+        # 方向校验通过后经仓储条件 UPDATE 落库（源态条件 = 预检读到的当前态，
+        # 并发竞争落空返回 False）
         return self._repository.transition_cleanup_status(
-            record_id, cleanup_status=target, cleanup_error_code=cleanup_error_code
+            record_id,
+            cleanup_status=target,
+            cleanup_error_code=cleanup_error_code,
+            allowed_sources=sources,
         )
 
     def mark_deleted(self, record_id: str) -> bool:

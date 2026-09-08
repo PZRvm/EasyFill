@@ -1,10 +1,13 @@
-import ExcelJS from 'exceljs'
 import type { FieldDecision } from '@shared/contracts/task'
 import type { ValidationIssue } from '@shared/contracts/report'
-import { ISO_DATE_PATTERN, type FormSchema } from '../form-schema/build-form-schema'
+import type { FormSchema } from '../form-schema/build-form-schema'
+import { countGraphemes } from '../../utils/grapheme'
+import { loadWorkbookFromBytes } from '../form-schema/read-workbook'
 import { compareCellValue } from '../excel-writer/compare-cell-value'
 import {
+  isEmptyFinalValue,
   parseFinalValue,
+  parseIsoDateOrNull,
   topLeftAddressOf,
   type FilledFieldWrite
 } from '../excel-writer/write-filled-workbook'
@@ -55,10 +58,8 @@ export interface ValidateWriteConsistencyInput {
   fields: FilledFieldWrite[]
 }
 
-/** 终值是否为空（null/undefined/纯空白 = keep_empty 语义，与写入器空值口径一致）。 */
-function isEmptyValue(value: string | null | undefined): boolean {
-  return value === null || value === undefined || value.trim() === ''
-}
+// 空值谓词与 ISO 日期解析已下沉 excel-writer 共享导出（审查 D2 收敛），
+// 模块内直接消费 isEmptyFinalValue / parseIsoDateOrNull。
 
 /** message 中的位置后缀（formField 缺失时不虚构位置）。 */
 function positionSuffix(field: FormField | undefined): string {
@@ -67,7 +68,9 @@ function positionSuffix(field: FormField | undefined): string {
 
 /** 终值长度按 Unicode 码点计数（"N 字/N 位"语义按字符计，代理对不重复计 2）。 */
 function charLengthOf(value: string): number {
-  return Array.from(value).length
+  // grapheme（用户感知字符）口径【审查 B2 残余收敛】：与版本摘要截断共用
+  // 同一工具——ZWJ 组合序列按一个视觉字符计，"长度"对用户直觉一致。
+  return countGraphemes(value)
 }
 
 /**
@@ -88,7 +91,7 @@ export function validateFill(input: ValidateFillInput): ValidationIssue[] {
     const label = decision.label
     const position = positionSuffix(field)
     const finalValue = decision.finalValue
-    const empty = isEmptyValue(finalValue)
+    const empty = isEmptyFinalValue(finalValue)
 
     // ① required：必填且最终值为空（必填性以 Form Schema 为准，缺失时用决策自带值）
     const required = field?.required ?? decision.required
@@ -156,7 +159,7 @@ export function validateFill(input: ValidateFillInput): ValidationIssue[] {
     const startValue = decisionById.get(pair.start.id)?.finalValue
     const endValue = decisionById.get(pair.end.id)?.finalValue
     // 任一侧为空或不可按 ISO 解析（后者已由 format 规则如实报告）则不比较，不重复报
-    if (isEmptyValue(startValue) || isEmptyValue(endValue)) continue
+    if (isEmptyFinalValue(startValue) || isEmptyFinalValue(endValue)) continue
     const startDate = parseIsoDateOrNull(startValue!)
     const endDate = parseIsoDateOrNull(endValue!)
     if (startDate === null || endDate === null) continue
@@ -187,18 +190,6 @@ function expectationTextOf(kind: 'number' | 'boolean' | 'date' | 'unsupported'):
   }
 }
 
-/** 按写入器同源 ISO 形态解析日期；非法形态返回 null（调用方决定跳过或另行报告）。 */
-function parseIsoDateOrNull(value: string): Date | null {
-  const trimmed = value.trim()
-  if (!ISO_DATE_PATTERN.test(trimmed)) return null
-  const parsed = new Date(trimmed)
-  return Number.isNaN(parsed.getTime()) ? null : parsed
-}
-
-// exceljs 的类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node 的 Buffer
-// 泛型不兼容；运行时 load 接受任意 Buffer 字节，用参数类型提取做受控收窄（既有同法）。
-type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
-
 /**
  * 写入一致性校验（write_consistency，error）：
  * 读回输出产物字节，对白名单每个字段的目标左上格取实际值，与审核终值按
@@ -212,13 +203,12 @@ type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
 export async function validateWriteConsistency(
   input: ValidateWriteConsistencyInput
 ): Promise<ValidationIssue[]> {
-  const workbook = new ExcelJS.Workbook()
-  await workbook.xlsx.load(input.outputBuffer as unknown as XlsxLoadInput)
+  const workbook = await loadWorkbookFromBytes(input.outputBuffer)
 
   const issues: ValidationIssue[] = []
   for (const field of input.fields) {
     // keep_empty：未写入即无核对面（与 compareCellValue 的空值语义一致，显式跳过）
-    if (isEmptyValue(field.finalValue)) continue
+    if (isEmptyFinalValue(field.finalValue)) continue
 
     const label = field.label?.trim() || field.fieldId?.trim() || '未命名字段'
     const sheet = workbook.getWorksheet(field.sheet)

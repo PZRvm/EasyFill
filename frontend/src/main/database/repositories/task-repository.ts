@@ -1,3 +1,4 @@
+import { countGraphemes, takeGraphemes } from '../../utils/grapheme'
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type {
@@ -506,11 +507,11 @@ export const VERSION_PROMPT_SNIPPET_LENGTH = 40
  */
 function toPromptSnippet(prompt: string): string {
   const collapsed = prompt.replace(/\s+/g, ' ').trim()
-  // 码点口径截断（与 fill-validator 的 length 规则同源计数）：避免 UTF-16 slice
-  // 切开代理对（emoji/扩展汉字）在版本摘要里产出乱码。
-  const chars = Array.from(collapsed)
-  if (chars.length <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
-  return `${chars.slice(0, VERSION_PROMPT_SNIPPET_LENGTH).join('')}…`
+  // grapheme（用户感知字符）口径截断【审查 B2 残余收敛】：与 fill-validator
+  // 的 length 规则共用 countGraphemes/takeGraphemes——代理对与 ZWJ 组合序列
+  // 都不会在摘要尾部切开产出乱码。
+  if (countGraphemes(collapsed) <= VERSION_PROMPT_SNIPPET_LENGTH) return collapsed
+  return `${takeGraphemes(collapsed, VERSION_PROMPT_SNIPPET_LENGTH)}…`
 }
 
 /**

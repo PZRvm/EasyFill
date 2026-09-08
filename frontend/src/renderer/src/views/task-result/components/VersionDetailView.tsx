@@ -248,7 +248,17 @@ export function VersionDetailView({
 
       {isFormFill ? (
         <>
-          <ResultMetrics report={detail.report} />
+          {/* 审查 B4：决策被重跑清除的版本（有产物但零决策）不渲染统计区——
+              空决策会算出"完成度 100%"的误导口径；提示文案替代。 */}
+          {detail.decisions.length > 0 ? (
+            <ResultMetrics report={detail.report} />
+          ) : (
+            <p className="version-detail__empty" role="status">
+              {detail.artifacts.length > 0
+                ? `该版本曾有写入产物，但字段决策记录已随重新执行清除——仅产物清单与提示词快照可查（v${version}）。`
+                : `该版本没有字段决策记录（未进入分析产出）。`}
+            </p>
+          )}
           <section className="version-detail__block" aria-labelledby="version-fields-title">
             <header className="version-detail__block-header">
               <h3 id="version-fields-title" className="version-detail__block-title">
@@ -256,7 +266,11 @@ export function VersionDetailView({
               </h3>
             </header>
             {detail.decisions.length === 0 ? (
-              <p className="version-detail__empty">该版本没有字段决策记录。</p>
+              <p className="version-detail__empty">
+                {detail.artifacts.length > 0
+                  ? '字段决策记录已随重新执行清除。'
+                  : '该版本没有字段决策记录。'}
+              </p>
             ) : (
               <div className="version-detail__table-wrap">
                 <table className="version-detail__table" aria-label="历史版本字段明细">

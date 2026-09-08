@@ -2,7 +2,12 @@ import ExcelJS from 'exceljs'
 import { createEasyFillError } from '@shared/errors'
 // 只读复用 form-schema 的既有导出（计划 §4：复用 read-workbook，零改动）：
 // zip 魔数校验与 A1 地址/区域编解码与目标表读取同一套口径，避免两份实现漂移。
-import { assertXlsxBuffer, decodeA1Range, encodeA1Address } from '../form-schema/read-workbook'
+import {
+  assertXlsxBuffer,
+  decodeA1Range,
+  encodeA1Address,
+  loadWorkbookFromBytes
+} from '../form-schema/read-workbook'
 
 // 输出产物预览矩阵模块【阶段 8 步骤 5】
 //
@@ -45,11 +50,6 @@ export interface OutputMatrix {
 /** 文件级固定文案：不随底层异常内容变化（脱敏，不泄露内部细节、不猜测原因）。 */
 const UNREADABLE_MESSAGE = '输出文件无法读取：文件可能已损坏、已加密或不是有效的 xlsx 工作簿'
 
-// exceljs 类型声明自带模块内 Buffer 接口（extends ArrayBuffer），与 Node Buffer
-// 泛型不兼容；运行时 load 接受任意 Buffer 字节，用参数类型提取做受控收窄
-//（read-workbook / write-filled-workbook 同法）。
-type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
-
 /**
  * 读取输出产物的预览矩阵：取第一个工作表（表单类输出主数据在首表，与识别链路
  * 一致），按 200×40 上限截断。任何解析失败统一 FILE_UNREADABLE（不可重试），
@@ -58,10 +58,10 @@ type XlsxLoadInput = Parameters<ExcelJS.Xlsx['load']>[0]
 export async function readOutputMatrix(buffer: Buffer): Promise<OutputMatrix> {
   assertXlsxBuffer(buffer)
 
-  const workbook = new ExcelJS.Workbook()
   let loaded: ExcelJS.Workbook
   try {
-    loaded = await workbook.xlsx.load(buffer as unknown as XlsxLoadInput)
+    // 类型收窄与 load 调用统一走 read-workbook 导出（审查 D1 收敛）
+    loaded = await loadWorkbookFromBytes(buffer)
   } catch {
     throw createEasyFillError('FILE_UNREADABLE', UNREADABLE_MESSAGE, false)
   }

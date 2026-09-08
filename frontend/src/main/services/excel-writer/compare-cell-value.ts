@@ -1,5 +1,9 @@
-import { ISO_DATE_PATTERN } from '../form-schema/build-form-schema'
-import { parseFinalValue, type FilledFieldDataType } from './write-filled-workbook'
+import {
+  isEmptyFinalValue,
+  parseFinalValue,
+  parseIsoDateOrNull,
+  type FilledFieldDataType
+} from './write-filled-workbook'
 
 // 值语义等价判定公共纯函数【阶段 8 步骤 2】
 //
@@ -39,8 +43,9 @@ export function compareCellValue(
   expected: string | null | undefined,
   actual: unknown
 ): boolean {
-  // keep_empty：未写入即无核对面，恒等价（语义见模块注释）
-  if (expected === null || expected === undefined || expected.trim() === '') {
+  // keep_empty：未写入即无核对面，恒等价（语义见模块注释；谓词为写入器
+  // 共享导出，审查 D2 收敛）
+  if (isEmptyFinalValue(expected)) {
     return true
   }
 
@@ -85,11 +90,10 @@ function booleanSemanticallyEquals(expected: boolean, actual: unknown): boolean 
 function dateSemanticallyEquals(expected: Date, actual: unknown): boolean {
   if (actual instanceof Date) return actual.getTime() === expected.getTime()
   if (typeof actual === 'string') {
-    const trimmed = actual.trim()
-    // 仅接受与写入器同源的 ISO 形态解析（'2026/9/1' 等方言形态不做猜测性解析）
-    if (!ISO_DATE_PATTERN.test(trimmed)) return false
-    const parsedActual = new Date(trimmed)
-    return !Number.isNaN(parsedActual.getTime()) && parsedActual.getTime() === expected.getTime()
+    // 仅接受与写入器同源的 ISO 形态解析（'2026/9/1' 等方言形态不做猜测性解析；
+    // 解析收敛为 write-filled-workbook 导出，审查 D2）
+    const parsedActual = parseIsoDateOrNull(actual)
+    return parsedActual !== null && parsedActual.getTime() === expected.getTime()
   }
   return false
 }

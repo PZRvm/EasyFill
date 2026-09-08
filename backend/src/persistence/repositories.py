@@ -18,12 +18,13 @@
 - `provider_activation_audit` 只追加：仓储不提供更新/删除方法。
 """
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.persistence.db import with_transaction
@@ -36,6 +37,7 @@ from src.persistence.models import (
     UserAccount,
     WorkflowCheckpoint,
     beijing_now,
+    new_uuid,
 )
 
 # provider_temporary_file 清理状态值域（与模型列注释一致）
@@ -421,25 +423,42 @@ class ProviderTemporaryFileRepository(_Repository):
         is_target: bool = False,
         session: Session | None = None,
     ) -> ProviderTemporaryFile:
-        """登记一个 Provider 临时对象。
+        """登记一个 Provider 临时对象（并发安全：撞唯一约束按复用语义收敛）。
 
-        （任务、分析版本、provider_file_id）三元组唯一，同一对象重复
-        登记由唯一约束拒绝（IntegrityError）。
+        （任务、分析版本、provider_file_id）三元组唯一。并发重传下两个事务
+        同时 INSERT 同一三元组时，MySQL ``ON DUPLICATE KEY UPDATE`` 自赋值
+        空转保证后者不抛 IntegrityError（审查 R2：复用判定与 INSERT 的
+        TOCTOU 窗口），落库后回读三元组行——命中冲突时返回首写方行。
+        服务端引擎自 2026-09-04 起锁定 MySQL，方言写法不引入可移植性负担。
         """
-        record = ProviderTemporaryFile(
-            remote_task_id=remote_task_id,
-            analysis_version=analysis_version,
-            provider_id=provider_id,
-            provider_file_id=provider_file_id,
-            source_id=source_id,
-            is_target=is_target,
-            content_hash=content_hash,
-            expires_at=expires_at,
-        )
+        record_id = new_uuid()
         with self._session_scope(session, write=True) as active_session:
-            active_session.add(record)
-            active_session.flush()
-        return record
+            insert_stmt = (
+                mysql_insert(ProviderTemporaryFile)
+                .values(
+                    id=record_id,
+                    remote_task_id=remote_task_id,
+                    analysis_version=analysis_version,
+                    provider_id=provider_id,
+                    provider_file_id=provider_file_id,
+                    source_id=source_id,
+                    is_target=is_target,
+                    content_hash=content_hash,
+                    expires_at=expires_at,
+                )
+                # 自赋值空转：冲突时保留首写方行内容，仅保证行存在
+                .on_duplicate_key_update(provider_file_id=provider_file_id)
+            )
+            active_session.execute(insert_stmt)
+            persisted = active_session.scalar(
+                select(ProviderTemporaryFile).where(
+                    ProviderTemporaryFile.remote_task_id == remote_task_id,
+                    ProviderTemporaryFile.analysis_version == analysis_version,
+                    ProviderTemporaryFile.provider_file_id == provider_file_id,
+                )
+            )
+        assert persisted is not None, "ON DUPLICATE KEY INSERT 后回读必命中"
+        return persisted
 
     def list_by_task(
         self, remote_task_id: str, *, session: Session | None = None
@@ -485,11 +504,16 @@ class ProviderTemporaryFileRepository(_Repository):
         *,
         cleanup_status: str,
         cleanup_error_code: str | None = None,
+        allowed_sources: Collection[str] | None = None,
         session: Session | None = None,
     ) -> bool:
         """清理状态流转（pending -> deleted/expired/failed）。
 
-        方向校验（如 deleted 不可回退）由阶段 4 Registry 状态机负责，本阶段仅校验值域。
+        审查 R1 加固：``allowed_sources`` 非空时方向校验与写入收敛为同一条
+        条件 UPDATE（``WHERE cleanup_status IN (:sources)``）——读后写前的
+        并发流转使 UPDATE 落空（0 行命中）时返回 False（按 skipped 收敛，
+        绝不覆盖他人结果，"终态不回退"不变量在数据库层闭合）。缺省 None
+        保持无条件写入（调用方自行保证方向，兼容既有直连调用）。
 
         状态值域外抛 ValueError（调用方事务将整体回滚）；登记不存在
         返回 False；清理失败场景可附带脱敏错误码。
@@ -497,12 +521,17 @@ class ProviderTemporaryFileRepository(_Repository):
         if cleanup_status not in CLEANUP_STATUSES:
             raise ValueError(f"非法清理状态 {cleanup_status!r}，允许值：{sorted(CLEANUP_STATUSES)}")
         with self._session_scope(session, write=True) as active_session:
-            record = active_session.get(ProviderTemporaryFile, record_id)
-            if record is None:
-                return False
-            record.cleanup_status = cleanup_status
-            record.cleanup_error_code = cleanup_error_code
-        return True
+            statement = (
+                update(ProviderTemporaryFile)
+                .where(ProviderTemporaryFile.id == record_id)
+                .values(cleanup_status=cleanup_status, cleanup_error_code=cleanup_error_code)
+            )
+            if allowed_sources is not None:
+                statement = statement.where(
+                    ProviderTemporaryFile.cleanup_status.in_(tuple(allowed_sources))
+                )
+            result = active_session.execute(statement)
+            return bool(result.rowcount)
 
 
 class ProviderConfigRepository(_Repository):
