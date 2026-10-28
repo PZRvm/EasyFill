@@ -217,7 +217,7 @@ describe('阶段 1.5 资料库列表页', () => {
       )
     ).toBeInTheDocument()
     // 上传入口如实标注副本边界。
-    expect(screen.getByText('上传保存副本 · 不读取文件内容')).toBeInTheDocument()
+    expect(screen.getByText('本地保存副本 · 不解析材料内容')).toBeInTheDocument()
   })
 
   it('首次读取期间展示加载态骨架屏', () => {
@@ -358,7 +358,7 @@ describe('阶段 1.5 资料库列表页', () => {
     renderLibraryView()
 
     expect(await screen.findByText('资料库还是空的')).toBeInTheDocument()
-    expect(screen.getByText(/当前为演示环境，上传不会读取真实文件/)).toBeInTheDocument()
+    expect(screen.getByText(/用于任务时，所选材料会上传至服务器处理/)).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '上传第一份资料' }))
     expect(apiMocks.addFiles).toHaveBeenCalledTimes(1)

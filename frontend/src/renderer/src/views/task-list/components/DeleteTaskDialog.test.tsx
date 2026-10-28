@@ -7,8 +7,7 @@ import type { CleanupSummary, FillTaskState } from '@shared/contracts/task'
 import { StyleProvider } from '../../../app/providers/StyleProvider'
 import { DeleteTaskDialog } from './DeleteTaskDialog'
 
-// 删除确认对话框组件级用例【阶段 8 步骤 7】：清理范围三态渲染（real 有行 /
-// real 降级 null / mock 说明）、本地计数正确、读取中与读取失败态、取消/确认回调。
+// 删除确认对话框覆盖真实摘要、服务端不可达、本地计数、读取失败和取消/确认回调。
 // 页面级全链路（卡片入口 → 摘要拉取 → 删除动作）由 index.test.tsx 覆盖。
 
 function createTask(): FillTaskState {
@@ -38,7 +37,6 @@ function renderDialog(
   overrides: {
     summary?: CleanupSummary | null
     summaryFailed?: boolean
-    backendConnection?: 'mock' | 'real'
     deleting?: boolean
     onConfirm?: () => void
   } = {}
@@ -47,7 +45,6 @@ function renderDialog(
     <StyleProvider>
       <DeleteTaskDialog
         task={createTask()}
-        backendConnection={overrides.backendConnection ?? 'real'}
         summary={overrides.summary ?? null}
         summaryFailed={overrides.summaryFailed ?? false}
         deleting={overrides.deleting ?? false}
@@ -98,7 +95,6 @@ describe('DeleteTaskDialog 清理范围三态', () => {
 
   it('real 有行：本地计数正确，远端文件名列出目标表/来源角色与四态徽标', () => {
     renderDialog({
-      backendConnection: 'real',
       summary: {
         localFileCount: 5,
         localArtifactCount: 4,
@@ -152,7 +148,6 @@ describe('DeleteTaskDialog 清理范围三态', () => {
 
   it('real 有行但远端零登记：如实展示“没有登记中的临时文件”', () => {
     renderDialog({
-      backendConnection: 'real',
       summary: { localFileCount: 1, localArtifactCount: 0, remoteFiles: [] }
     })
 
@@ -160,27 +155,15 @@ describe('DeleteTaskDialog 清理范围三态', () => {
     expect(within(dialog).getByText('服务端当前没有登记中的临时文件。')).toBeInTheDocument()
   })
 
-  it('real 降级（remoteFiles=null）：展示无法获取说明，不出现 mock 文案', () => {
+  it('服务端不可达时不显示已清理', () => {
     renderDialog({
-      backendConnection: 'real',
       summary: { localFileCount: 2, localArtifactCount: 1, remoteFiles: null }
     })
 
     const dialog = screen.getByRole('dialog', { name: '删除任务' })
     expect(within(dialog).getByText('本地副本 2 个文件，产物 1 个。')).toBeInTheDocument()
     expect(within(dialog).getByText('无法获取服务端清理状态。')).toBeInTheDocument()
-    expect(within(dialog).queryByText('Mock 模式不产生服务端临时文件。')).not.toBeInTheDocument()
-  })
-
-  it('mock 说明（remoteFiles=null）：固定文案，不出现降级语义', () => {
-    renderDialog({
-      backendConnection: 'mock',
-      summary: { localFileCount: 2, localArtifactCount: 1, remoteFiles: null }
-    })
-
-    const dialog = screen.getByRole('dialog', { name: '删除任务' })
-    expect(within(dialog).getByText('Mock 模式不产生服务端临时文件。')).toBeInTheDocument()
-    expect(within(dialog).queryByText('无法获取服务端清理状态。')).not.toBeInTheDocument()
+    expect(within(dialog).queryByText('已清理')).not.toBeInTheDocument()
   })
 
   it('取消与确认各自触发回调；删除中两个按钮都不可再次触发', async () => {
@@ -191,7 +174,6 @@ describe('DeleteTaskDialog 清理范围三态', () => {
       <StyleProvider>
         <DeleteTaskDialog
           task={createTask()}
-          backendConnection="mock"
           summary={{ localFileCount: 1, localArtifactCount: 0, remoteFiles: null }}
           summaryFailed={false}
           deleting
@@ -214,7 +196,6 @@ describe('DeleteTaskDialog 清理范围三态', () => {
       <StyleProvider>
         <DeleteTaskDialog
           task={createTask()}
-          backendConnection="mock"
           summary={{ localFileCount: 1, localArtifactCount: 0, remoteFiles: null }}
           summaryFailed={false}
           deleting={false}
@@ -236,7 +217,6 @@ describe('DeleteTaskDialog 清理范围三态', () => {
       <StyleProvider>
         <DeleteTaskDialog
           task={null}
-          backendConnection="mock"
           summary={null}
           summaryFailed={false}
           deleting={false}

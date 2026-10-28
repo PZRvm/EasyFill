@@ -48,7 +48,6 @@ describe('类型化 Preload API', () => {
     // 更新输入只携带可编辑设置（阶段 5 步骤 9 增连接模式；localDataPath 由 Main 派生只读）。
     const settingsUpdateInput = {
       flaskBaseUrl: 'http://127.0.0.1:5000',
-      backendConnection: 'mock' as const,
       autoCheckUpdates: true
     }
 

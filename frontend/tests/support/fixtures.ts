@@ -3,20 +3,7 @@ import type { ProviderDescriptor } from '@shared/contracts/provider'
 import type { AppSettings } from '@shared/contracts/settings'
 import type { TaskArtifact } from '@shared/contracts/task'
 
-// 跨进程共享的 Mock 夹具（阶段 2 步骤 6 瘦身后）。
-//
-// 保留范围与消费方：
-// - MOCK_TIME / mockSession：EasyFillService 的鉴权域仍是内存 Mock（真实化在阶段 4）；
-// - mockSettings：settings 域内存态（真实化在步骤 9）；
-// - mockProvider：Provider 描述与 task-file-store 的 MIME 白名单口径来源（注释互引）；
-// - MOCK_GENERATION_PROMPT / mockMarkdownArtifact【阶段 4 追加】：生成任务的
-//   演示提示词与 markdown 产物行夹具，供服务层（步骤 5）与结果页（步骤 8）
-//   消费；产物正文本身由 analysis-mock-engine.buildGenerationMarkdown 确定性生成。
-//
-// 已退役：预置任务（mockTasks）、资料库条目（随 LibraryService 迁至
-// services/library-service.ts）、目标/来源文件与分析决策夹具（随分析引擎迁至
-// services/analysis-mock-engine.ts）。新装用户从空任务列表开始。
-
+// 单元与组件测试共享的合成数据，仅测试代码可以导入本目录。
 // 固定时间保证会话夹具、测试与演示完全可重复。
 export const MOCK_TIME = '2026-08-17T00:00:00.000Z'
 
@@ -38,8 +25,7 @@ export const mockSession: Session = {
 
 export const mockSettings: AppSettings = {
   flaskBaseUrl: 'http://127.0.0.1:5000',
-  // 阶段 5 步骤 9：连接模式默认 mock（真实连接经设置页显式切换 'real'）。
-  backendConnection: 'mock',
+  // 模式契约已退役：正式配置只剩服务器地址与自动更新（localDataPath 为 Main 派生只读输出）。
   localDataPath: '/mock/EasyFill',
   autoCheckUpdates: true
 }

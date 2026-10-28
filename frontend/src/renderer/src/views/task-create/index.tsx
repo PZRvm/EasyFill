@@ -133,7 +133,7 @@ const Wrapper = styled.div`
     font-size: ${({ theme }) => theme.typography.sizeSm};
   }
 
-  /* 工作台桌脚：Mock 边界说明退到桌面最底部，caption 级弱化常驻。 */
+  /* 工作台桌脚：材料上传边界说明与主操作确认保持一致。 */
   .task-create__desk-foot {
     display: flex;
     align-items: center;
@@ -1313,10 +1313,10 @@ export function TaskCreateView(): React.JSX.Element {
           </aside>
         </div>
 
-        {/* Mock 边界脚注：常驻但退后（caption 级），不再占据页头黄金位置。 */}
+        {/* 任务开始前明确上传边界，避免把本地文件副本误读为仅在本机处理。 */}
         <footer className="task-create__desk-foot">
           <CircleHelp size={14} strokeWidth={2} aria-hidden="true" />
-          阶段 1 Mock 使用确定性演示元数据验证流程，不代表已经读取或上传真实文件内容。
+          开始任务后，所选材料会上传至服务器，并由配置的 AI 服务处理；原始文件保持不变。
         </footer>
       </main>
 

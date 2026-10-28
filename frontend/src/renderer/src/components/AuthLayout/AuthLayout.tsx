@@ -156,7 +156,7 @@ export function AuthLayout({
           <p className="auth-layout__statement">让每一个填写结果，都能回到可信来源。</p>
         </div>
         <p className="auth-layout__story-note">
-          原始资料保存在本机；分析时目标表与全部已选来源材料完整发送给当前 Provider。
+          原始文件保持不变；任务材料会上传至服务器，并发送给配置的 AI 服务处理。
         </p>
       </aside>
       <main className="auth-layout__workspace">

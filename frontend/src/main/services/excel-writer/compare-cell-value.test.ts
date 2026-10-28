@@ -154,7 +154,7 @@ describe('compareCellValue：模块纯度', () => {
       .join('\n')
     expect(importLines).not.toMatch(/electron/i)
     expect(importLines).not.toMatch(/\bipc\b/i)
-    expect(importLines).not.toMatch(/easyfill-service|analysis-mock-engine|apis\//)
+    expect(importLines).not.toMatch(/easyfill-service|task-state|apis\//)
     expect(importLines).not.toMatch(/node:fs|\bfs\b/)
   })
 })

@@ -503,3 +503,16 @@ window.easyfill = {
 - [Electron Security](https://www.electronjs.org/docs/latest/tutorial/security)
 - [Electron Process Model](https://www.electronjs.org/docs/latest/tutorial/process-model)
 - [styled-components Documentation](https://styled-components.com/docs)
+
+## 当前运行契约（2026-10-28：单一真实后端）
+
+本节覆盖下文历史阶段的 Mock/real 双模式约定。生产客户端仅连接 `flaskBaseUrl`，不再提供模式类型、设置字段或模拟执行开关；测试替身只属于测试依赖。
+
+- Main 的 `client-settings.ts` 管理正式默认值和优先级：显式 `EASYFILL_FLASK_BASE_URL` > app_meta 已校验公开配置 > `http://127.0.0.1:5000`；公开配置仅含 URL 和自动更新设置。URL 校验（完整 HTTP(S)、拒绝内嵌凭据、长度上限 2048）由 `shared/contracts/settings.ts` 导出的 schema 与常量统一，Renderer 预检和 Main 解析同源。
+- `task-state.ts` 承载步骤、Hash、审核状态及草稿派生等纯计算，真实绑定必须显式传入，不能从演示夹具补造。新草稿先获得真实 Descriptor，再在一个本地事务创建任务和初始版本；执行绑定取自服务器。历史模型不改写。
+- AppSettings / 更新 DTO 删除 `backendConnection`；旧模式变量不再读取。保持现有 IPC 白名单和运行时校验，不新增匿名设置读写权限。
+- 切换 URL 时先隔离旧任务流、清除旧 Token 与会话，再启用新地址；旧 Token 不发往新服务器。仅复制、编辑未保存文本或修改自动更新不登出。
+- 设置页保留可编辑和粘贴的服务器地址，经 `system.copyText` 复制当前可见值，独立展示复制反馈；移除运行模式与“直接分析能力”网格，底层能力 DTO 和业务安全规则保留。
+- Provider、模型和健康状态以服务器脱敏响应为准；设置、Provider、诊断独立加载，后端不可达不隐藏已登录用户的地址配置。
+- 重新执行受服务端版本语义约束：createTask 以（clientTaskId、fileSetHash、promptHash）幂等，输入未变化时命中既有远端任务且版本不变——completed/failed/cancelled/analyzed 等无法原地续跑的状态会在 prepare 早期被 `TASK_RERUN_INPUT_UNCHANGED` 拦截并就地提示修改输入（任务保持 draft），改文件或提示词后才创建新版本重跑。
+- 后端测试 Provider、Vitest 替身、隔离 MySQL 的真实 HTTP E2E 仍可使用；它们不是客户端运行模式。

@@ -1,40 +1,34 @@
-import {
-  _electron as electron,
-  expect,
-  test,
-  type ElectronApplication,
-  type Page
-} from '@playwright/test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { launchElectronApp, type LaunchResult } from './helpers/electron-app'
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// E2E 夹具为占位字节 + 正确扩展名：阶段 2 的文件链路只复制与计算 Hash，不读取内容。
+import {
+  FLASK_TEST_BASE_URL,
+  startFlaskBackend,
+  type FlaskTestBackend
+} from './helpers/flask-backend'
+let backend: FlaskTestBackend | null = null
+
+test.beforeAll(async () => {
+  backend = await startFlaskBackend()
+  await backend.registerAccount('demo@easyfill.local', 'password123')
+})
+test.beforeEach(async () => {
+  await backend?.setFaults({})
+})
+test.afterAll(async () => {
+  await backend?.stop()
+  backend = null
+})
+
+// E2E 使用有效合成 TXT / DOCX / PDF / XLSX，经真实 Flask 工作流适配。
 const fixturesDir = join(__dirname, 'fixtures')
 const fixture = (name: string): string => join(fixturesDir, name)
 
-interface LaunchResult {
-  app: ElectronApplication
-  page: Page
-  dataDir: string
-}
-
-// 真实持久化时代数据跨启动保留：每次运行（可复用目录的用例除外）使用独立 userData。
-async function launchApp(
-  options: { scenario?: string; dataDir?: string } = {}
-): Promise<LaunchResult> {
-  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'easyfill-e2e-'))
-  const app = await electron.launch({
-    args: ['.'],
-    env: {
-      ...process.env,
-      EASYFILL_MOCK_SCENARIO: options.scenario ?? 'success',
-      EASYFILL_DATA_DIR: dataDir
-    }
-  })
-  const page = await app.firstWindow()
-  await page.waitForLoadState('domcontentloaded')
-  return { app, page, dataDir }
+async function launchApp(options: { dataDir?: string } = {}): Promise<LaunchResult> {
+  return launchElectronApp(FLASK_TEST_BASE_URL, options.dataDir)
 }
 
 /**
@@ -62,6 +56,8 @@ async function stubDialogs(
 
 // 登录页账号已预置演示账号，键盘路径验证焦点顺序与 Enter 提交。
 async function loginWithKeyboard(page: Page): Promise<void> {
+  await page.getByRole('textbox', { name: '账号' }).fill('demo@easyfill.local')
+  await page.getByLabel('密码').fill('password123')
   await page.getByRole('textbox', { name: '账号' }).focus()
   await page.keyboard.press('Tab')
   await expect(page.getByLabel('密码')).toBeFocused()
@@ -69,6 +65,48 @@ async function loginWithKeyboard(page: Page): Promise<void> {
   await expect(page.getByRole('button', { name: '登录并查看任务' })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(page.getByRole('button', { name: '新建填表任务' })).toBeVisible()
+}
+
+/** 逐张处理当前真实 Form Schema 的风险卡：冲突选首个候选、缺失填值、推断接受。 */
+async function resolveRiskFields(page: Page): Promise<void> {
+  // 已处理的风险卡保留渲染（仅追加 resolved 类不再计入未决），按类过滤逐张处理，
+  // 不依赖具体字段 ID 或固定卡序；真实测试 Provider 的字段组合可能随夹具演进。
+  const unresolved = page.locator('article:not(.task-resolve__card--resolved)')
+  for (let round = 0; round < 12; round += 1) {
+    if ((await unresolved.count()) === 0) return
+    const card = unresolved.first()
+    const radio = card.locator('input[type="radio"]:enabled').first()
+    if (await radio.count()) {
+      // 冲突候选：select_candidate 经异步决策保存翻转卡片，普通 click 触发 onChange
+      // 即可（check() 会等待受控 radio 状态回填，真实往返下误报未变更）。
+      await radio.click()
+    } else if (await card.getByRole('button', { name: '保存内容' }).count()) {
+      // 缺失卡：正文输入框须排除同卡候选 radio（旧 input,textarea 首个会命中 radio）。
+      await card.locator('input:not([type="radio"]), textarea').first().fill('测试学院')
+      await card.getByRole('button', { name: '保存内容' }).click()
+    } else {
+      const accept = card.getByRole('button', { name: '接受推断' })
+      if ((await accept.count()) === 0) throw new Error('风险卡没有可操作控件')
+      await accept.click()
+    }
+    // 决策保存为真实 IPC 往返（submitReview → React 状态回填翻转卡片），等待落定再进下轮。
+    await page.waitForTimeout(400)
+  }
+  throw new Error('风险字段处理超过轮数上限')
+}
+
+async function confirmReview(page: Page): Promise<void> {
+  // 审核页标题先于任务数据渲染，覆盖/选填确认勾选可能晚挂载：轮询重收集全部确认框，
+  // 直到确认按钮可用再提交（一次性收集会在竞态下漏勾导致空点禁用按钮）。
+  const confirmButton = page.getByRole('button', { name: '确认并生成结果' })
+  for (let round = 0; round < 20; round += 1) {
+    for (const box of await page.getByRole('checkbox', { name: /^我确认/ }).all()) {
+      if (!(await box.isChecked())) await box.check()
+    }
+    if (!(await confirmButton.isDisabled())) break
+    await page.waitForTimeout(500)
+  }
+  await confirmButton.click()
 }
 
 // 直接上下文闭环的公共前置：真实对话框返回夹具文件，建立目标表 + 两份来源材料
@@ -114,7 +152,7 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
 
     await prepareTaskFiles(page, 'E2E 奖学金申请')
 
-    // 隐私确认后才能开始完整分析；分析引擎同步返回并按共享状态路由到风险处理。
+    // 隐私确认后启动真实分析，等待后台 SSE 决策推进风险处理。
     const privacyConfirmation = page.getByRole('checkbox', {
       name: /全部 2 份来源材料完整发送/
     })
@@ -123,16 +161,10 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
 
-    // Conflict 选择候选、Missing 手填、Inferred 接受推断，逐字段保存草稿；
-    // 最后一项保存后页面按共享状态自动进入填写审核。
-    await page.getByRole('radio').first().click()
-    const missingField = page.locator('article').filter({ hasText: '紧急联系人' })
-    await missingField.locator('input[id$="-emergency-contact"]').fill('李老师')
-    await missingField.getByRole('button', { name: '保存内容' }).click()
-    await page.getByRole('button', { name: '接受推断' }).click()
+    await resolveRiskFields(page)
 
     await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
-    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await confirmReview(page)
     await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
     await expect(page.getByTitle('奖学金申请_已填写.xlsx').first()).toBeVisible()
 
@@ -143,12 +175,14 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
 
     // 返回审核再生成一次结果，产物按版本累积。
     await page.getByRole('button', { name: '返回审核并生成新版本' }).click()
-    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    await confirmReview(page)
     await expect(page.getByTitle('奖学金申请_已填写_v2.xlsx').first()).toBeVisible()
 
     await page.getByRole('link', { name: '系统设置' }).click()
     await page.getByRole('button', { name: '复制本地存储位置' }).click()
-    await expect(page.getByText('已复制')).toBeVisible()
+    // 新设置页两个复制按钮有各自状态反馈：断言具体反馈句，避免「已复制」
+    // 同时命中按钮内 span 与状态段落（strict mode 冲突）。
+    await expect(page.getByText('已复制本地存储位置。')).toBeVisible()
     // 旧检索索引诊断已退役，现行设置页不得再出现该状态。
     await expect(page.getByText('索引就绪')).toHaveCount(0)
     expect(runtimeErrors).toEqual([])
@@ -159,7 +193,8 @@ test('用户可完成直接上下文填表闭环并生成第二版结果', async
 
 // AI 服务降级时本地历史仍可查看，但所有创建任务入口必须保持禁用。
 test('AI 服务离线时禁止创建任务', async () => {
-  const { app, page } = await launchApp({ scenario: 'ai_timeout' })
+  await backend?.setFaults({ providerUnavailable: true })
+  const { app, page } = await launchApp()
   try {
     await loginWithKeyboard(page)
     await expect(page.getByRole('button', { name: '新建填表任务' })).toBeDisabled()
@@ -210,7 +245,8 @@ test('移除来源材料后确认范围重置并可继续开始分析', async ()
 // 单个来源读取失败：准备在"开始分析"动作内失败并就地呈现；
 // 失败是一次性的，重试同一动作可恢复。
 test('来源文件读取失败时可就地恢复', async () => {
-  const { app, page } = await launchApp({ scenario: 'file_read_failed' })
+  await backend?.setFaults({ uploadReadFailureOnce: true })
+  const { app, page } = await launchApp()
   try {
     await stubDialogs(
       app,
@@ -225,9 +261,10 @@ test('来源文件读取失败时可就地恢复', async () => {
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
 
-    // 文件行错误与点名 notice 都会出现；notice 明确列出元凶文件与原因。
-    await expect(page.getByText('无法读取来源文件，请移除后重试', { exact: true })).toBeVisible()
-    await expect(page.getByText(/以下文件未通过检查：「成绩单.pdf」/)).toBeVisible()
+    // 服务端 FILE_UNREADABLE 经文件级定位落为点名 alert：元凶文件、原因与错误码，
+    // 并保留就地重试入口（无独立"未通过检查"清单——当前 UI 单一 alert 承载）。
+    await expect(page.getByText('「成绩单.pdf」无法读取来源文件，请移除后重试')).toBeVisible()
+    await expect(page.getByText('错误码：TASK_FILE_READ_FAILED')).toBeVisible()
 
     // 失败是一次性的：错误面板重试走同一开始动作，恢复后进入风险处理。
     await page.getByRole('button', { name: '重试' }).click()
@@ -256,7 +293,7 @@ test('AI 超时失败展示可重试错误且不产生部分结果', async () =>
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByText('AI 服务响应超时，请重试同一输入集')).toBeVisible()
-    await expect(page).toHaveURL(/#\/tasks\/new/)
+    await expect(page.getByRole('button', { name: /重试/ }).first()).toBeVisible()
   } finally {
     await app.close()
   }
@@ -264,14 +301,19 @@ test('AI 超时失败展示可重试错误且不产生部分结果', async () =>
 
 // Token 过期：会话统一清理，路由守卫带回登录页并保留本地任务提示。
 test('Token 过期返回登录页并保留本地任务', async () => {
-  const { app, page } = await launchApp({ scenario: 'token_expired' })
+  const { app, page } = await launchApp()
   try {
-    await page.getByRole('textbox', { name: '账号' }).fill('demo@easyfill.local')
-    await page.getByLabel('密码').fill('password123')
-    await page.getByRole('button', { name: '登录并查看任务' }).click()
-    // 登录后首个任务域调用即触发 AUTH_TOKEN_EXPIRED：会话清理并回到登录页。
+    await stubDialogs(app, [[fixture('奖学金申请.xlsx')], [fixture('个人简历.docx')]], '')
+    await loginWithKeyboard(page)
+    await prepareTaskFiles(page, 'Token 过期保留任务')
+    await backend?.setFaults({ expireTaskToken: true })
+    await page.getByRole('checkbox', { name: /完整发送/ }).check()
+    await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page).toHaveURL(/#\/login/)
     await expect(page.getByText('登录状态已失效，请重新登录')).toBeVisible()
+    await backend?.setFaults({})
+    await loginWithKeyboard(page)
+    await expect(page.getByText('Token 过期保留任务')).toBeVisible()
   } finally {
     await app.close()
   }
@@ -279,6 +321,7 @@ test('Token 过期返回登录页并保留本地任务', async () => {
 
 // Provider 实际拒绝：同样遵守“完整或不提交”，回到可调整状态。
 test('Provider 实际拒绝完整文件集合', async () => {
+  await backend?.setFaults({ rejectAnalysis: true })
   const { app, page } = await launchApp()
   try {
     await stubDialogs(
@@ -295,7 +338,7 @@ test('Provider 实际拒绝完整文件集合', async () => {
     await page.getByRole('checkbox', { name: /完整发送/ }).click()
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByText('Provider 实际拒绝了完整文件集合')).toBeVisible()
-    await expect(page).toHaveURL(/#\/tasks\/new/)
+    await expect(page.getByRole('button', { name: /重试/ }).first()).toBeVisible()
   } finally {
     await app.close()
   }
@@ -561,13 +604,9 @@ test('从资料库选择来源材料完成完整分析', async () => {
   }
 })
 
-// 阶段 8 步骤 9 扩展【校验、报告、历史与清理】：validation_failure 场景经真实校验器
-// （fill-validator）产出问题进报告（步骤 3 双轨归一——夹具注入函数已删除，issues
-// 一律由校验器在 confirm 时计算），结果页校验面板展示 格式/长度/逻辑 徽标与错误/
-// 警告计数；随后任务列表删除入口抬出确认对话框，展示清理范围（本地计数 + Mock
-// 模式服务端说明），确认后任务移除（阶段 8 步骤 7 交付的删除链路）。
+// 真实校验器覆盖格式、长度、时间倒挂及删除清理范围；有风险终值经人工审核提交。
 test('validation_failure：真实校验器问题进报告与删除清理范围展示', async () => {
-  const { app, page } = await launchApp({ scenario: 'validation_failure' })
+  const { app, page } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   page.on('console', (message) => {
@@ -589,47 +628,52 @@ test('validation_failure：真实校验器问题进报告与删除清理范围�
     await page.getByRole('button', { name: '开始分析' }).click()
     await expect(page.getByRole('heading', { name: '处理风险字段' })).toBeVisible()
 
-    // 风险处理：Conflict（联系电话，候选均为非法电话形态——选哪个都会被校验器
-    // 命中格式启发式）、Missing（紧急联系人手填）、Inferred（项目简介——超长终值
-    // 原样接受，长度校验在确认时检出）。
-    await page.getByRole('radio').first().click()
-    const missingField = page.locator('article').filter({ hasText: '紧急联系人' })
-    await missingField.locator('input').first().fill('李老师')
-    await missingField.getByRole('button', { name: '保存内容' }).click()
-    await page.getByRole('button', { name: '接受推断' }).click()
+    await resolveRiskFields(page)
     await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
 
-    const optionalEmptyConfirm = page.getByRole('checkbox', { name: /^我确认 .* 保持为空/ })
-    if ((await optionalEmptyConfirm.count()) > 0) await optionalEmptyConfirm.check()
-    const overwriteConfirm = page.getByRole('checkbox', { name: /^我确认覆盖/ })
-    if ((await overwriteConfirm.count()) > 0) await overwriteConfirm.check()
-    await page.getByRole('button', { name: '确认并生成结果' }).click()
+    // 使用真实审核入口把非法电话和超长简介保存为人工终值，再由写入后的校验器检出。
+    await page.evaluate(async () => {
+      const taskId = location.hash.match(/tasks\/([^/]+)/)?.[1] ?? ''
+      const result = await window.easyfill.tasks.get(taskId)
+      const fields = result.formSchema?.fields ?? []
+      const decisions = fields
+        .filter((field) => /联系电话|个人简介|开始日期|结束日期/.test(field.label))
+        .map((field) => ({
+          fieldId: field.id,
+          action: 'manual_input' as const,
+          value: field.label.includes('电话')
+            ? '非法电话'
+            : field.label.includes('开始')
+              ? '2026-06-01'
+              : field.label.includes('结束')
+                ? '2026-01-01'
+                : '超'.repeat(320)
+        }))
+      await window.easyfill.tasks.submitReview(taskId, { decisions })
+    })
+    await page.reload()
+    await expect(page.getByRole('heading', { name: '填写审核' })).toBeVisible()
+    await confirmReview(page)
     await expect(page.getByRole('heading', { name: '填写结果' })).toBeVisible()
 
-    // 校验问题面板：真实校验器输出——格式（电话启发式 warning）/长度（项目简介
-    // 超长 error）/逻辑（开始晚于结束 warning）三类徽标与错误/警告计数齐备；
-    // write_consistency 侧 mock 输出为原件字节副本占位，读回按值核对会如实产出
-    // 不一致 error（占位产物非写入器产物），故错误计数 ≥2、总数不写死。
+    // 三类风险均由真实写入后校验器计算，产物写入一致性保持通过。
     await expect(page.getByText(/共 \d+ 条：错误 \d+ · 警告 \d+/)).toBeVisible()
     await expect(page.getByText('格式', { exact: true })).toBeVisible()
     await expect(page.getByText('长度', { exact: true })).toBeVisible()
     await expect(page.getByText('逻辑', { exact: true })).toBeVisible()
     await expect(page.getByText('校验风险').first()).toBeVisible()
     const issueHeader = await page.getByText(/共 \d+ 条：错误 \d+ · 警告 \d+/).innerText()
-    // 错误计数至少含长度 error（mock 输出为原件字节副本，write_consistency 侧
-    // 依夹具单元格内容可能产出 0..N 条，不写死总数——三类徽标与计数展示是本
-    // 用例的锁定目标）。
+    // 超长终值至少产生一项 error，电话与时间倒挂为 warning。
     const errorCount = Number(/错误 (\d+)/.exec(issueHeader)![1])
     expect(errorCount).toBeGreaterThanOrEqual(1)
 
-    // 删除链路：任务列表 → 删除入口 → 确认对话框展示清理范围（本地计数 + Mock
-    // 模式服务端说明）→ 确认删除后任务移除。
+    // 任务列表确认删除展示本地与远端事实，然后清理任务。
     await page.getByRole('link', { name: '填表任务', exact: true }).click()
     const taskCard = page.locator('article').filter({ hasText: 'E2E 校验报告' })
     await taskCard.getByRole('button', { name: '删除' }).click()
     await expect(page.getByText('删除时将清理以下内容')).toBeVisible()
     await expect(page.getByText(/本地副本 \d+ 个文件，产物 \d+ 个。/)).toBeVisible()
-    await expect(page.getByText('Mock 模式不产生服务端临时文件。')).toBeVisible()
+    await expect(page.getByText('Mock 模式不产生服务端临时文件。')).toHaveCount(0)
     await page.getByRole('button', { name: '确认删除' }).click()
     await expect(page.locator('article').filter({ hasText: 'E2E 校验报告' })).toHaveCount(0)
 

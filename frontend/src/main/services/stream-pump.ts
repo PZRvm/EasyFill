@@ -52,6 +52,8 @@ export async function consumeSseStream<ParsedEvent>(
       event: ParsedEvent,
       tools: { defer: (action: () => Promise<void> | void) => void; abort: () => void }
     ) => void
+    /** 可选连接代次守卫：旧连接的事件与收尾不再影响当前状态。 */
+    isCurrent?: () => boolean
     /** 致命传输失败（重连预算耗尽等）：按域收束（恢复对账/失败落库/会话 fail）。 */
     onFatal: (error: unknown) => void
   }
@@ -62,6 +64,7 @@ export async function consumeSseStream<ParsedEvent>(
     await open(streamPath, {
       signal: controller.signal,
       onEvent: (sse) => {
+        if (controller.signal.aborted || handlers.isCurrent?.() === false) return
         const applied = handlers.apply(sse)
         if (applied === null) return
         handlers.onApplied(applied, {
@@ -73,10 +76,10 @@ export async function consumeSseStream<ParsedEvent>(
       }
     })
   } catch (error) {
-    handlers.onFatal(error)
+    if (!controller.signal.aborted && handlers.isCurrent?.() !== false) handlers.onFatal(error)
     return
   }
-  if (finish.action) await finish.action()
+  if (finish.action && handlers.isCurrent?.() !== false) await finish.action()
 }
 
 /**
@@ -102,7 +105,9 @@ export class StreamPumpDomain {
     private readonly log: (message: string, ...details: unknown[]) => void = (
       message,
       ...details
-    ) => console.error(message, ...details)
+    ) => console.error(message, ...details),
+    /** 连接范围变化时，旧执行体的异常不应收尾当前状态。 */
+    private readonly currentScope: () => unknown = () => undefined
   ) {}
 
   /** 启动一次后台泵：登记控制器 → 后台运行 → 异常收尾 → 同一性摘除。 */
@@ -111,12 +116,14 @@ export class StreamPumpDomain {
     pump: (controller: AbortController) => Promise<void>,
     context: unknown = undefined
   ): void {
+    const scope = this.currentScope()
     const controller = new AbortController()
     this.aborters.set(taskId, controller)
     void (async () => {
       try {
         await pump(controller)
       } catch (error) {
+        if (scope !== this.currentScope()) return
         this.log(`[EasyFillService] ${this.pumpLabel}后台执行异常：${taskId}`, error)
         try {
           await this.onPumpError(taskId, normalizeEasyFillError(error), context)

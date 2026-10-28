@@ -3,7 +3,6 @@ import { app, BrowserWindow } from 'electron'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { APPLICATION_NAME, appIcon } from './app-brand'
 import { registerIpcHandlers } from './ipc/register-handlers'
-import { parseMockScenario } from './services/analysis-mock-engine'
 import { EasyFillService } from './services/easyfill-service'
 import { LibraryService } from './services/library-service'
 import { createMainWindow } from './windows/main-window'
@@ -16,15 +15,6 @@ app.setName(APPLICATION_NAME)
 const dataDirOverride = process.env['EASYFILL_DATA_DIR']
 if (dataDirOverride) app.setPath('userData', dataDirOverride)
 
-// Mock 流式节奏（SSE 批次）：E2E 可经环境变量放慢 mock 增量间隔，使"文本随时间
-// 增长"类断言可确定性观察；非法值忽略回落默认 30ms，生产不设置该变量。
-function parseMockStreamIntervalMs(): number | undefined {
-  const raw = process.env['EASYFILL_MOCK_STREAM_INTERVAL_MS']
-  if (!raw || !/^\d+$/.test(raw)) return undefined
-  const value = Number.parseInt(raw, 10)
-  return value > 0 && value <= 10_000 ? value : undefined
-}
-
 // 组装真实服务：数据库与任务/资料库目录都落在 userData 之下（目录约定见阶段 2
 // 计划：userData/easyfill.db、userData/tasks/<taskId>/ 与
 // userData/library/<yyyy>/<mm>/<uuid><ext>），应用退出时统一关闭连接。
@@ -36,11 +26,7 @@ function createServices(): { core: EasyFillService; library: LibraryService } | 
       // tasksRootDir 是文件存储根；任务目录实际布局为 <tasksRootDir>/tasks/<taskId>/。
       tasksRootDir: userDataPath,
       // 资料库副本目录（与 LibraryService 同一路径），仅用于诊断统计口径。
-      libraryRootDir: join(userDataPath, 'library'),
-      // Mock 场景只由 Main 进程环境变量选择，Renderer 无法修改或伪造场景。
-      scenario: parseMockScenario(process.env['EASYFILL_MOCK_SCENARIO']),
-      // Mock 流式增量间隔（E2E 注入；缺省回落服务内默认 30ms）。
-      mockStreamIntervalMs: parseMockStreamIntervalMs()
+      libraryRootDir: join(userDataPath, 'library')
     })
     // 资料库真实存储：与核心服务指向同一 SQLite 文件（各自持有连接，WAL 支持同
     // 进程双连接），副本落在 userData/library/ 下；登录态复用核心服务的会话断言。

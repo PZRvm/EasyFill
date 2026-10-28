@@ -13,7 +13,7 @@ interface DirectAnalysisStep {
   label: string
 }
 
-// 填表任务五步序列：id 与 analysis-mock-engine 的 initialAnalysisSteps 一一对应
+// 填表任务五步序列：id 与 task-state 的 initialAnalysisSteps 一一对应
 // （容量复核步骤已随容量门禁移除，2026-09 产品决策）。
 const directAnalysisSteps: ReadonlyArray<DirectAnalysisStep> = [
   { id: 'prepare-files', label: '文件准备' },
@@ -23,7 +23,7 @@ const directAnalysisSteps: ReadonlyArray<DirectAnalysisStep> = [
   { id: 'human-review', label: '等待人工处理' }
 ]
 
-// 生成任务三步序列：id 与 analysis-mock-engine 的 initialGenerationSteps 一一
+// 生成任务三步序列：id 与 task-state 的 initialGenerationSteps 一一
 // 对应（适配 → 生成 → 产物登记；容量复核步骤已随容量门禁移除，2026-09 产品决策，
 // Main 侧步骤数据不再产出该阶段）；步骤状态仍只读 Main 推进的 state.steps，
 // Renderer 不自行推进。

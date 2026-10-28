@@ -62,6 +62,21 @@ export function SessionProvider({ children }: PropsWithChildren): React.JSX.Elem
     setNotice(notice)
   }, [])
 
+  const clearLocalSession = useCallback(
+    async (notice = '服务器已切换，请重新登录。'): Promise<void> => {
+      // Main 的 URL 切换已经隔离旧凭据，这里只同步本地会话与路由守卫状态。
+      try {
+        await easyfillApi.auth.clearSession()
+      } finally {
+        // 地址已保存后，即使本地清理响应失败，也不能继续展示旧服务器的已登录身份。
+        setSession(null)
+        setStatus('unauthenticated')
+        setNotice(notice)
+      }
+    },
+    []
+  )
+
   const dismissNotice = useCallback((): void => setNotice(null), [])
 
   const handleApiError = useCallback((error: unknown): EasyFillError => {
@@ -87,9 +102,20 @@ export function SessionProvider({ children }: PropsWithChildren): React.JSX.Elem
       login,
       register,
       logout,
+      clearLocalSession,
       handleApiError
     }),
-    [dismissNotice, handleApiError, login, logout, notice, register, session, status]
+    [
+      clearLocalSession,
+      dismissNotice,
+      handleApiError,
+      login,
+      logout,
+      notice,
+      register,
+      session,
+      status
+    ]
   )
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

@@ -3,7 +3,6 @@ import { Plus } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
 import { DEFAULT_PAGE_SIZE, type PageSize } from '@shared/contracts/pagination'
-import type { BackendConnection } from '@shared/contracts/settings'
 import type { CleanupSummary, FillTaskState, TaskFilter, TaskStatus } from '@shared/contracts/task'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
@@ -84,15 +83,7 @@ export function TaskListView(): React.JSX.Element {
   // 摘要读取失败标记：本地计数也不可得时对话框如实标注降级，不伪造清理状态。
   const [deleteSummaryFailed, setDeleteSummaryFailed] = useState(false)
   const [deleting, setDeleting] = useState(false)
-  // 连接模式：remoteFiles=null 时区分「Mock 说明」与「real 不可达降级」。
-  const [backendConnection, setBackendConnection] = useState<BackendConnection>('mock')
-
-  /**
-   * 打开删除确认时拉取清理范围【阶段 8 步骤 7】：本地计数 + 服务端临时文件状态
-   * 经 getCleanupSummary 一次取齐；连接模式经 settings 并发读取（信息项，读取
-   * 失败静默保持 mock 口径——与审核页预告条同一安全默认）。目标切换或关闭时
-   * cleanup 置 active=false 丢弃过期响应；setState 只出现在异步回调里。
-   */
+  // 打开删除确认时仅读取任务的清理摘要；后端不可达按未知状态呈现。
   useEffect(() => {
     const target = deleteRequest?.task
     if (!target) return
@@ -107,15 +98,6 @@ export function TaskListView(): React.JSX.Element {
         // 摘要是展示信息：失败不阻断删除入口，对话框按降级说明如实呈现。
         if (!active) return
         setDeleteSummaryFailed(true)
-      })
-    void easyfillApi.settings
-      .get()
-      .then((settings) => {
-        if (!active) return
-        setBackendConnection(settings.backendConnection)
-      })
-      .catch(() => {
-        // 连接模式读取失败保持默认 mock 口径（不宣称 real 语义）。
       })
     return () => {
       active = false
@@ -323,10 +305,10 @@ export function TaskListView(): React.JSX.Element {
         onRetryTask={(task) => void retryTask(task)}
         onDeleteTask={openDeleteConfirm}
       />
-      {/* 删除确认对话框：清理范围三态展示（real 有行 / real 降级 / mock 说明）。 */}
+      {/* 删除确认对话框：清理范围展示本地副本/产物计数与服务端临时文件台账（摘要
+          拉取失败时如实显示不可用，不虚构"已清理"）。 */}
       <DeleteTaskDialog
         task={deleteRequest?.task ?? null}
-        backendConnection={backendConnection}
         summary={deleteSummary}
         summaryFailed={deleteSummaryFailed}
         deleting={deleting}

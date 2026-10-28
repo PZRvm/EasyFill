@@ -13,7 +13,6 @@ import {
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
 import type { FillTaskState, TaskArtifactContent, TaskVersionSummary } from '@shared/contracts/task'
-import type { BackendConnection } from '@shared/contracts/settings'
 import type { EasyFillError } from '@shared/errors'
 import { getTaskRoute } from '@shared/task-route'
 import { useSession } from '../../app/providers/session-context'
@@ -357,10 +356,6 @@ export function TaskResultView(): React.JSX.Element {
   const [contentLoading, setContentLoading] = useState(false)
   const [contentReloadKey, setContentReloadKey] = useState(0)
   const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
-  // 导出说明文案模式感知【阶段 7 步骤 7】：经 preload settings API 读取
-  // backendConnection，real 模式展示真实填写导出的如实文案，mock 模式保留
-  // Mock 说明（与审核页预告条同一先例与安全默认口径）。
-  const [backendConnection, setBackendConnection] = useState<BackendConnection>('mock')
   // 校验问题面板 → 结果预览的字段定位请求【阶段 8 步骤 5】：nonce 保证重复点击
   // 同一字段也会再次触发定位（滚动与高亮恢复）。
   const [locateRequest, setLocateRequest] = useState<{ fieldId: string; nonce: number } | null>(
@@ -395,24 +390,6 @@ export function TaskResultView(): React.JSX.Element {
       active = false
     }
   }, [handleApiError, reloadKey, taskId])
-
-  // 导出说明模式感知：与任务加载并发读取应用设置，仅取 backendConnection 一项；
-  // 该条目是信息说明而非阻断项，设置读取失败时静默保持 mock 文案（安全默认：
-  // 不宣称真实填写能力），不打断结果页展示。
-  useEffect(() => {
-    let active = true
-    void easyfillApi.settings
-      .get()
-      .then((settings) => {
-        if (active) setBackendConnection(settings.backendConnection)
-      })
-      .catch(() => {
-        // 读取失败保持默认 mock 文案
-      })
-    return () => {
-      active = false
-    }
-  }, [])
 
   // 版本摘要查询【阶段 8 步骤 6】：completed 任务加载后请求 listVersions（只读）。
   // 非完成态（failed/rerun-draft）主区不以当前结果呈现，不请求；请求失败或返回
@@ -535,14 +512,22 @@ export function TaskResultView(): React.JSX.Element {
   }
 
   async function handleExport(artifactId: string): Promise<void> {
-    if (!taskId) return
+    // 只导出当前任务已登记的产物；缺失或空 ID 不进入成功路径。
+    if (!taskId || !exportArtifacts.some((artifact) => artifact.artifactId === artifactId)) return
     setExporting(true)
     setScopedError(null)
     setExportMessage('')
     let exportSucceeded = false
     try {
       const exportRef = await easyfillApi.tasks.export(taskId, artifactId)
-      // 阶段 2 起导出经系统保存对话框真实写盘；exportRef 是脱敏产物引用，不展示本地路径。
+      // Main 仅在文件保存完成后返回产物引用；空响应不能解释为导出成功。
+      if (!exportRef?.trim()) {
+        throw {
+          code: 'EXPORT_FAILED',
+          message: '未收到文件保存结果，请重试导出。',
+          retryable: true
+        }
+      }
       setExportMessage(`导出完成：${exportRef}（文件已保存到您选择的位置）`)
       exportSucceeded = true
     } catch (caughtError) {
@@ -625,9 +610,12 @@ export function TaskResultView(): React.JSX.Element {
     (task.status !== 'completed' &&
       task.status !== 'failed' &&
       !(task.status === 'draft' && hasResultArtifacts(artifacts))) ||
-    (task.status === 'completed' && !isGenerationTask && !task.report)
+    (task.status === 'completed' &&
+      (!exportArtifacts.some((artifact) => artifact.artifactType === primaryArtifactType) ||
+        (!isGenerationTask && !task.report)))
   ) {
-    const recoveryRoute = task ? getTaskRoute(task.taskId, task.status) : '/tasks'
+    const recoveryRoute =
+      task && task.status !== 'completed' ? getTaskRoute(task.taskId, task.status) : '/tasks'
     return (
       <Wrapper>
         {scopedError?.scope === 'load' ? (
@@ -639,14 +627,18 @@ export function TaskResultView(): React.JSX.Element {
           <ErrorPanel
             error={{
               code: 'TASK_ROUTE_MISMATCH',
-              message: task ? '任务尚未完成，请恢复到当前处理步骤。' : '没有找到可展示的任务结果。',
+              message: task
+                ? task.status === 'completed'
+                  ? '未找到可用的结果产物，请返回任务列表检查任务。'
+                  : '任务尚未完成，请恢复到当前处理步骤。'
+                : '没有找到可展示的任务结果。',
               retryable: false
             }}
           />
         )}
         <div className="task-result__actions">
           <Button variant="primary" onClick={() => navigate(recoveryRoute)}>
-            {task ? '恢复任务' : '返回任务列表'}
+            {task && task.status !== 'completed' ? '恢复任务' : '返回任务列表'}
           </Button>
         </div>
       </Wrapper>
@@ -665,9 +657,6 @@ export function TaskResultView(): React.JSX.Element {
     .filter((artifact) => artifact.artifactType === primaryArtifactType)
     .at(-1)?.version
   const sourceCount = task.sourceFiles?.length ?? 0
-  // Mock 说明文案的判据是任务自身的 Provider（正文是否由 Mock Provider 生成），
-  // 而非全局连接模式——real 后端同样可能装配 Mock Provider（如测试后端）。
-  const isMockProvider = (task.providerBinding?.providerId ?? 'mock') === 'mock'
   // 内容区修饰类：仅生成形态挂 --generation，开启 Wrapper 内的等高规则
   //（导出面板与 Markdown 预览等高）；填表形态双板块保持内容自适应。
   const contentClassName = isGenerationTask
@@ -709,7 +698,7 @@ export function TaskResultView(): React.JSX.Element {
               : viewMode === 'rerun-draft'
                 ? `${task.name} · 正在编辑新的执行输入${latestVersion ? ` · 历史版本至 v${latestVersion}` : ''}；旧版本与产物不受影响。`
                 : isGenerationTask
-                  ? `${task.name} · ${sourceCount} 份来源材料${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}${isMockProvider ? '；正文由 Mock Provider 确定性生成' : ''}。`
+                  ? `${task.name} · ${sourceCount} 份来源材料${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}。`
                   : `${task.name} · 原始模板 ${task.originalFileName}${latestVersion ? ` · 当前结果版本 v${latestVersion}` : ''}；报告保留最终值、状态和来源摘要。`}
           </p>
         </div>
@@ -719,7 +708,7 @@ export function TaskResultView(): React.JSX.Element {
               <CheckCircle2 size={22} strokeWidth={2} />
             </span>
             <div>
-              <p className="task-result__success-title">结果已生成</p>
+              <p className="task-result__success-title">结果文件已登记</p>
               <p className="task-result__success-copy">
                 {isGenerationTask
                   ? (selectedArtifact?.fileName ?? 'Markdown 产物已登记')
@@ -924,8 +913,6 @@ export function TaskResultView(): React.JSX.Element {
               selectedArtifactId={activeArtifactId}
               onSelect={handleSelectArtifact}
               kind={isGenerationTask ? 'markdown' : 'excel'}
-              mockProvider={isMockProvider}
-              backendConnection={backendConnection}
             />
           </aside>
         </div>

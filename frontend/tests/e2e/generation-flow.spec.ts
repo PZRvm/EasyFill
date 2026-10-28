@@ -1,12 +1,6 @@
-import {
-  _electron as electron,
-  expect,
-  test,
-  type ElectronApplication,
-  type Locator,
-  type Page
-} from '@playwright/test'
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { launchElectronApp, type LaunchResult } from './helpers/electron-app'
+import { expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
+import { readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -15,11 +9,7 @@ import {
   type FlaskTestBackend
 } from './helpers/flask-backend'
 
-// 阶段 4 E2E【PRD 3.5/3.6/3.8】→ 阶段 5 步骤 10 真实链路改造：
-// 生成闭环与填表带提示词两项用例改为 real 模式——经 Flask 子进程夹具（真实后端
-// + Mock Provider）走创建 → 上传 → 生成全链路（容量精算已移除）；填表任务分析仍为本地
-// Mock（真实填表分析属阶段 6，进度页有显式提示）。韧性三态不依赖后端，保持 mock
-// 模式回归。全部用例走真实 Electron Preload 入口与真实本地 SQLite（v2 结构）。
+// 真实 Flask + 隔离 MySQL + 测试 Provider；所有场景走生产 Electron HTTP/SSE 入口。
 
 const fixturesDir = join(__dirname, 'fixtures')
 const fixture = (name: string): string => join(fixturesDir, name)
@@ -38,43 +28,8 @@ test.afterAll(async () => {
   backend = null
 })
 
-interface LaunchResult {
-  app: ElectronApplication
-  page: Page
-  dataDir: string
-}
-
-// real 模式注入：EASYFILL_BACKEND_CONNECTION + EASYFILL_FLASK_BASE_URL 指向测试
-// 端口（服务构造期读取，Main 装配零改动）；mock 模式不注入，行为与既有用例一致。
-// mockStreamIntervalMs（SSE 批次）：放慢 mock 流式增量节奏，使"文本随时间增长/
-// 生成中取消/离开返回"类断言可确定性观察（Main 经 EASYFILL_MOCK_STREAM_INTERVAL_MS
-// 读取，仅测试注入，生产缺省 30ms）。
-async function launchApp(
-  options: {
-    scenario?: string
-    dataDir?: string
-    real?: boolean
-    mockStreamIntervalMs?: number
-  } = {}
-): Promise<LaunchResult> {
-  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'easyfill-e2e-gen-'))
-  const app = await electron.launch({
-    args: ['.'],
-    env: {
-      ...process.env,
-      EASYFILL_MOCK_SCENARIO: options.scenario ?? 'success',
-      EASYFILL_DATA_DIR: dataDir,
-      ...(options.mockStreamIntervalMs
-        ? { EASYFILL_MOCK_STREAM_INTERVAL_MS: String(options.mockStreamIntervalMs) }
-        : {}),
-      ...(options.real
-        ? { EASYFILL_BACKEND_CONNECTION: 'real', EASYFILL_FLASK_BASE_URL: FLASK_TEST_BASE_URL }
-        : {})
-    }
-  })
-  const page = await app.firstWindow()
-  await page.waitForLoadState('domcontentloaded')
-  return { app, page, dataDir }
+async function launchApp(options: { dataDir?: string } = {}): Promise<LaunchResult> {
+  return launchElectronApp(FLASK_TEST_BASE_URL, options.dataDir)
 }
 
 // 与 core-flow 相同的系统对话框覆写：打开对话框按批次返回，保存对话框固定路径。
@@ -99,6 +54,8 @@ async function stubDialogs(
 
 // 登录页演示账号已预置（real 模式下经真实后端校验）：键盘路径验证焦点顺序。
 async function login(page: Page): Promise<void> {
+  await page.getByRole('textbox', { name: '账号' }).fill('demo@easyfill.local')
+  await page.getByLabel('密码').fill('password123')
   await page.getByRole('textbox', { name: '账号' }).focus()
   await page.keyboard.press('Tab')
   await page.getByLabel('密码').focus()
@@ -124,7 +81,7 @@ async function startGeneration(page: Page): Promise<void> {
 // 重新执行入口与版本历史板块已按用户反馈移除（2026-09-06）；版本切换由导出面板
 // 单选承接（组件级用例覆盖），本用例聚焦单版本闭环与持久化。
 test('生成任务闭环与跨重启持久', async () => {
-  const { app, page, dataDir } = await launchApp({ real: true })
+  const { app, page, dataDir } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   page.on('console', (message) => {
@@ -139,18 +96,11 @@ test('生成任务闭环与跨重启持久', async () => {
     )
     await login(page)
 
-    // real 模式防伪断言：确认连接模式确为 real（服务端 Mock Provider 的 Markdown
-    // 与客户端夹具几乎同文，若环境注入失败退回 mock，本用例的全绿将失去"真实
-    // 链路"意义——此处直接判失败，杜绝假绿）。
-    const connectionMode = await page.evaluate(async () => {
-      const api = (
-        window as unknown as {
-          easyfill: { settings: { get: () => Promise<{ backendConnection: string }> } }
-        }
-      ).easyfill
-      return (await api.settings.get()).backendConnection
-    })
-    expect(connectionMode).toBe('real')
+    // 正式客户端读取实际测试服务地址，不存在可回落的本地执行模式。
+    const serverUrl = await page.evaluate(
+      async () => (await window.easyfill.settings.get()).flaskBaseUrl
+    )
+    expect(serverUrl).toBe(FLASK_TEST_BASE_URL)
 
     // 生成任务的开始门禁要求提示词先行（开始按钮与确认框禁用并点名缺口）。
     await page.getByRole('button', { name: '新建填表任务' }).click()
@@ -195,7 +145,7 @@ test('生成任务闭环与跨重启持久', async () => {
 
   // 同一数据目录重启（real 模式同环境注入）：v2 迁移后的库结构、提示词列、
   // remote_task_id 关联与已登记产物全部恢复。
-  const second = await launchApp({ dataDir, real: true })
+  const second = await launchApp({ dataDir })
   try {
     await login(second.page)
     await second.page
@@ -216,7 +166,7 @@ test('生成任务闭环与跨重启持久', async () => {
 // 服务端 analyze → SSE 决策），目标表必须用真实 xlsx 夹具——旧占位 xlsx 会被
 // 客户端字节校验以 FILE_UNREADABLE 拒绝，那正是该防线的预期行为。
 test('填表任务携带选填提示词进入既有分析链路', async () => {
-  const { app, page } = await launchApp({ real: true })
+  const { app, page } = await launchApp()
   try {
     await stubDialogs(
       app,
@@ -246,7 +196,7 @@ test('填表任务携带选填提示词进入既有分析链路', async () => {
   }
 })
 
-// 韧性三态 E2E【PRD §5.15】：资料库侧不依赖后端，保持 mock 模式回归——资料库
+// 韧性三态 E2E【PRD §5.15】：资料库副本缺失不依赖模型请求——资料库
 // 条目删除后任务查看出现"已删除"提示且副本不受影响；本地副本被外部删除时返回
 // 文件级错误态并引导重新选择，全程不崩溃。
 test('资料库删除与副本缺失的韧性展示', async () => {
@@ -346,9 +296,7 @@ function removeTaskFileCopies(dataDir: string): void {
 
 // ============================================================================
 // SSE 流式改造批次（2026-09-05）：实时预览 / 断线恢复 / 生成中取消
-// 三项均走 mock 模式（Mock 与真实模式的推送契约同路径，UI 行为一致由组件与
-// Main 单测保证；本组用例验证 Renderer 闭环的可观察行为），用慢速流（增量
-// 间隔 250ms）让"随时间增长/中途操作"可确定性断言。
+// 三项通过服务端测试 Provider 的块间延时，验证真实 HTTP/SSE 的中途操作。
 // ============================================================================
 
 // 面板状态徽标（role=status）：文案形如"正在生成 · 已 N 字"/"已生成 · 共 N 字"。
@@ -362,7 +310,7 @@ async function readStreamCharCount(page: Page): Promise<number> {
   return match ? Number.parseInt(match[1], 10) : -1
 }
 
-// mock 慢速流下创建并触发生成（进度页实时面板随触发即挂载）。
+// 服务端慢速流下创建并触发生成（进度页实时面板随触发即挂载）。
 async function startSlowStreamGeneration(
   app: ElectronApplication,
   page: Page,
@@ -381,7 +329,7 @@ async function startSlowStreamGeneration(
 }
 
 test('生成中实时预览：文本随时间增长，完成后结果页全文一致', async () => {
-  const { app, page, dataDir } = await launchApp({ mockStreamIntervalMs: 250 })
+  const { app, page, dataDir } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   page.on('console', (message) => {
@@ -415,7 +363,7 @@ test('生成中实时预览：文本随时间增长，完成后结果页全文�
 })
 
 test('断线恢复：生成中离开进度页再返回，快照恢复已累积文本', async () => {
-  const { app, page, dataDir } = await launchApp({ mockStreamIntervalMs: 250 })
+  const { app, page, dataDir } = await launchApp()
   try {
     await startSlowStreamGeneration(app, page, dataDir, 'E2E 断线恢复任务')
     await expect(streamStatusBadge(page)).toContainText('正在生成 · 已')
@@ -443,7 +391,7 @@ test('断线恢复：生成中离开进度页再返回，快照恢复已累积�
 })
 
 test('生成中取消：面板冻结为已取消，任务终态已取消', async () => {
-  const { app, page, dataDir } = await launchApp({ mockStreamIntervalMs: 250 })
+  const { app, page, dataDir } = await launchApp()
   try {
     await startSlowStreamGeneration(app, page, dataDir, 'E2E 生成取消任务')
     await expect(streamStatusBadge(page)).toContainText('正在生成 · 已')
@@ -478,7 +426,7 @@ test('生成中取消：面板冻结为已取消，任务终态已取消', async
 // → 结果页版本记录 → 与当前版本对比 v1 → 两栏并排（当前/历史版本正文）且
 // 差异行高亮（task_artifact 的 markdown 产物消费，零结构变更）。
 test('两版本对比：生成任务 Markdown 并排只读查看', async () => {
-  const { app, page, dataDir } = await launchApp({ real: true })
+  const { app, page, dataDir } = await launchApp()
   const runtimeErrors: string[] = []
   page.on('pageerror', (error) => runtimeErrors.push(error.message))
   page.on('console', (message) => {

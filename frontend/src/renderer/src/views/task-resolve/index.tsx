@@ -299,8 +299,16 @@ export function TaskResolveView(): React.JSX.Element {
     }
   }, [closeDraftSession, rollbackDraftSession, taskId])
 
+  // 风险卡口径：非 Confirmed 字段一律进列表；Confirmed 但 requiresReview=true 的也必须
+  // 进列表——服务端对 generative 字段（个人简介/竞赛获奖等生成性内容）会返回
+  // Confirmed+requires_review=true（analysis_validation.py：生成性内容需人工把关）。
+  // 若按 status 过滤掉这类字段，用户永远看不到卡片、requiresReview 无法清零，
+  // 任务会无限停留 awaiting_user_input 并在审核页触发 TASK_ROUTE_MISMATCH 死循环。
   const riskFields = useMemo(
-    () => task?.decisions.filter((decision) => decision.status !== 'Confirmed') ?? [],
+    () =>
+      task?.decisions.filter(
+        (decision) => decision.status !== 'Confirmed' || decision.requiresReview
+      ) ?? [],
     [task]
   )
   const unresolvedCount = riskFields.filter((decision) => decision.requiresReview).length

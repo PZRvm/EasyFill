@@ -9,3 +9,6 @@ playwright-report
 
 # TypeScript 增量构建缓存（typecheck 产物，不入库）
 *.tsbuildinfo
+
+# E2E 测试工厂 Python 字节码缓存（tests/e2e/helpers 装载 e2e_app.py 时生成）
+__pycache__/

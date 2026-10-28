@@ -141,7 +141,7 @@ export function LibraryEntryView(): React.JSX.Element {
     if (!entryId) return
 
     // 首次进入只读取条目快照；LIBRARY_ENTRY_NOT_FOUND 单独标记为不存在态，
-    // 其余错误进入通用错误面板（资料库读取无重试语义，Mock 阶段错误均不可重试）。
+    // 其余错误进入通用错误面板，恢复入口遵循服务返回的重试语义。
     void easyfillApi.library
       .get(entryId)
       .then((nextEntry) => {

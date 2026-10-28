@@ -37,7 +37,7 @@ export function validateRegisterInput(
   else if (displayName.length > 40) errors.displayName = '显示名称不能超过 40 个字符'
   if (confirmPassword.length < 8) errors.confirmPassword = '确认密码至少需要 8 个字符'
   else if (input.password !== confirmPassword) errors.confirmPassword = '两次输入的密码不一致'
-  if (input.acceptedTerms !== true) errors.acceptedTerms = '请先确认本地数据使用说明'
+  if (input.acceptedTerms !== true) errors.acceptedTerms = '请先确认数据使用与服务说明'
 
   return errors
 }

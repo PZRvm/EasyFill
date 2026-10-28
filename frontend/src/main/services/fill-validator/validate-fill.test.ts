@@ -516,7 +516,7 @@ describe('fill-validator：模块纯度', () => {
       expect(importLines, `${fileName} 不应依赖 electron`).not.toMatch(/electron/i)
       expect(importLines, `${fileName} 不应依赖 IPC`).not.toMatch(/\bipc\b/i)
       expect(importLines, `${fileName} 不应依赖服务装配层`).not.toMatch(
-        /easyfill-service|analysis-mock-engine|apis\//
+        /easyfill-service|task-state|apis\//
       )
       expect(importLines, `${fileName} 不应依赖文件系统`).not.toMatch(/node:fs|\bfs\b/)
     }

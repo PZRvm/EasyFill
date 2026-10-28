@@ -18,16 +18,6 @@ const apiMocks = vi.hoisted(() => ({
     // 任务状态变更推送【用户实测反馈 2026-09-06】：进度页订阅推送即时刷新；
     // 视图测试缺省空解绑。
     onTaskStateChanged: vi.fn().mockReturnValue(() => undefined)
-  },
-  // 阶段 5 步骤 10：进度页读取一次设置（连接模式）供填表 Mock 分析提示；
-  // 缺省 mock 模式，测试内可按需覆盖返回值。
-  settings: {
-    get: vi.fn().mockResolvedValue({
-      flaskBaseUrl: 'http://127.0.0.1:5000',
-      backendConnection: 'mock',
-      localDataPath: '/mock/EasyFill',
-      autoCheckUpdates: true
-    })
   }
 }))
 
@@ -68,7 +58,7 @@ const directTask: FillTaskState = {
   updatedAt: '2026-08-17T01:00:00.000Z'
 }
 
-// 生成任务快照：步骤 id/label 与 analysis-mock-engine 的生成三步序列一致
+// 生成任务快照：步骤 id/label 与 task-state 的生成三步序列一致
 // （容量复核步骤已随容量门禁移除），步骤状态由 Main 推进，Renderer 只渲染。
 const generationTask: FillTaskState = {
   taskId: 'task-generate',

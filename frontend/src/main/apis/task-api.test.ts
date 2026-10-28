@@ -86,6 +86,7 @@ describe('task-api 端点映射', () => {
     expect(created).toEqual({
       taskId: 'remote-uuid-1',
       idempotent: false,
+      status: 'created',
       analysisVersion: 1,
       providerBinding: {
         providerId: 'mock',

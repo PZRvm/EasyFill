@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LoginInput } from '@shared/contracts/auth'
-import { reviewInputSchema } from '@shared/contracts/task'
 import { closeDatabase, openDatabase } from '../database'
 import type { SafeStorageAdapter } from './backend-client/credential-store'
+import { StubBackend } from '../../../tests/support/http-backend'
 import { EasyFillService } from './easyfill-service'
 import type { EasyFillDialogs } from './easyfill-service'
-import { computeFileSetHash } from './analysis-mock-engine'
+import { computeFileSetHash } from './task-state'
 import { buildFormSchema, readWorkbook } from './form-schema'
 
 // 新任务隔离负向验收【阶段 8 步骤 7】：同目标表的两个任务先后推进，断言第二个
@@ -16,14 +16,13 @@ import { buildFormSchema, readWorkbook } from './form-schema'
 // 「历史只读复现零写路径」与「同 fieldId finalValue 互不影响」负向断言。
 //
 // 断言层选择说明：
-// - real 链路在注入 fetch 桩（BackendClient 传输层之下）断言 multipart 文件清单
+// - 唯一真实链路在注入 fetch 桩（BackendClient 传输层之下）断言 multipart 文件清单
 //   与 analyze 请求体——这是"载荷"最靠外的可观测边界，且不需要触碰
-//   easyfill-service / analysis-mock-engine（两者步骤 3 已定稿，本文件只读消费）；
-// - mock 链路引擎入参是 analyzeTask 透传的当前任务 sourceFiles，引擎会把收到的
-//   fileName/sourceId 原样回嵌进每个候选来源引用——因此断言决策产物的来源引用
-//   零任务一痕迹，等价于断言引擎入参零任务一痕迹，无需 spy 或改动引擎。
+//   easyfill-service 内部实现（步骤序列已定稿，本文件只读消费）；
+// - 候选来源引用由服务端分析结果映射，fileName/sourceId 原样回嵌——断言决策产物
+//   的来源引用零任务一痕迹，等价于断言请求载荷零任务一痕迹，无需 spy 服务内部。
 //
-// 两类工作区（real / mock）各自独立临时目录与数据库，绝不触碰真实 userData。
+// 各用例独立临时目录与数据库，绝不触碰真实 userData。
 
 const validLogin: LoginInput = { account: 'demo@easyfill.local', password: 'password123' }
 
@@ -100,6 +99,7 @@ class IsolationStubBackend {
       path: url.pathname,
       body: (init?.body as string | FormData | null) ?? null
     })
+    if (url.pathname === '/api/provider/status') return new StubBackend().fetch(input, init)
     if (url.pathname === '/api/auth/login' && method === 'POST') {
       return this.json({ token: STUB_JWT, expires_at: '2026-09-05T00:00:00' })
     }
@@ -252,7 +252,7 @@ interface Workspace {
 }
 
 const activeWorkspaces: Workspace[] = []
-let envBackup: { connection?: string; baseUrl?: string } | null = null
+let envBackup: { baseUrl?: string } | null = null
 
 afterEach(async () => {
   let workspace = activeWorkspaces.pop()
@@ -264,7 +264,6 @@ afterEach(async () => {
   }
   if (envBackup) {
     const restore: Array<[string, string | undefined]> = [
-      ['EASYFILL_BACKEND_CONNECTION', envBackup.connection],
       ['EASYFILL_FLASK_BASE_URL', envBackup.baseUrl]
     ]
     for (const [key, value] of restore) {
@@ -278,14 +277,10 @@ afterEach(async () => {
 /** real 模式注入（构造期环境变量通道，与既有 real 测试同口径）。 */
 function enterRealMode(): () => void {
   envBackup = {
-    connection: process.env['EASYFILL_BACKEND_CONNECTION'],
     baseUrl: process.env['EASYFILL_FLASK_BASE_URL']
   }
-  process.env['EASYFILL_BACKEND_CONNECTION'] = 'real'
   process.env['EASYFILL_FLASK_BASE_URL'] = 'http://127.0.0.1:15974'
   return () => {
-    if (envBackup?.connection === undefined) delete process.env['EASYFILL_BACKEND_CONNECTION']
-    else process.env['EASYFILL_BACKEND_CONNECTION'] = envBackup?.connection
     if (envBackup?.baseUrl === undefined) delete process.env['EASYFILL_FLASK_BASE_URL']
     else process.env['EASYFILL_FLASK_BASE_URL'] = envBackup?.baseUrl
   }
@@ -393,7 +388,7 @@ describe('新任务隔离负向验收（real 模式）【阶段 8 步骤 7】', 
     const TASK_TWO_VALUE = '任务二终值-李逍遥'
 
     // ---- 任务一：完整走到 completed（分析 → 审核 → 确认） ----
-    const draftOne = service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务一' })
+    const draftOne = await service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务一' })
     await service.setTargetFile(draftOne.taskId)
     await service.addSourceFiles(draftOne.taskId)
     service.updateTaskPrompt(draftOne.taskId, '任务一提示词：整理A材料')
@@ -407,7 +402,7 @@ describe('新任务隔离负向验收（real 模式）【阶段 8 步骤 7】', 
     expect(confirmedOne.status).toBe('completed')
 
     // ---- 任务二：同目标表、独立来源与提示词，驱动分析 ----
-    const draftTwo = service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务二' })
+    const draftTwo = await service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务二' })
     await service.setTargetFile(draftTwo.taskId)
     await service.addSourceFiles(draftTwo.taskId)
     service.updateTaskPrompt(draftTwo.taskId, '任务二提示词：整理B材料')
@@ -549,7 +544,7 @@ describe('新任务隔离负向验收（real 模式）【阶段 8 步骤 7】', 
     )
     const b3Label = golden.fields.find((field) => field.id === GOLDEN_FIELD_B3)?.label ?? '姓名'
 
-    const draftOne = service.createTaskDraft({ taskType: 'form_fill', name: '只读任务一' })
+    const draftOne = await service.createTaskDraft({ taskType: 'form_fill', name: '只读任务一' })
     await service.setTargetFile(draftOne.taskId)
     await service.addSourceFiles(draftOne.taskId)
     await service.prepareTaskFiles(draftOne.taskId)
@@ -559,7 +554,7 @@ describe('新任务隔离负向验收（real 模式）【阶段 8 步骤 7】', 
     await service.analyzeTask(draftOne.taskId)
     await waitForTaskStatus(service, draftOne.taskId, 'awaiting_confirmation')
 
-    const draftTwo = service.createTaskDraft({ taskType: 'form_fill', name: '只读任务二' })
+    const draftTwo = await service.createTaskDraft({ taskType: 'form_fill', name: '只读任务二' })
     await service.setTargetFile(draftTwo.taskId)
     await service.addSourceFiles(draftTwo.taskId)
     await service.prepareTaskFiles(draftTwo.taskId)
@@ -638,9 +633,9 @@ describe('新任务隔离负向验收（real 模式）【阶段 8 步骤 7】', 
   })
 })
 
-describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', () => {
+describe('新任务隔离负向验收（HTTP 来源引用）【阶段 8 步骤 7】', () => {
   it('任务二分析的决策来源引用只含任务二文件，任务一决策零痕迹且不受影响', async () => {
-    // mock 工作区：不注入 fetch（默认 mock 连接），同一目标表 + 两套来源。
+    // 同一目标表 + 两套来源，远端任务与来源响应均按 ID 分离。
     const rootDir = await mkdtemp(join(tmpdir(), 'easyfill-isolation-mock-'))
     const userFiles = join(rootDir, 'user-files')
     await mkdir(userFiles, { recursive: true })
@@ -648,7 +643,7 @@ describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', 
     const profilePath = join(userFiles, '个人信息.xlsx')
     const resumePath = join(userFiles, '个人简历.docx')
     const transcriptPath = join(userFiles, '成绩单.pdf')
-    await writeFile(targetPath, 'target-workbook-bytes-v1', 'utf8')
+    await writeFile(targetPath, await readFile(TARGET_FIXTURE_PATH))
     await writeFile(profilePath, 'profile-bytes', 'utf8')
     await writeFile(resumePath, 'resume-bytes', 'utf8')
     await writeFile(transcriptPath, 'transcript-bytes', 'utf8')
@@ -660,11 +655,11 @@ describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', 
       [targetPath],
       [transcriptPath]
     ] as ReadonlyArray<readonly string[]>
+    const backend = new IsolationStubBackend()
     const service = new EasyFillService({
       dbPath,
       tasksRootDir: rootDir,
       libraryRootDir: join(rootDir, 'library'),
-      scenario: 'success',
       dialogs: {
         showOpenDialog: async () => {
           const batch = dialogPlan[openCount] ?? []
@@ -673,38 +668,40 @@ describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', 
         },
         showSaveDialog: async () => ({ canceled: true })
       },
-      mockStreamIntervalMs: 0
+      fetch: backend.fetch,
+      safeStorage: fakeSafeStorage
     })
-    service.login(validLogin)
+    await service.login(validLogin)
     activeWorkspaces.push({ rootDir, dbPath, service, restoreEnv: () => undefined })
 
     // ---- 任务一：两份来源，走完 审核 → 确认（completed） ----
-    const draftOne = service.createTaskDraft({ taskType: 'form_fill', name: 'mock 隔离任务一' })
+    const draftOne = await service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务一' })
     await service.setTargetFile(draftOne.taskId)
     await service.addSourceFiles(draftOne.taskId)
     await service.prepareTaskFiles(draftOne.taskId)
+    backend.setAnalysisFields('remote-task-1', [
+      confirmedDecision(GOLDEN_FIELD_B3, '姓名', '任务一专属值', '个人信息.xlsx')
+    ])
     await service.analyzeTask(draftOne.taskId)
-    // 两任务同为 v3 字段集（草稿/目标/来源各 +1），同 fieldId 隔离在 mock 同样成立。
-    service.submitReview(
-      draftOne.taskId,
-      reviewInputSchema.parse({
-        decisions: [
-          { fieldId: 'field-v3-phone', action: 'select_candidate', candidateIndex: 0 },
-          { fieldId: 'field-v3-emergency-contact', action: 'manual_input', value: '李老师' },
-          { fieldId: 'field-v3-project-summary', action: 'accept' }
-        ]
-      })
-    )
+    await waitForTaskStatus(service, draftOne.taskId, 'awaiting_confirmation')
     const confirmedOne = await service.confirmTask(draftOne.taskId)
     expect(confirmedOne.status).toBe('completed')
     const taskOneBefore = service.getTask(draftOne.taskId)
 
     // ---- 任务二：同一目标表、单份独立来源（成绩单.pdf） ----
-    const draftTwo = service.createTaskDraft({ taskType: 'form_fill', name: 'mock 隔离任务二' })
+    const draftTwo = await service.createTaskDraft({ taskType: 'form_fill', name: '隔离任务二' })
     await service.setTargetFile(draftTwo.taskId)
     await service.addSourceFiles(draftTwo.taskId)
     await service.prepareTaskFiles(draftTwo.taskId)
+    backend.setAnalysisFields('remote-task-2', [
+      {
+        ...confirmedDecision(GOLDEN_FIELD_B3, '姓名', '任务二待审核值', '成绩单.pdf'),
+        status: 'Inferred',
+        requires_review: true
+      }
+    ])
     await service.analyzeTask(draftTwo.taskId)
+    await waitForTaskStatus(service, draftTwo.taskId, 'awaiting_user_input')
     const taskTwo = service.getTask(draftTwo.taskId)
 
     // 文件集隔离：任务二只持有自己的目标表 + 来源。
@@ -732,16 +729,16 @@ describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', 
     const taskOneAfter = service.getTask(draftOne.taskId)
     expect(taskOneAfter.status).toBe('completed')
     const phoneBefore = taskOneBefore.decisions.find(
-      (decision) => decision.fieldId === 'field-v3-phone'
+      (decision) => decision.fieldId === GOLDEN_FIELD_B3
     )
     const phoneAfter = taskOneAfter.decisions.find(
-      (decision) => decision.fieldId === 'field-v3-phone'
+      (decision) => decision.fieldId === GOLDEN_FIELD_B3
     )
     expect(phoneAfter?.finalValue).toBe(phoneBefore?.finalValue)
-    expect(phoneAfter?.finalValue).toBe('13800000000')
+    expect(phoneAfter?.finalValue).toBe('任务一专属值')
     // 任务二同名 fieldId 是自己的新决策（Conflict 态、无终值），与任务一已定终值无关。
-    const phoneTwo = taskTwo.decisions.find((decision) => decision.fieldId === 'field-v3-phone')
-    expect(phoneTwo?.status).toBe('Conflict')
+    const phoneTwo = taskTwo.decisions.find((decision) => decision.fieldId === GOLDEN_FIELD_B3)
+    expect(phoneTwo?.status).toBe('Inferred')
     expect(phoneTwo?.finalValue).toBeUndefined()
 
     // 断言：五表按任务隔离（两任务各 5 条决策行，互不串写）。
@@ -753,7 +750,7 @@ describe('新任务隔离负向验收（mock 模式）【阶段 8 步骤 7】', 
          WHERE av.task_id = ?`,
         taskId
       )
-    expect(decisionsOf(draftOne.taskId)).toBe(5)
-    expect(decisionsOf(draftTwo.taskId)).toBe(5)
+    expect(decisionsOf(draftOne.taskId)).toBe(1)
+    expect(decisionsOf(draftTwo.taskId)).toBe(1)
   })
 })

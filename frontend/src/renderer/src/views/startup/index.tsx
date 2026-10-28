@@ -36,36 +36,12 @@ const statusIcons: Record<StartupServiceStatus, LucideIcon> = {
   failed: CircleX
 }
 
-// 服务标签与 Shared 契约 ID 一一对应；文案如实反映当前实现（本地真实、远程 Mock）。
+// 服务标签与 Shared 契约 ID 一一对应，探针消息由服务返回。
 const startupServiceLabels: Record<StartupService['id'], string> = {
   'app-data': '应用数据目录',
   'task-storage': '任务存储',
   'client-capability': '客户端能力',
   'remote-provider': 'Flask / Provider'
-}
-
-function getStartupServiceMessage(service: StartupService): string {
-  if (service.id === 'app-data') {
-    return service.status === 'ready'
-      ? '应用数据目录写入探针通过，本地数据可正常保存。'
-      : '应用数据目录不可写，请检查磁盘与系统权限后重试。'
-  }
-
-  if (service.id === 'task-storage') {
-    return service.status === 'ready'
-      ? '任务数据库已就绪，任务与文件记录在本地持久保存。'
-      : '任务数据库初始化失败，请重启应用或检查数据目录。'
-  }
-
-  if (service.id === 'client-capability') {
-    return service.status === 'ready'
-      ? '本地容量检查与结构化校验能力可用。'
-      : '本地客户端能力自检未通过，请重试启动检查。'
-  }
-
-  return service.status === 'ready'
-    ? '当前返回脱敏 Mock 状态；真实 Flask 与 Provider 分析尚未接入。'
-    : 'Provider 当前不可用于新分析，已有任务与本地草稿仍可查看。'
 }
 
 function StartupStatusIcon({ status }: { status: StartupServiceStatus }): React.JSX.Element {
@@ -354,9 +330,7 @@ export function StartupView(): React.JSX.Element {
                       <p className="startup-view__check-label">
                         {startupServiceLabels[service.id]}
                       </p>
-                      <p className="startup-view__check-message">
-                        {getStartupServiceMessage(service)}
-                      </p>
+                      <p className="startup-view__check-message">{service.message}</p>
                     </div>
                     <span className="startup-view__check-status">
                       {statusLabels[service.status]}

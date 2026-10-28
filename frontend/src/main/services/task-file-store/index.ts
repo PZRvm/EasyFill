@@ -14,7 +14,7 @@ import { createEasyFillError } from '@shared/errors'
 // 平台路径转换只通过 node:path 的 posix/win32 API 完成，禁止手写分隔符。
 // 根目录由工厂参数注入：测试注入临时目录，生产注入 userData 派生目录。
 
-// MIME 口径来源：src/main/mocks/mock-fixtures.ts 的 mockProvider.capabilities
+// MIME 白名单为客户端文件边界，远程 Provider 能力由服务器独立校验。
 // .supportedMimeTypes，以及任务/资料库夹具中实际出现的 extension/mime 组合，逐项一致。
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'

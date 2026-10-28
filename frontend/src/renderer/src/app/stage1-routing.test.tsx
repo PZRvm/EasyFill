@@ -127,7 +127,9 @@ describe('阶段 1 入口与资料库路由', () => {
       '/login'
     )
 
-    await user.click(await screen.findByRole('button', { name: '登录并查看任务' }))
+    await user.type(await screen.findByRole('textbox', { name: /账号/ }), 'user@example.test')
+    await user.type(screen.getByLabelText(/密码/), 'valid-password')
+    await user.click(screen.getByRole('button', { name: '登录并查看任务' }))
     expect(await screen.findByText('任务列表已进入')).toBeInTheDocument()
   })
 

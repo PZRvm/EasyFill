@@ -33,16 +33,6 @@ const Wrapper = styled.div`
     background: ${({ theme }) => theme.colors.transparent};
   }
 
-  .login-view__demo {
-    margin: 0;
-    padding: ${({ theme }) => theme.spacing.md};
-    color: ${({ theme }) => theme.colors.text.secondary};
-    border-radius: ${({ theme }) => theme.radii.sm};
-    background: ${({ theme }) => theme.colors.surface.default};
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-    line-height: ${({ theme }) => theme.typography.lineHeightDefault};
-  }
-
   .login-view__submit > div,
   .login-view__submit button {
     width: 100%;
@@ -64,8 +54,9 @@ export function LoginView(): React.JSX.Element {
   const navigate = useNavigate()
   const location = useLocation()
   const { login, notice, dismissNotice, handleApiError } = useSession()
-  const [account, setAccount] = useState('demo@easyfill.local')
-  const [password, setPassword] = useState('password123')
+  // 凭据始终由用户输入，避免把测试身份带入真实服务器登录流程。
+  const [account, setAccount] = useState('')
+  const [password, setPassword] = useState('')
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<LoginField, string>>>({})
   const [submitError, setSubmitError] = useState<EasyFillError | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -93,11 +84,11 @@ export function LoginView(): React.JSX.Element {
   return (
     <AuthLayout
       eyebrow="欢迎回来"
-      title="继续你的本地工作"
-      description="登录只用于恢复任务归属。密码不会写入日志、URL 或 Renderer 存储。"
+      title="登录易填通"
+      description="使用当前服务器上的账号登录，继续处理你的任务。"
       footer={
         <span>
-          还没有账号？ <Link to="/register">创建本地演示账号</Link>
+          还没有账号？ <Link to="/register">创建账号</Link>
         </span>
       }
     >
@@ -139,11 +130,6 @@ export function LoginView(): React.JSX.Element {
             onChange={(event) => setPassword(event.target.value)}
             required
           />
-          <p className="login-view__demo">
-            演示账号：demo@easyfill.local
-            <br />
-            演示密码：password123
-          </p>
           <div className="login-view__submit">
             <Button type="submit" variant="primary" isLoading={submitting} loadingLabel="正在登录">
               登录并查看任务

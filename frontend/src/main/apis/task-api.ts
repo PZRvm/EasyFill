@@ -93,6 +93,8 @@ export interface RemoteTaskCreated {
   taskId: string
   /** true = (client_task_id, file_set_hash, prompt_hash) 完全一致命中既有任务。 */
   idempotent: boolean
+  /** 幂等命中时的远端当前状态（终态命中 = 重新执行未改输入，见服务层守卫）。 */
+  status: string
   analysisVersion: number
   providerBinding: RemoteProviderBinding
 }
@@ -376,7 +378,7 @@ const taskCancelledDataSchema = z
 //
 // 沿用客户端字符串错误码模式（不建集中枚举）：服务端码能直传的直传（语义一致，
 // 如 PROVIDER_TIMEOUT / AUTH_REQUIRED / TASK_INVALID_STATE），语义在客户端另有
-// 既有码的按下表归一；retryable 取客户端码的语义（与 analysis-mock-engine 的
+// 既有码的按下表归一；retryable 取客户端码的语义（与 task-state 的
 // RETRYABLE_ERROR_CODES 表一致，保证持久化读回的 retryable 还原口径不漂移）。
 // 映射关系已在 shared/errors.ts 注释登记。
 //
@@ -566,6 +568,7 @@ export function createTaskApi(options: TaskApiOptions): TaskApi {
       return {
         taskId: parsed.task_id,
         idempotent: parsed.idempotent,
+        status: parsed.status,
         analysisVersion: parsed.analysis_version,
         providerBinding: {
           providerId: parsed.provider_binding.provider_id,

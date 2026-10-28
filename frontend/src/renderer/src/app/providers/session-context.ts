@@ -13,6 +13,8 @@ export interface SessionContextValue {
   register: (input: RegisterInput) => Promise<Session>
   // notice 允许调用方按场景定制登录页顶部的退出提示（默认为"已安全退出当前账号"）。
   logout: (notice?: string) => Promise<void>
+  // 切换服务器只清本地会话，禁止向新地址发送旧服务器的退出请求。
+  clearLocalSession: (notice?: string) => Promise<void>
   handleApiError: (error: unknown) => EasyFillError
 }
 

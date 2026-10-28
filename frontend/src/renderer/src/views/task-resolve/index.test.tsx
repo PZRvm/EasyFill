@@ -117,6 +117,20 @@ const resolveTask: FillTaskState = {
       finalValue: '参与智能填表项目开发。',
       userModified: false,
       requiresReview: true
+    },
+    {
+      // 服务端 generative 契约（analysis_validation.py）：生成性内容即使 Confirmed
+      // 也带 requires_review=true 需人工把关——风险页必须渲染此类字段。
+      fieldId: 'field-award',
+      label: '竞赛获奖情况',
+      required: false,
+      status: 'Confirmed',
+      candidates: [],
+      proposedValue: '第47届世界技能大赛网站技术项目优胜奖；全国技术能手。',
+      sources: [resumeSource],
+      finalValue: '第47届世界技能大赛网站技术项目优胜奖；全国技术能手。',
+      userModified: false,
+      requiresReview: true
     }
   ],
   validationIssues: [],
@@ -490,5 +504,37 @@ describe('风险字段 AI 草稿流式生成', () => {
     })
     expect(apiMocks.tasks.watchFieldDraft).toHaveBeenNthCalledWith(2, 'task-b')
     expect(within(noteField).getByRole('textbox')).toBeEnabled()
+  })
+
+  it('生成性 Confirmed 字段（requiresReview=true）渲染风险卡并可接受生成内容', async () => {
+    const user = userEvent.setup()
+    renderResolveView()
+
+    // 回归【场景1真实链路】：服务端对 generative 字段返回 Confirmed+requires_review=true
+    // （生成性内容需人工把关）。若按 status!=='Confirmed' 过滤，该字段不可见、
+    // requiresReview 无法清零，任务死锁 awaiting_user_input 并在审核页形成
+    // TASK_ROUTE_MISMATCH 恢复死循环。
+    const awardField = await findField('竞赛获奖情况')
+    const textarea = within(awardField).getByRole('textbox', {
+      name: '推断结果（可接受或编辑）'
+    })
+    expect(textarea).toHaveValue('第47届世界技能大赛网站技术项目优胜奖；全国技术能手。')
+    expect(within(awardField).getByText('已确认')).toBeInTheDocument()
+
+    await user.click(within(awardField).getByRole('button', { name: '接受生成内容' }))
+    expect(apiMocks.tasks.submitReview).toHaveBeenCalledWith('task-review', {
+      decisions: [{ fieldId: 'field-award', action: 'accept' }]
+    })
+  })
+
+  it('普通 Confirmed 字段（requiresReview=false）仍不进入风险卡列表', async () => {
+    renderResolveView()
+    // 夹具未包含普通 Confirmed 字段：补充校验页面只出现 5 张风险卡（4 项原有 + 1 生成性），
+    // 生成性字段在列表中（上一用例），而 footer 计数含全部 requiresReview 字段。
+    const cards = await screen.findAllByRole('article')
+    expect(cards).toHaveLength(5)
+    expect(
+      screen.getByText('仍有 5 项未处理；审核页会阻断必填缺失和未选择的冲突。')
+    ).toBeInTheDocument()
   })
 })

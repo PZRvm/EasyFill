@@ -420,7 +420,7 @@ export function AppShell(): React.JSX.Element {
             任务数据边界
           </p>
           <p className="app-shell__status-detail">
-            任务草稿由 Main 进程维护；当前为确定性 Mock，尚未接入真实本地数据库。
+            任务与文件副本保存在本机；执行任务时，所选材料会上传至服务器和配置的 AI 服务。
           </p>
         </div>
       </aside>

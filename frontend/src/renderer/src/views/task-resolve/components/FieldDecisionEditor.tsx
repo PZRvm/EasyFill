@@ -91,6 +91,11 @@ export function FieldDecisionEditor({
   onSave
 }: FieldDecisionEditorProps): React.JSX.Element {
   const inputId = `draft-${field.fieldId}`
+  // 生成性 Confirmed（服务端 generative 字段：Confirmed+requiresReview）按"可接受
+  // 或编辑的 AI 产出"呈现——多行文本、接受动作与"保存修改"口径与 Inferred 一致；
+  // 无需把关的普通 Confirmed 字段不进风险卡列表，不经过本编辑器。
+  const reviewableGenerated =
+    field.status === 'Inferred' || (field.status === 'Confirmed' && field.requiresReview)
   // 生成中输入框只读：显示内容由流事件驱动（streamedDraft），人工输入被禁用。
   const inputValue = generating ? (streamedDraft ?? '') : draft
   // 生成中本字段全部按钮禁用（保存/保持为空/接受推断），AI生成 按钮经 isLoading 转加载态。
@@ -99,9 +104,9 @@ export function FieldDecisionEditor({
   return (
     <Wrapper>
       <label className="task-resolve__editor-label" htmlFor={inputId}>
-        {field.status === 'Inferred' ? '推断结果（可接受或编辑）' : '手动填写'}
+        {reviewableGenerated ? '推断结果（可接受或编辑）' : '手动填写'}
       </label>
-      {field.status === 'Inferred' ? (
+      {reviewableGenerated ? (
         <textarea
           id={inputId}
           className="task-resolve__textarea"
@@ -145,14 +150,14 @@ export function FieldDecisionEditor({
             AI生成
           </Button>
         ) : null}
-        {field.status === 'Inferred' && field.proposedValue !== undefined ? (
+        {reviewableGenerated && field.proposedValue !== undefined ? (
           <Button
             variant="outlined"
             disabled={actionsDisabled}
             leadingIcon={<Sparkles size={15} strokeWidth={2} aria-hidden="true" />}
             onClick={() => onSave({ fieldId: field.fieldId, action: 'accept' })}
           >
-            接受推断
+            {field.status === 'Confirmed' ? '接受生成内容' : '接受推断'}
           </Button>
         ) : null}
         {!field.required ? (
@@ -170,7 +175,7 @@ export function FieldDecisionEditor({
           isLoading={saving}
           loadingLabel="正在保存"
           leadingIcon={
-            field.status === 'Inferred' ? (
+            reviewableGenerated ? (
               <PencilLine size={15} strokeWidth={2} aria-hidden="true" />
             ) : (
               <Save size={15} strokeWidth={2} aria-hidden="true" />
@@ -178,7 +183,7 @@ export function FieldDecisionEditor({
           }
           onClick={() => onSave({ fieldId: field.fieldId, action: 'manual_input', value: draft })}
         >
-          {field.status === 'Inferred' ? '保存修改' : '保存内容'}
+          {reviewableGenerated ? '保存修改' : '保存内容'}
         </Button>
       </div>
     </Wrapper>

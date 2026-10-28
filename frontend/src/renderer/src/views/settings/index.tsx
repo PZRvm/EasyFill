@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Settings2, ShieldCheck } from 'lucide-react'
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
-import type { AppSettings } from '@shared/contracts/settings'
+import { flaskBaseUrlSchema, type AppSettings } from '@shared/contracts/settings'
 import type { SystemDiagnostics } from '@shared/contracts/system'
 import type { EasyFillError } from '@shared/errors'
 import { useSession } from '../../app/providers/session-context'
@@ -64,6 +64,24 @@ const Wrapper = styled.div`
     align-items: stretch;
   }
 
+  .settings-view__resource {
+    min-width: 0;
+    /* flex 纵向栈：错误/加载面板按内容高度排列，末位子项（表单/诊断面板）
+       撑满网格列剩余高度——grid 的 auto 行 + height:100% 无法传导等高，
+       左右两张设置卡片才能在同一行内保持一致的卡片边缘。 */
+    display: flex;
+    flex-direction: column;
+    gap: ${({ theme }) => theme.spacing.md};
+  }
+
+  .settings-view__resource > * {
+    flex: 0 0 auto;
+  }
+
+  .settings-view__resource > :last-child {
+    flex: 1 1 auto;
+  }
+
   .settings-view__security {
     display: grid;
     grid-template-columns: 38px 1fr;
@@ -102,138 +120,152 @@ const Wrapper = styled.div`
   }
 `
 
-// 设置页编排公开配置与 Provider 状态，密钥和 Token 从不进入 Renderer DTO。
-
-// 连接配置摘要：保存成功后与表单当前值比对，只有这两项实际变化才使会话失效。
-type ConnectionConfig = Pick<AppSettings, 'flaskBaseUrl' | 'backendConnection'>
-
+// 设置、模型和诊断分别加载，任一服务失败不会移除其他区域的可用操作。
 export function SettingsView(): React.JSX.Element {
-  const { handleApiError, logout } = useSession()
+  const { handleApiError, clearLocalSession } = useSession()
   const navigate = useNavigate()
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [provider, setProvider] = useState<ProviderDescriptor | null>(null)
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null)
+  const [settingsError, setSettingsError] = useState<EasyFillError | null>(null)
+  const [providerError, setProviderError] = useState<EasyFillError | null>(null)
+  const [diagnosticsError, setDiagnosticsError] = useState<EasyFillError | null>(null)
+  const [saveError, setSaveError] = useState<EasyFillError | null>(null)
+  const [exportError, setExportError] = useState<EasyFillError | null>(null)
+  const [settingsLoading, setSettingsLoading] = useState(true)
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(true)
+  const [checking, setChecking] = useState(true)
   const [urlError, setUrlError] = useState('')
-  const [error, setError] = useState<EasyFillError | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [checking, setChecking] = useState(false)
   const [saving, setSaving] = useState(false)
   const [savedMessage, setSavedMessage] = useState('')
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false)
   const [diagnosticsMessage, setDiagnosticsMessage] = useState('')
 
-  // 修改前的连接配置基线（首次加载/重试加载时快照）：保存时据此判断连接目标是否
-  // 变化。仅改自动更新等设置时保存不应打断会话，避免不必要的强制重新登录。
-  const connectionBaselineRef = useRef<ConnectionConfig | null>(null)
+  // 只比较已保存的服务器地址；编辑、复制以及自动更新开关均不改变连接基线。
+  const connectionBaselineRef = useRef<string | null>(null)
+  // 各资源独立作废过期请求，防止卸载或后一次重试后，旧响应回写页面。
+  const requestRef = useRef({ settings: 0, provider: 0, diagnostics: 0 })
 
-  const loadSettings = useCallback(async (): Promise<void> => {
-    setLoading(true)
-    setError(null)
-    try {
-      const [nextSettings, nextProvider, nextDiagnostics] = await Promise.all([
-        easyfillApi.settings.get(),
-        easyfillApi.provider.getStatus(),
-        easyfillApi.system.getDiagnostics()
-      ])
-      setSettings(nextSettings)
-      // 快照加载到的连接配置，作为保存时"是否变化"的比对基线。
-      connectionBaselineRef.current = {
-        flaskBaseUrl: nextSettings.flaskBaseUrl,
-        backendConnection: nextSettings.backendConnection
-      }
-      setProvider(nextProvider)
-      setDiagnostics(nextDiagnostics)
-    } catch (caughtError) {
-      setError(handleApiError(caughtError))
-    } finally {
-      setLoading(false)
-    }
+  const loadSettings = useCallback((): Promise<void> => {
+    const requestId = ++requestRef.current.settings
+    return easyfillApi.settings
+      .get()
+      .then((nextSettings) => {
+        if (requestId !== requestRef.current.settings) return
+        setSettings(nextSettings)
+        connectionBaselineRef.current = nextSettings.flaskBaseUrl
+      })
+      .catch((caughtError: unknown) => {
+        if (requestId === requestRef.current.settings) {
+          setSettingsError(handleApiError(caughtError))
+        }
+      })
+      .finally(() => {
+        if (requestId === requestRef.current.settings) setSettingsLoading(false)
+      })
+  }, [handleApiError])
+
+  const checkProvider = useCallback((): Promise<void> => {
+    const requestId = ++requestRef.current.provider
+    return easyfillApi.provider
+      .getStatus()
+      .then((nextProvider) => {
+        if (requestId === requestRef.current.provider) setProvider(nextProvider)
+      })
+      .catch((caughtError: unknown) => {
+        if (requestId === requestRef.current.provider) {
+          setProviderError(handleApiError(caughtError))
+        }
+      })
+      .finally(() => {
+        if (requestId === requestRef.current.provider) setChecking(false)
+      })
+  }, [handleApiError])
+
+  const loadDiagnostics = useCallback((): Promise<void> => {
+    const requestId = ++requestRef.current.diagnostics
+    return easyfillApi.system
+      .getDiagnostics()
+      .then((nextDiagnostics) => {
+        if (requestId === requestRef.current.diagnostics) setDiagnostics(nextDiagnostics)
+      })
+      .catch((caughtError: unknown) => {
+        if (requestId === requestRef.current.diagnostics) {
+          setDiagnosticsError(handleApiError(caughtError))
+        }
+      })
+      .finally(() => {
+        if (requestId === requestRef.current.diagnostics) setDiagnosticsLoading(false)
+      })
   }, [handleApiError])
 
   useEffect(() => {
-    let active = true
-    void Promise.all([
-      easyfillApi.settings.get(),
-      easyfillApi.provider.getStatus(),
-      easyfillApi.system.getDiagnostics()
-    ])
-      .then(([nextSettings, nextProvider, nextDiagnostics]) => {
-        if (!active) return
-        setSettings(nextSettings)
-        // 快照加载到的连接配置，作为保存时"是否变化"的比对基线。
-        connectionBaselineRef.current = {
-          flaskBaseUrl: nextSettings.flaskBaseUrl,
-          backendConnection: nextSettings.backendConnection
-        }
-        setProvider(nextProvider)
-        setDiagnostics(nextDiagnostics)
-      })
-      .catch((caughtError: unknown) => {
-        if (active) setError(handleApiError(caughtError))
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-
+    // 三项读取并发开始，各自完成即可展示，不等待模型服务恢复。
+    void loadSettings()
+    void checkProvider()
+    void loadDiagnostics()
+    const requests = requestRef.current
     return () => {
-      active = false
+      requests.settings += 1
+      requests.provider += 1
+      requests.diagnostics += 1
     }
-  }, [handleApiError])
+  }, [checkProvider, loadDiagnostics, loadSettings])
 
-  async function checkProvider(): Promise<void> {
+  // 初始加载态由 state 默认值提供，重试仅在用户操作中切换，避免 effect 级联渲染。
+  function retrySettings(): void {
+    setSettingsLoading(true)
+    setSettingsError(null)
+    void loadSettings()
+  }
+
+  function refreshProvider(): Promise<void> {
     setChecking(true)
-    setError(null)
-    try {
-      setProvider(await easyfillApi.provider.getStatus())
-    } catch (caughtError) {
-      setError(handleApiError(caughtError))
-    } finally {
-      setChecking(false)
-    }
+    setProviderError(null)
+    return checkProvider()
+  }
+
+  function retryDiagnostics(): void {
+    setDiagnosticsLoading(true)
+    setDiagnosticsError(null)
+    void loadDiagnostics()
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
-    if (!settings) return
-    try {
-      const serviceUrl = new URL(settings.flaskBaseUrl)
-      if (!['http:', 'https:'].includes(serviceUrl.protocol)) throw new Error('不支持的协议')
-      setUrlError('')
-    } catch {
-      setUrlError('请输入完整的 http:// 或 https:// 服务地址')
+    if (!settings || saving) return
+    const flaskBaseUrl = settings.flaskBaseUrl.trim()
+    // 预检与 Shared 契约同源（快速反馈内嵌凭据/协议/长度问题），避免第三套口径漂移。
+    if (!flaskBaseUrlSchema.safeParse(flaskBaseUrl).success) {
+      setUrlError('请输入不含认证凭据的完整 http:// 或 https:// 服务地址')
       return
     }
+    setUrlError('')
 
     setSaving(true)
-    setError(null)
-    // 开始新的保存前清空上一次的页内成功提示，避免失败后残留过期反馈。
+    setSaveError(null)
     setSavedMessage('')
     try {
-      // 更新输入契约只接受三项可编辑设置（含阶段 5 的连接模式）；localDataPath 为
-      // Main 派生的只读展示项，绝不随表单提交。
+      // 只提交可编辑的公开设置，本地目录由应用计算，不能随表单写回。
       await easyfillApi.settings.update({
-        flaskBaseUrl: settings.flaskBaseUrl,
-        backendConnection: settings.backendConnection,
+        flaskBaseUrl,
         autoCheckUpdates: settings.autoCheckUpdates
       })
 
-      // 仅当连接配置（服务器地址或连接模式）实际变化时，当前会话 Token 才可能对
-      // 新后端失效：此时清除会话并跳转登录页，让用户基于新配置重新登录（登出与
-      // AppShell 共用同一流程）。基线缺失时按"可能已变化"从严处理，保持旧行为。
-      // 其余设置（如自动更新开关）保存不打断当前会话，仅在页内提示保存成功。
-      const baseline = connectionBaselineRef.current
-      const connectionChanged =
-        baseline === null ||
-        baseline.flaskBaseUrl !== settings.flaskBaseUrl ||
-        baseline.backendConnection !== settings.backendConnection
+      const connectionChanged = connectionBaselineRef.current !== flaskBaseUrl
       if (connectionChanged) {
-        await logout('设置已保存，请重新登录。')
+        // 设置保存已完成旧凭据与任务流隔离；这里只清本地会话，不向新服务器登出。
+        requestRef.current.provider += 1
+        requestRef.current.diagnostics += 1
+        await clearLocalSession('设置已保存，请重新登录。')
         navigate('/login', { replace: true })
         return
       }
+      connectionBaselineRef.current = flaskBaseUrl
+      setSettings({ ...settings, flaskBaseUrl })
       setSavedMessage('设置已保存。')
     } catch (caughtError) {
-      setError(handleApiError(caughtError))
+      setSaveError(handleApiError(caughtError))
     } finally {
       setSaving(false)
     }
@@ -241,13 +273,13 @@ export function SettingsView(): React.JSX.Element {
 
   async function exportDiagnostics(): Promise<void> {
     setExportingDiagnostics(true)
-    setError(null)
+    setExportError(null)
     setDiagnosticsMessage('')
     try {
       const exportPath = await easyfillApi.system.exportDiagnostics()
       setDiagnosticsMessage(`诊断已导出：${exportPath}`)
     } catch (caughtError) {
-      setError(handleApiError(caughtError))
+      setExportError(handleApiError(caughtError))
     } finally {
       setExportingDiagnostics(false)
     }
@@ -256,18 +288,8 @@ export function SettingsView(): React.JSX.Element {
   function updateSettings(nextSettings: AppSettings): void {
     setSettings(nextSettings)
     setUrlError('')
-    // 表单再次被编辑后，上一次"保存成功"的提示不再准确，随之清空。
+    setSaveError(null)
     setSavedMessage('')
-  }
-
-  if (loading) return <LoadingState label="正在读取客户端设置" />
-
-  if (!settings || !provider || !diagnostics) {
-    return (
-      <Wrapper>
-        {error ? <ErrorPanel error={error} onRetry={() => void loadSettings()} /> : null}
-      </Wrapper>
-    )
   }
 
   return (
@@ -276,7 +298,7 @@ export function SettingsView(): React.JSX.Element {
         <div>
           <h1 className="settings-view__title">系统设置</h1>
           <p className="settings-view__description">
-            管理客户端公开配置，并核对直接分析所需的脱敏模型能力与任务诊断。
+            管理服务器地址与应用偏好，查看当前模型和本地任务诊断。
           </p>
         </div>
         <span className="settings-view__header-mark" aria-hidden="true">
@@ -284,28 +306,45 @@ export function SettingsView(): React.JSX.Element {
         </span>
       </header>
 
-      {error ? <ErrorPanel error={error} onRetry={() => void loadSettings()} /> : null}
-
       <div className="settings-view__grid">
-        {/* 客户端配置与后端连接共用左侧卡片，随同一次"保存设置"提交；仅连接配置
-            实际变化时才清除会话并跳转登录页，其余保存留在当前页并给出成功提示。 */}
-        <ClientSettingsForm
-          settings={settings}
-          urlError={urlError}
-          saving={saving}
-          savedMessage={savedMessage}
-          onChange={updateSettings}
-          onSubmit={saveSettings}
+        <div className="settings-view__resource" aria-busy={settingsLoading}>
+          {settingsLoading ? <LoadingState label="正在读取客户端设置" /> : null}
+          {settingsError ? <ErrorPanel error={settingsError} onRetry={retrySettings} /> : null}
+          {saveError ? <ErrorPanel error={saveError} /> : null}
+          {settings ? (
+            <ClientSettingsForm
+              settings={settings}
+              urlError={urlError}
+              saving={saving}
+              savedMessage={savedMessage}
+              onChange={updateSettings}
+              onSubmit={saveSettings}
+            />
+          ) : null}
+        </div>
+        <ProviderStatusPanel
+          provider={provider}
+          error={providerError}
+          checking={checking}
+          onCheck={refreshProvider}
         />
-        <ProviderStatusPanel provider={provider} checking={checking} onCheck={checkProvider} />
       </div>
 
-      <SystemDiagnosticsPanel
-        diagnostics={diagnostics}
-        exporting={exportingDiagnostics}
-        exportMessage={diagnosticsMessage}
-        onExport={() => void exportDiagnostics()}
-      />
+      <div className="settings-view__resource" aria-busy={diagnosticsLoading}>
+        {diagnosticsLoading ? <LoadingState label="正在读取本地诊断" /> : null}
+        {diagnosticsError ? (
+          <ErrorPanel error={diagnosticsError} onRetry={retryDiagnostics} />
+        ) : null}
+        {exportError ? <ErrorPanel error={exportError} /> : null}
+        {diagnostics ? (
+          <SystemDiagnosticsPanel
+            diagnostics={diagnostics}
+            exporting={exportingDiagnostics}
+            exportMessage={diagnosticsMessage}
+            onExport={() => void exportDiagnostics()}
+          />
+        ) : null}
+      </div>
 
       <aside className="settings-view__security">
         <span className="settings-view__security-mark" aria-hidden="true">
@@ -314,7 +353,7 @@ export function SettingsView(): React.JSX.Element {
         <div>
           <p className="settings-view__security-title">敏感凭据不在此页面处理</p>
           <p className="settings-view__security-copy">
-            认证凭据由主进程安全管理，Renderer 只能读取脱敏状态，不能查看或编辑凭据内容。
+            认证凭据由应用安全保存，此页面仅展示认证状态，不能查看或编辑凭据内容。
           </p>
         </div>
       </aside>

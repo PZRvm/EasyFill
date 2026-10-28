@@ -178,14 +178,6 @@ function renderReviewView(): void {
   )
 }
 
-// 应用设置默认夹具：mock 连接模式（预告条保留 Mock 说明；real 分叉用例单独覆写）
-const mockSettings = {
-  flaskBaseUrl: 'http://127.0.0.1:5000',
-  backendConnection: 'mock' as const,
-  localDataPath: '/mock/EasyFill',
-  autoCheckUpdates: false
-}
-
 describe('填写审核 SourceReference 工作台', () => {
   beforeAll(() => {
     HTMLDialogElement.prototype.showModal = function showModal(): void {
@@ -200,7 +192,6 @@ describe('填写审核 SourceReference 工作台', () => {
     vi.clearAllMocks()
     apiMocks.tasks.get.mockResolvedValue(reviewTask)
     apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
-    apiMocks.settings.get.mockResolvedValue(mockSettings)
   })
 
   afterEach(() => cleanup())
@@ -284,10 +275,9 @@ describe('填写审核 SourceReference 工作台', () => {
     expect(await screen.findByText('风险字段页')).toBeInTheDocument()
   })
 
-  it('real 模式真实链路：确认成功进入结果页', async () => {
-    // 阶段 7 步骤 6：WRITE_PENDING 过渡拦断已退役——real 模式确认经 Main 完成真实
+  it('确认成功进入结果页', async () => {
+    // 确认经 Main 完成真实
     // 写入与服务端收口后返回 completed，页面导航去结果页。
-    apiMocks.settings.get.mockResolvedValue({ ...mockSettings, backendConnection: 'real' })
     apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
     const user = userEvent.setup()
     renderReviewView()
@@ -361,7 +351,6 @@ describe('阶段 7 审核页增强：覆盖确认 / 敏感徽标 / 不可识别�
     vi.clearAllMocks()
     apiMocks.tasks.get.mockResolvedValue(reviewTask)
     apiMocks.tasks.confirm.mockResolvedValue({ ...reviewTask, status: 'completed' })
-    apiMocks.settings.get.mockResolvedValue(mockSettings)
   })
 
   afterEach(() => cleanup())
@@ -424,17 +413,7 @@ describe('阶段 7 审核页增强：覆盖确认 / 敏感徽标 / 不可识别�
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
-  it('mock 模式预告条保留 Mock 演示说明', async () => {
-    renderReviewView()
-
-    expect(
-      await screen.findByText(/预计生成 “奖学金申请_已填写\.xlsx”，Mock 阶段不会写入真实磁盘。/)
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/确认后将生成/)).not.toBeInTheDocument()
-  })
-
-  it('real 模式预告条改为新文件生成说明', async () => {
-    apiMocks.settings.get.mockResolvedValue({ ...mockSettings, backendConnection: 'real' })
+  it('预告新文件生成与原件保留，不读取连接设置', async () => {
     renderReviewView()
 
     expect(
@@ -442,7 +421,8 @@ describe('阶段 7 审核页增强：覆盖确认 / 敏感徽标 / 不可识别�
         /确认后将生成 “奖学金申请_已填写\.xlsx”（新文件，原始模板保持不变）。/
       )
     ).toBeInTheDocument()
-    expect(screen.queryByText(/Mock 阶段不会写入真实磁盘/)).not.toBeInTheDocument()
+    expect(apiMocks.settings.get).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Mock|演示/)).not.toBeInTheDocument()
   })
 
   it('敏感字段显示徽标且切换筛选后行仍可见', async () => {

@@ -32,7 +32,6 @@ const apiMocks = vi.hoisted(() => ({
   system: { copyText: vi.fn() },
   settings: {
     get: vi.fn().mockResolvedValue({
-      backendConnection: 'mock',
       localDataPath: '/mock/EasyFill',
       flaskBaseUrl: '',
       autoCheckUpdates: false
@@ -177,7 +176,7 @@ describe('任务结果与产物导出', () => {
 
   afterEach(() => cleanup())
 
-  it('展示来源覆盖率、版本清单和 Mock 说明，不提供知识回写', async () => {
+  it('展示来源覆盖率、版本清单和产物说明，不提供知识回写', async () => {
     renderResultView()
 
     expect(await screen.findByText('来源覆盖率')).toBeInTheDocument()
@@ -189,41 +188,63 @@ describe('任务结果与产物导出', () => {
     expect(screen.getByText(/当前结果版本 v2/)).toBeInTheDocument()
     expect(screen.getByRole('radiogroup', { name: '选择导出的结果版本' })).toBeInTheDocument()
     expect(screen.getByLabelText('导出版本 v2 奖学金申请_已填写_v2.xlsx')).toBeChecked()
-    // mock 模式（默认设置快照）保留 Mock 演示说明：演示产物是原件的未填写副本。
-    expect(
-      screen.getByText(/Mock 说明：演示链路生成的结果是原始模板的未填写副本/)
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/真实已填写文件副本/)).not.toBeInTheDocument()
+    expect(screen.getByText(/导出所选版本已保存的文件副本/)).toBeInTheDocument()
+    expect(screen.queryByText(/Mock 说明|真实已填写文件副本/)).not.toBeInTheDocument()
     // 旧知识回写面板已删除，页面不再出现任何回写入口。
     expect(screen.queryByText(/回写/)).not.toBeInTheDocument()
     expect(apiMocks.tasks.export).not.toHaveBeenCalled()
   })
 
-  // 文案模式感知【阶段 7 步骤 7】：导出说明条按 backendConnection 分叉——real 模式
-  // 如实说明导出真实已填写文件，不再出现 Mock 演示说明（经 preload settings 读取）。
-  it('real 连接模式下导出说明为真实填写文案，不出现 Mock 说明', async () => {
-    apiMocks.settings.get.mockResolvedValueOnce({
-      backendConnection: 'real',
-      localDataPath: '/mock/EasyFill',
-      flaskBaseUrl: '',
-      autoCheckUpdates: false
+  it('展示历史产物按保存文件导出，不读取当前连接设置', async () => {
+    renderResultView()
+
+    expect(await screen.findByText(/导出所选版本已保存的文件副本/)).toBeInTheDocument()
+    expect(screen.getByText('结果文件已登记')).toBeInTheDocument()
+    expect(screen.queryByText(/真实已填写文件副本/)).not.toBeInTheDocument()
+    expect(apiMocks.settings.get).not.toHaveBeenCalled()
+  })
+
+  it('任务当前绑定变化时，报告仍展示原版本保存的模型四元组', async () => {
+    apiMocks.tasks.get.mockResolvedValue({
+      ...completedTask,
+      providerBinding: {
+        providerId: 'bailian',
+        modelId: 'qwen3.8-flash',
+        adapterVersion: '2.0.0',
+        capabilityVersion: 'current-capability'
+      }
     })
     renderResultView()
 
-    expect(await screen.findByText(/真实已填写文件副本/)).toBeInTheDocument()
-    expect(screen.getByText(/原始模板 奖学金申请\.xlsx 始终保持不变/)).toBeInTheDocument()
-    expect(screen.queryByText(/Mock 说明/)).not.toBeInTheDocument()
+    const context = await screen.findByRole('region', { name: '分析上下文' })
+    expect(within(context).getByText('mock')).toBeInTheDocument()
+    expect(within(context).getByText('mock-model')).toBeInTheDocument()
+    expect(within(context).getByText('1.0.0')).toBeInTheDocument()
+    expect(within(context).queryByText('qwen3.8-flash')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('导出版本 v1 奖学金申请_已填写.xlsx')).toBeInTheDocument()
   })
 
-  // 设置读取失败的安全默认：保持 mock 文案，不宣称真实填写能力（与审核页同口径）。
-  it('设置读取失败时导出说明回落 mock 文案（安全默认）', async () => {
-    apiMocks.settings.get.mockRejectedValueOnce(new Error('settings unavailable'))
+  it('完成任务缺少主产物时不显示成功或提供导出', async () => {
+    apiMocks.tasks.get.mockResolvedValue({ ...completedTask, artifacts: [] })
     renderResultView()
 
     expect(
-      await screen.findByText(/Mock 说明：演示链路生成的结果是原始模板的未填写副本/)
+      await screen.findByText('未找到可用的结果产物，请返回任务列表检查任务。')
     ).toBeInTheDocument()
-    expect(screen.queryByText(/真实已填写文件副本/)).not.toBeInTheDocument()
+    expect(screen.queryByText('结果文件已登记')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /导出结果/ })).not.toBeInTheDocument()
+    expect(apiMocks.tasks.export).not.toHaveBeenCalled()
+  })
+
+  it('导出未返回有效保存引用时显示可重试错误', async () => {
+    const user = userEvent.setup()
+    apiMocks.tasks.export.mockResolvedValueOnce('')
+    renderResultView()
+
+    await user.click(await screen.findByRole('button', { name: '导出结果 v2' }))
+    expect(await screen.findByText('未收到文件保存结果，请重试导出。')).toBeInTheDocument()
+    expect(screen.queryByText(/导出完成/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重试' })).toBeEnabled()
   })
 
   it('默认导出最新版本，切换版本后按所选 artifactId 导出', async () => {

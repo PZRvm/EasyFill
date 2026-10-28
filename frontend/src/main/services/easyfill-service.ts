@@ -48,7 +48,11 @@ import { createProviderApi } from '../apis/provider-api'
 import { createTaskApi, mapAnalysisResult, mapRemoteTaskError } from '../apis/task-api'
 import type { ResumeFieldSubmission } from '../apis/task-api'
 import { MIGRATIONS, closeDatabase, nowCstIso, openDatabase } from '../database'
-import { getOrCreateInstallId } from '../database/repositories/app-meta-repository'
+import {
+  getOrCreateInstallId,
+  readClientSettings,
+  writeClientSettings
+} from '../database/repositories/app-meta-repository'
 import { getActiveAnalysisVersion } from '../database/repositories/analysis-version-repository'
 import {
   getLibraryEntriesByIds,
@@ -84,37 +88,26 @@ import {
   listTaskEvents
 } from '../database/repositories/task-record-repository'
 import type { NewTaskEvent } from '../database/repositories/task-record-repository'
-import { mockProvider, mockSession, mockSettings } from '../mocks/mock-fixtures'
 import {
-  analysisFailureForScenario,
-  applyAnalysisFailure,
   applyFileCollectionChanged,
   applyPromptChanged,
-  buildDecisions,
-  buildFieldDraft,
-  buildFormSchema,
-  buildGenerationMarkdown,
-  chunkFieldDraftText,
   completedAnalysisSteps,
   completedGenerationSteps,
   computeFileSetHash,
   computePromptHash,
-  defaultProviderBinding,
   deriveDraftTaskState,
   generationArtifactFileName,
-  generationFailureForScenario,
   generationStepsAt,
   initialStepsForTaskType,
   retryableForErrorCode,
   reviewStatusFor,
   stepsAt,
   stepsForReviewPhase
-} from './analysis-mock-engine'
-import type { MockScenario } from './analysis-mock-engine'
+} from './task-state'
+import { resolveClientSettings } from './client-settings'
 import { createLibraryFileStore } from './library-file-store'
 import type { LibraryFileStore } from './library-file-store'
 // form-schema 模块【阶段 6 步骤 3】（只读复用）：目标 Excel 真实读取与 Form Schema
-// 构建。别名导入避免与 mock 引擎的同名夹具构造（buildFormSchema(taskId, name, version)）混淆。
 import {
   buildFormSchema as buildWorkbookFormSchema,
   loadWorkbookFromBytes,
@@ -132,7 +125,6 @@ import type { FilledFieldWrite } from './excel-writer/write-filled-workbook'
 // 值语义等价判定公共纯函数【阶段 8 步骤 2 交付，本层消费】：写入一致性校验与
 // 同版本重试的幂等复用判定（filledOutputAlreadyMaterialized）同源共用一套口径。
 import { compareCellValue } from './excel-writer/compare-cell-value'
-// 确定性校验器【阶段 8 步骤 2 交付，本层消费不修改】：confirm 链路（mock/real
 // 双轨归一）在写入成功后执行五类规则——validateFill 四类值规则（纯同步）+
 // validateWriteConsistency 读回核对（输出字节由本层读取后传入，读回失败如实上抛）。
 import { validateFill, validateWriteConsistency } from './fill-validator/validate-fill'
@@ -142,14 +134,12 @@ import { readOutputMatrix } from './output-preview/read-output-matrix'
 import { buildFilledOutputFileName, buildFilledReportFileName } from './excel-writer/output-naming'
 import {
   GenerationStreamSessions,
-  type GenerationStreamListener,
-  type RawGenerationStreamEvent
+  type GenerationStreamListener
 } from './generation-stream-session'
 import { OpenEventStream, StreamPumpDomain, consumeSseStream } from './stream-pump'
 import {
   FieldDraftStreamSessions,
-  type FieldDraftStreamListener,
-  type RawFieldDraftStreamEvent
+  type FieldDraftStreamListener
 } from './field-draft-stream-session'
 
 /**
@@ -171,24 +161,9 @@ import {
 } from './task-file-store'
 import type { TaskFileStore } from './task-file-store'
 
-// EasyFill 核心服务（阶段 2 步骤 6）：任务域从内存 Mock 切换为真实 SQLite 仓储 +
-// 任务文件存储 + 分析 Mock 引擎。SQLite 是任务数据唯一事实来源——本类不持有任何
-// 任务内存态字段，每次状态推进都是"load → 引擎计算 → saveAggregate → 读回"；
-// 文件选择走真实系统对话框，取消返回 FILE_SELECTION_CANCELLED 且不写任何行。
-//
-// IPC 边界零变化：方法名、入参与出参与退役前的内存 Mock 服务完全一致；文件/对话框
-// 相关方法因真实 I/O 改为 async（IPC Handler 本就 await action，Renderer 无感知）。
-//
-// 内存态边界（仅允许四类）：session（鉴权 Mock 至阶段 4）、settings（仅两项可编辑值，
-// localDataPath 由数据根实时派生）、scenario（场景开关）、generationStreams（生成流式
-// 会话——实时增量只在内存与推送流中，绝不写 SQLite，计划 §2.2 数据原则）。任务与
-// 资料库数据一律查库。
-//
-// 阶段 4 扩展：任务类型分叉（生成任务无目标表/Form Schema/字段决策，confirmTask
-// 为生成入口）、任务提示词（analysis_version.prompt 唯一存储点，修改即新版本）、
-// 重新执行（startRerun 编辑态 → 输入变化派生新版本完整重跑）、产物正文读取
-// （readArtifactContent，1MB 截断）与组装态韧性（副本缺失 FILE_MISSING 文件级
-// 错误 + 资料库回链 libraryOrigin，均不抛异常保证页面可打开）。
+// 核心服务编排真实 Flask 请求、受控本地文件和 SQLite 聚合。
+// 任务与资料库数据一律查库；内存仅保存当前会话、公开配置与可中止的流会话。
+// 文件选择走系统对话框，取消不落任务文件；路径、凭据和字节不越过 Preload 边界。
 
 /** 打开对话框选项（与 electron OpenDialogOptions 的交集，properties 只取打开语义）。 */
 export interface EasyFillOpenDialogOptions {
@@ -220,27 +195,15 @@ export interface EasyFillServiceOptions {
   tasksRootDir: string
   /** 资料库副本根目录（可选）：提供时纳入 storageBytes 统计口径。 */
   libraryRootDir?: string
-  scenario?: MockScenario
   dialogs?: EasyFillDialogs
-  /**
-   * 后端 HTTP 传输实现注入位【阶段 5 步骤 9】：real 模式经 BackendClient 发起请求，
-   * 生产缺省 Node 内置 fetch；单测注入桩以验证 mock|real 模式分派（mock 不发请求）。
-   */
+
   fetch?: typeof globalThis.fetch
   /**
-   * safeStorage 适配器注入位【阶段 5 步骤 10】：real 模式 Token 加密落盘用；
+   * safeStorage 适配器注入位【阶段 5 步骤 10】：真实后端 Token 加密落盘用；
    * 生产缺省延迟加载 Electron safeStorage，单测注入确定性桩避免依赖原生模块。
    */
   safeStorage?: SafeStorageAdapter
-  /**
-   * mock 生成流的事件间隔（毫秒）【SSE 流式改造批次·步骤 8】：生产默认 30
-   * （进度页可观察逐段渲染）；单测注入 0 消除等待、E2E 显式设置保证时序稳定。
-   */
-  mockStreamIntervalMs?: number
 }
-
-/** 一次性文件读取失败注入的 task_event 标记（替代 mock 时代的内存去重集合）。 */
-const FILE_READ_FAILURE_EVENT = 'mock_file_read_failure_injected'
 
 /** 单个任务文件物理副本清理失败的审计事件类型。 */
 const FILE_CLEANUP_FAILED_EVENT = 'task_file_cleanup_failed'
@@ -260,29 +223,10 @@ const FILE_MISSING_ERROR_CODE = 'FILE_MISSING'
 /** 覆盖确认审计登记失败降级的 task_event 类型（审计尽力而为，不阻断已完成的确认）。 */
 const OVERWRITE_AUDIT_FAILED_EVENT = 'overwrite_confirm_audit_failed'
 
-/**
- * 写入一致性无法核对时的降级 issue【阶段 8 步骤 3 裁决】：输出文件读回失败
- * （物理缺失/损坏/非 xlsx——mock 演示链路的原件字节副本占位即此形态）按
- * FILE_UNREADABLE 语义处理，但此时写入已成功、任务状态不能丢——如实降级为
- * 一条任务级 warning（不虚构核对通过），不阻断完成；用户可导出产物自行复核。
- */
 const WRITE_CONSISTENCY_UNREADABLE_ISSUE: ValidationIssue = {
   type: 'write_consistency',
   severity: 'warning',
   message: '写入一致性无法核对（输出文件读取失败），请导出结果文件后自行复核'
-}
-
-/**
- * mock 演示链路的写一致性口径【审查 B1 裁决，2026-09-08】：mock 输出恒为
- * 原件字节副本占位（非写入器产物），逐格值核对在该语境不适用——无论原件
- * 是否可按 xlsx 读回，一律收敛为这条解释性 warning，不产出"请返回审核复核"
- * 却无用户修复路径的逐字段 error（真实链路仍对写入器产物逐格核对）。
- */
-const MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE: ValidationIssue = {
-  type: 'write_consistency',
-  severity: 'warning',
-  message:
-    'Mock 演示链路的输出产物为原件副本占位（未执行真实写入），写入一致性核对不适用；真实链路由写入器产物逐格核对。'
 }
 
 /** 产物正文读取上限（1MiB = 1_048_576 字节）：超出截断并置 truncated=true
@@ -341,18 +285,6 @@ function collectTaskFiles(state: FillTaskState): TaskFile[] {
   )
 }
 
-/**
- * 按服务端元凶信息标记来源文件【R1 提取，prepare/confirm 远程失败共用】：
- * 服务端文件级错误（FILE_UNREADABLE 等）在 details.file_name 里点名元凶文件
- * （如图片类 MarkItDown 提不出文本），此时只把该文件标 failed + 错误、其余文件
- * 统一回 pending 并清错误（prepare 侧入口文件本就 pending、confirm 侧从 ready
- * 回 pending，两处口径合一），避免无辜文件陪绑红字。
- * 无点名信息时的口径两处刻意不同，由 noCulprit 显式声明、不得互相混用：
- * - 'all-failed'（prepare）：整批标 failed + 错误，对齐 mock 读取失败口径，
- *   retryTask 会走"文件回 pending、回 draft"分支重新准备；
- * - 'untouched'（confirm）：文件态不动——generate-output 阶段失败多为超时等
- *   非文件错误，文件在 prepare 已验证就绪，不制造文件级红字。
- */
 function markFilesByCulprit(
   files: readonly TaskFile[],
   error: EasyFillError,
@@ -384,11 +316,6 @@ function cancelledSelectionError(): EasyFillError {
   return taskError('FILE_SELECTION_CANCELLED', '已取消文件选择', false)
 }
 
-/**
- * 生成触发的本地 analyzing 快照【SSE 流式改造批次·步骤 8，real/mock 共用形状】：
- * 202 受理（或 mock 等价触发）后立即落库并返回给 Renderer——进度页可马上进入，
- * 生成本体在 Main 后台流式推进（生成期间状态恒为 analyzing）。
- */
 function generationAnalyzingState(current: FillTaskState, now: string): FillTaskState {
   return {
     ...current,
@@ -400,44 +327,6 @@ function generationAnalyzingState(current: FillTaskState, now: string): FillTask
   }
 }
 
-/**
- * 把 Markdown 按行切块（保留行尾换行、跳过空块），供 mock 生成流逐 delta 输出：
- * 切块拼接结果与原文逐字符一致（诚实性：增量即产物原文，不加工）。
- */
-function chunkMarkdownByLine(markdown: string): string[] {
-  const lines = markdown.split('\n')
-  const chunks: string[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    const chunk = index === lines.length - 1 ? lines[index] : `${lines[index]}\n`
-    if (chunk !== '') chunks.push(chunk)
-  }
-  return chunks
-}
-
-/** 可取消的毫秒等待（生成流泵的事件间隔；abort 后立即返回，用于页面离场中止泵）。 */
-function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const finish = (): void => {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', finish)
-      resolve()
-    }
-    const timer = setTimeout(finish, ms)
-    signal.addEventListener('abort', finish)
-  })
-}
-
-/**
- * 服务端分析节点 phase → 本地填表步骤条的呈现映射表【阶段 6 步骤 11，口径登记】：
- * - verify_files → submit-batch running / progress 58（服务端校验整批上传）；
- * - adapt_inputs → direct-analysis running / progress 64（来源适配属分析前段，
- *   不回退步骤条——触发快照已定位 direct-analysis running）；
- * - analyze_output → direct-analysis running / progress 70（唯一模型调用节点）；
- * - validate → validate-output running / progress 76（结构化输出校验）。
- * progress 数值沿 mock 口径在 56（触发快照）与 82（决策产出）之间单调递进；
- * generate_output 不在填表流出现，无映射（收到即忽略）。
- */
 const ANALYSIS_PHASE_PRESENTATION: Partial<
   Record<GenerationStreamPhase, { stepId: string; progress: number }>
 > = {
@@ -558,14 +447,6 @@ function appendActivity(
   return { ...state, activities }
 }
 
-/**
- * 仓储读回后的状态归一：还原 mock 语义的 error.retryable + 容量退役兼容。
- *
- * 容量门禁移除（2026-09）后的历史快照兼容：presentation_json 里可能仍存有
- * contextBudget 字段与 checking_context 状态（契约已删除，严格 Schema 会拒绝）。
- * 读回时就地降级——contextBudget 丢弃、checking_context 视为"文件已就绪的
- * draft"（新流程下用户直接点开始即可，行为无损）。
- */
 function repairStateFidelity(state: FillTaskState): FillTaskState {
   if (state.error) {
     state.error = { ...state.error, retryable: retryableForErrorCode(state.error.code) }
@@ -592,7 +473,6 @@ function repairStateFidelity(state: FillTaskState): FillTaskState {
 export class EasyFillService {
   private readonly db: Database.Database
   private readonly store: TaskFileStore
-  private readonly scenario: MockScenario
   private readonly injectedDialogs?: EasyFillDialogs
   private readonly dbPath: string
   /** 应用数据根（库文件所在目录；生产即 userData）：可写探针与 localDataPath 派生依据。 */
@@ -601,19 +481,19 @@ export class EasyFillService {
   private readonly tasksRootDir: string
   /** 资料库副本根（可选）：提供时纳入 storageBytes 统计口径。 */
   private readonly libraryRootDir: string | undefined
-  /** real 模式 HTTP 传输实现（生产缺省 Node 内置 fetch；单测注入桩）。 */
+  /** 真实后端 HTTP 传输实现（生产缺省 Node 内置 fetch；单测注入桩）。 */
   private readonly injectedFetch?: typeof globalThis.fetch
-  /** 会话 Token 安全存储（real 模式鉴权链路消费；mock 模式不触碰）。 */
+
   private readonly credentialStore: CredentialStore
   // ---- 以下为允许的内存态：会话、设置与场景；任务/资料库数据一律查库 ----
   private session: Session | null = null
-  // 设置内存态只保留三项可编辑值（含阶段 5 的连接模式）；localDataPath 由 Main 从
-  // 数据根实时派生（只读）。mockSettings 夹具仅提供默认值，其 localDataPath 不被消费。
-  private settings: AppSettingsUpdateInput = {
-    flaskBaseUrl: mockSettings.flaskBaseUrl,
-    backendConnection: mockSettings.backendConnection,
-    autoCheckUpdates: mockSettings.autoCheckUpdates
-  }
+  /** 公开配置来自专用 KV；路径和秘密始终在其他边界管理。 */
+  private settings: AppSettingsUpdateInput
+  private configurationError?: EasyFillError
+  private connectionEpoch = 0
+  private changingConnection = false
+  private credentialMutations: Promise<void> = Promise.resolve()
+
   private closed = false
   /** 惰性创建的资料库副本存储：首次从资料库加入来源材料时才构造（见 resolveLibraryStore）。 */
   private libraryFileStore?: LibraryFileStore
@@ -631,7 +511,9 @@ export class EasyFillService {
   private readonly generationPumps = new StreamPumpDomain(
     '生成流',
     '生成失败落库未完成',
-    (taskId, error) => this.failGenerationIfActive(taskId, error as EasyFillError)
+    (taskId, error) => this.failGenerationIfActive(taskId, error as EasyFillError),
+    undefined,
+    () => this.connectionEpoch
   )
   private readonly analysisPumps = new StreamPumpDomain(
     '分析流',
@@ -641,7 +523,9 @@ export class EasyFillService {
         taskId,
         context as NonNullable<FillTaskState['formSchema']>,
         error as EasyFillError
-      )
+      ),
+    undefined,
+    () => this.connectionEpoch
   )
   /**
    * 字段草稿流式会话登记表【风险字段 AI 草稿批次·步骤 4】：每任务一条内存会话
@@ -660,7 +544,9 @@ export class EasyFillService {
         message: '草稿流后台执行异常，已停止接收（可重试）',
         retryable: true
       })
-    }
+    },
+    undefined,
+    () => this.connectionEpoch
   )
   /**
    * 任务状态变更监听器【用户实测反馈 2026-09-06】：后台执行体（分析泵）改变任务
@@ -668,50 +554,38 @@ export class EasyFillService {
    * 只能靠轮询（30s 预算 < 真实百炼分析时长），完成后停在进度页不自动跳转。
    */
   private readonly taskStateListeners = new Set<TaskStateListener>()
-  /** mock 生成流的事件间隔（毫秒）：生产默认 30，单测注入 0 消除等待。 */
-  private readonly mockStreamIntervalMs: number
 
   constructor(options: EasyFillServiceOptions) {
-    this.scenario = options.scenario ?? 'success'
     this.injectedDialogs = options.dialogs
     this.injectedFetch = options.fetch
-    this.mockStreamIntervalMs = options.mockStreamIntervalMs ?? 30
     this.dbPath = options.dbPath
     this.dataRootDir = dirname(options.dbPath)
     this.tasksRootDir = options.tasksRootDir
     this.libraryRootDir = options.libraryRootDir
-    // real 模式 Token 存储落在数据根（与库文件同目录），safeStorage 适配器可注入
     this.credentialStore = createCredentialStore({
       dataRootDir: this.dataRootDir,
       safeStorage: options.safeStorage
     })
-    // E2E / 本地联调注入位【阶段 5 步骤 10】：环境变量覆盖初始连接设置（backendConnection
-    // 与 flaskBaseUrl）。选择环境变量而非设置持久化，是现有代码侵入最小的方案——
-    // E2E 的 electron.launch 可直接注入 env，Main 装配（index.ts）零改动；生产环境
-    // 不设置这两个变量，行为与默认夹具完全一致。非法 URL 直接抛错（fail-fast，
-    // 不静默吞掉显式配置错误）；连接模式只接受 'real'|'mock'，其余值回落默认。
-    const envConnection = process.env['EASYFILL_BACKEND_CONNECTION']
-    const envBaseUrl = process.env['EASYFILL_FLASK_BASE_URL']
-    if (envConnection !== undefined || envBaseUrl !== undefined) {
-      this.settings = appSettingsUpdateInputSchema.parse({
-        flaskBaseUrl: envBaseUrl ?? mockSettings.flaskBaseUrl,
-        backendConnection:
-          envConnection === 'real' || envConnection === 'mock'
-            ? envConnection
-            : mockSettings.backendConnection,
-        autoCheckUpdates: mockSettings.autoCheckUpdates
-      })
-    }
-    // 服务自己打开数据库并执行迁移；close() 统一关闭连接。
-    // 重启持久化测试依赖"同一路径先后构造两次服务"验证跨实例可见性。
     this.db = openDatabase(options.dbPath)
-    this.store = createTaskFileStore(options.tasksRootDir)
+    try {
+      const persisted = readClientSettings(this.db)
+      this.configurationError = persisted.error
+      this.settings = resolveClientSettings(
+        persisted.settings,
+        process.env['EASYFILL_FLASK_BASE_URL']
+      )
+      this.store = createTaskFileStore(options.tasksRootDir)
+    } catch (error) {
+      closeDatabase(this.db)
+      throw error
+    }
   }
 
   /** 幂等关闭数据库连接（应用 before-quit 时调用）。 */
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.connectionEpoch += 1
     // 生成流与分析流是可能跨越 close 的后台任务：先中止订阅（泵体感知 abort 后
     // 不再写库），再关闭数据库连接，避免后台终态落库撞上已关闭的连接。
     // 三类后台泵（生成/分析/草稿）统一中止订阅（abort 后泵体不再写库/推送；
@@ -728,27 +602,16 @@ export class EasyFillService {
     }
   }
 
-  // ===== 启动检查（步骤 9 真实化）/ 会话（鉴权 Mock 至阶段 4）=====
-
-  /**
-   * 启动检查（真实探针 + 连接模式分派【阶段 5 步骤 9】）：
-   * - app-data：数据根目录写删临时文件探针；
-   * - task-storage：数据库连接与迁移结果——服务构造成功即代表 openDatabase（含迁移）
-   *   已通过，故正常路径恒 ready；真实初始化失败发生在构造期（Main 据此退出应用），
-   *   failed 路径由 local_startup_failure 场景注入保留；
-   * - client-capability：本地能力自检（分析引擎能力清单可解析即 ready）；
-   * - remote-provider：mock 模式明示"未连接真实后端"（场景注入保留 degraded 口径）；
-   *   real 模式真实探测 GET /api/health，失败置 failed 且消息如实携带错误码。
-   * canContinue 规则：app-data / task-storage 任一 failed 即 false（remote 降级不阻断）。
-   * 方法改为 async（real 模式探测是异步 I/O）：IPC Handler 本就 await action，零契约变化。
-   */
   async checkStartup(): Promise<StartupCheckResult> {
     this.assertOpen()
-    const injected = this.scenario === 'local_startup_failure'
-    const appDataWritable = !injected && this.probeDataRootWritable()
-    const taskStorageReady = !injected && this.db.open
-    const capabilityReady = !injected && this.localCapabilitiesReady()
+    const appDataWritable = this.probeDataRootWritable()
+    const taskStorageReady = this.db.open
+    const capabilityReady = this.localCapabilitiesReady()
     const remote = await this.checkRemoteProviderService()
+    if (this.configurationError) {
+      remote.status = 'degraded'
+      remote.message = this.configurationError.message
+    }
     const services: StartupCheckResult['services'] = [
       {
         id: 'app-data',
@@ -769,7 +632,7 @@ export class EasyFillService {
         label: '客户端能力',
         status: capabilityReady ? 'ready' : 'failed',
         message: capabilityReady
-          ? '容量检查与结构化校验能力可用'
+          ? '目标表读取、结构化校验和安全写入能力可用'
           : '客户端能力检查未通过，请重试启动检查'
       },
       {
@@ -784,34 +647,18 @@ export class EasyFillService {
       .every((service) => service.status !== 'failed')
     return { services, canContinue, checkedAt: nowIso() }
   }
-
-  /**
-   * remote-provider 检查项按 backendConnection 分派【阶段 5 步骤 9】：
-   * - mock：不发任何 HTTP 请求，文案必须明示 Mock 模式（不冒充真实后端）；
-   *   ai_timeout / provider_rejected 场景注入保留 degraded 口径（E2E 失败注入依赖）。
-   * - real：真实探测 GET /api/health（信封 data.status==='ok' 即健康）；失败置 failed，
-   *   消息如实携带错误码（传输层码或服务端业务码），不吞错、不谎报可用。
-   */
+  /** 后端健康探针不伪造 Provider 可用状态；模型状态由独立接口读取。 */
   private async checkRemoteProviderService(): Promise<{
     status: StartupServiceStatus
     message: string
   }> {
-    if (this.settings.backendConnection === 'real') {
-      try {
-        await createProviderApi({ client: this.backendClient() }).probeHealth()
-        return { status: 'ready', message: `已连接真实后端（${this.settings.flaskBaseUrl}）` }
-      } catch (error) {
-        const normalized = normalizeEasyFillError(error)
-        return {
-          status: 'failed',
-          message: `真实后端连接失败（${normalized.code}）：${normalized.message}`
-        }
-      }
+    try {
+      await createProviderApi({ client: this.backendClient() }).probeHealth()
+      return { status: 'ready', message: '已连接后端服务' }
+    } catch (error) {
+      const normalized = normalizeEasyFillError(error)
+      return { status: 'failed', message: normalized.message }
     }
-    const degraded = ['ai_timeout', 'provider_rejected'].includes(this.scenario)
-    return degraded
-      ? { status: 'degraded', message: 'Mock 模式：未连接真实后端（Mock Provider 暂不可用）' }
-      : { status: 'ready', message: 'Mock 模式：未连接真实后端（使用内置 Mock Provider）' }
   }
 
   /** 数据根目录可写探针：写入并删除一个带时间戳的临时文件，任何一步失败都视为不可写。 */
@@ -825,149 +672,130 @@ export class EasyFillService {
       return false
     }
   }
-
-  /** 本地能力自检：分析引擎依赖的能力清单（Provider 绑定与容量上限）可解析即视为可用。 */
+  /** 本地只检查客户端实际提供的格式白名单，不依赖远程模型或容量夹具。 */
   private localCapabilitiesReady(): boolean {
-    const binding = defaultProviderBinding()
     return (
-      Boolean(binding.providerId && binding.modelId) &&
-      (mockProvider.capabilities.maxContext ?? 0) > 0
+      Object.keys(SOURCE_FILE_WHITELIST).length > 0 &&
+      Object.keys(TARGET_WORKBOOK_WHITELIST).length > 0
     )
   }
 
-  /**
-   * 注册【阶段 5 步骤 10 真实化】：按连接模式分派——real 经 auth-api 调后端并把
-   * Token 存 credential-store（safeStorage 加密），成功才建立本地会话；mock 保持
-   * 既有内存夹具行为。返回类型为联合：IPC Handler 本就 await action，Renderer 零
-   * 感知；mock 分支同步返回保证既有单测调用形态不变。
-   */
-  register(input: RegisterInput): Session | Promise<Session> {
+  /** 注册统一交由服务器签发会话。 */
+  register(input: RegisterInput): Promise<Session> {
     this.assertOpen()
-    if (this.settings.backendConnection === 'real') {
-      return this.registerRemote(input)
-    }
-    this.session = {
-      ...clone(mockSession),
-      user: { ...clone(mockSession.user), account: input.account, displayName: input.displayName }
-    }
-    return clone(this.session)
+    return this.registerRemote(input)
   }
 
-  /** real 模式注册：后端失败原样抛出（本地会话保持未建立），成功写入会话并返回。 */
+  /** 真实后端注册：后端失败原样抛出（本地会话保持未建立），成功写入会话并返回。 */
   private async registerRemote(input: RegisterInput): Promise<Session> {
+    const epoch = this.connectionEpoch
     const session = await createAuthApi({
       client: this.backendClient(),
-      credentialStore: this.credentialStore
+      credentialStore: this.connectionCredentialStore()
     }).register(input)
+    if (epoch !== this.connectionEpoch || this.changingConnection)
+      throw taskError('AUTH_REQUIRED', '连接已变化，请重新登录', false)
     this.session = clone(session)
     return clone(session)
   }
-
-  login(input: LoginInput): Session | Promise<Session> {
+  /** 登录统一交由服务器校验；不存在本地固定身份。 */
+  login(input: LoginInput): Promise<Session> {
     this.assertOpen()
-    if (this.settings.backendConnection === 'real') {
-      return this.loginRemote(input)
-    }
-    if (this.scenario === 'auth_service_unavailable') {
-      throw taskError('AUTH_SERVICE_UNAVAILABLE', '登录服务暂时不可用，请检查连接后重试', true)
-    }
-    if (input.account === 'invalid@easyfill.local') {
-      throw taskError('AUTH_INVALID_CREDENTIALS', '账号或密码错误', false)
-    }
-    this.session = {
-      ...clone(mockSession),
-      user: { ...clone(mockSession.user), account: input.account }
-    }
-    return clone(this.session)
+    return this.loginRemote(input)
   }
 
-  /** real 模式登录：经 auth-api 换取 Token 并保存，Session 由映射层构造（见 auth-api 注释）。 */
+  /** 真实后端登录：经 auth-api 换取 Token 并保存，Session 由映射层构造（见 auth-api 注释）。 */
   private async loginRemote(input: LoginInput): Promise<Session> {
+    const epoch = this.connectionEpoch
     const session = await createAuthApi({
       client: this.backendClient(),
-      credentialStore: this.credentialStore
+      credentialStore: this.connectionCredentialStore()
     }).login(input)
+    if (epoch !== this.connectionEpoch || this.changingConnection)
+      throw taskError('AUTH_REQUIRED', '连接已变化，请重新登录', false)
     this.session = clone(session)
     return clone(session)
   }
-
-  /**
-   * 退出登录【阶段 5 步骤 10 真实化】：real 模式先请求后端撤销（logout 端点携带
-   * Bearer Token），后端确认后本地 Token 由 auth-api 清除；后端不可达时本地退出
-   * 仍必须完成（用户视角退出不该被远端故障卡死）——此时强制清理本地 Token，
-   * 服务端会话由 TTL 自然过期兜底。mock 模式维持仅清内存会话的既有行为。
-   */
-  logout(): void | Promise<void> {
+  /** 远程撤销失败仍完成本地退出。 */
+  logout(): Promise<void> {
     this.assertOpen()
-    if (this.settings.backendConnection === 'real') {
-      return this.logoutRemote()
-    }
-    this.session = null
+    return this.logoutRemote()
   }
 
+  /** 撤销只作用于发起时的服务器，迟到的退出响应不能清除新会话。 */
   private async logoutRemote(): Promise<void> {
+    const epoch = this.connectionEpoch
     try {
       await createAuthApi({
         client: this.backendClient(),
-        credentialStore: this.credentialStore
+        credentialStore: this.connectionCredentialStore()
       }).logout()
     } catch {
-      // 后端撤销失败：仍强制完成本地退出（清会话 + 清 Token），不把远端故障直达用户
-      await this.credentialStore.clearToken().catch(() => undefined)
+      // 远程撤销不可用时仍退出本地；服务端会话由自身 TTL 收口。
     }
-    this.session = null
+    if (epoch === this.connectionEpoch) await this.clearSession()
   }
 
   getSession(): Session | null {
     this.assertOpen()
-    this.assertSessionScenario()
     return this.session ? clone(this.session) : null
   }
-
-  clearSession(): void {
+  /** 清会话会隔离在途认证及流；凭据写入串行化避免切服后恢复旧 Token。 */
+  async clearSession(): Promise<void> {
+    // 既有行为口径（审查 N1 登记为产品裁决项）：中止泵与清会话但不落任务终态——
+    // 原服务器上仍在执行的任务本地停留 analyzing，重登后需用户手动取消/重试；
+    // 不自动置失败是为避免把"连接切换"伪装成"任务失败"。
     this.assertOpen()
+    this.connectionEpoch += 1
     this.session = null
+    this.generationPumps.abortAll()
+    this.analysisPumps.abortAll()
+    this.fieldDraftPumps.abortAll()
+    for (const taskId of listAllTaskIds(this.db)) {
+      this.generationStreams.clear(taskId)
+      this.fieldDraftStreams.clear(taskId)
+    }
+    await this.mutateCredentials(() => this.credentialStore.clearToken())
   }
 
   /**
    * 会话断言（公开方法）：任务域方法入口与 LibraryService 共用，
-   * 未登录统一 AUTH_REQUIRED，token_expired 场景清理会话并抛 AUTH_TOKEN_EXPIRED。
+   * 未登录统一 AUTH_REQUIRED；认证错误由真实后端和统一错误映射处理。
    */
   assertSession(): Session {
     this.assertOpen()
-    this.assertSessionScenario()
     if (!this.session) throw taskError('AUTH_REQUIRED', '请先登录后继续操作', false)
     return this.session
   }
 
-  private assertSessionScenario(): void {
-    if (this.scenario === 'token_expired') {
-      this.session = null
-      throw taskError('AUTH_TOKEN_EXPIRED', '登录状态已过期，请重新登录', false)
-    }
-  }
-
   // ===== 任务域：读取与草稿 =====
 
-  createTaskDraft(input: CreateTaskDraftInput): FillTaskState {
+  async createTaskDraft(input: CreateTaskDraftInput): Promise<FillTaskState> {
     const session = this.assertSession()
-    // 纵深防御：名称长度、提示词长度上限等过一遍创建契约【用户实测反馈】：提示词
-    // 建草稿时完全可选（先选文件后补提示词是合法顺序），生成任务的提示词必填
-    // 门禁收口在 prepareTaskFiles（准备文件侧），不再阻塞草稿建立。
+    const epoch = this.connectionEpoch
     const { name, taskType, prompt } = createTaskDraftInputSchema.parse(input)
+    // 先完成真实 Provider 探测，网络失败时不能残留半个本地草稿。
+    const provider = await this.getProviderStatus()
+    // 复核覆盖三类交错：连接切换（epoch）、会话整体退出（null）与同进程内直接
+    // 登录为另一账号（user.id 变化）——否则草稿会归属到已不存在的会话用户。
+    if (
+      epoch !== this.connectionEpoch ||
+      !this.session ||
+      this.session.user.id !== session.user.id
+    ) {
+      throw taskError('AUTH_REQUIRED', '连接已变化，请重新登录', false)
+    }
     const taskId = this.nextTaskId()
-    createTask(this.db, {
-      taskId,
-      ownerLocalId: session.user.id,
-      name,
-      taskType
-    })
-    // 草稿创建即保存版本 1 聚合【阶段 4】：taskType 经 fill_task 行落库（创建后不可
-    // 更改，读取路径不再垫默认值）；prompt 的唯一持久化位置是 analysis_version.prompt
-    // ——服务不持有任务内存态，纯草稿若不建版本行，提示词在首次文件操作前就会丢失。
-    const draft = deriveDraftTaskState(getTaskById(this.db, taskId), getTaskFiles(this.db, taskId))
-    const initial: FillTaskState = prompt ? { ...draft, prompt } : draft
-    this.saveTaskState(initial)
+    this.db.transaction(() => {
+      createTask(this.db, { taskId, ownerLocalId: session.user.id, name, taskType })
+      const draft = deriveDraftTaskState(getTaskById(this.db, taskId), [], {
+        providerId: provider.providerId,
+        modelId: provider.modelId,
+        adapterVersion: provider.adapterVersion,
+        capabilityVersion: provider.capabilityVersion
+      })
+      this.saveTaskState(prompt ? { ...draft, prompt } : draft)
+    })()
     return clone(this.loadTaskState(taskId))
   }
 
@@ -1027,7 +855,6 @@ export class EasyFillService {
 
     const current = this.loadTaskState(taskId)
     if (current.targetFile && current.targetFile.contentHash === copy.contentHash) {
-      // 相同内容复用：清理刚复制的冗余副本，返回既有行（对齐 mock：不递增版本）。
       await this.store.removeFile(copy.pathRef)
       return clone(current.targetFile)
     }
@@ -1232,7 +1059,6 @@ export class EasyFillService {
     }
 
     if (additions.length === 0) {
-      // 所选内容全部重复：返回复用后的唯一集合，不递增版本（对齐 mock）。
       return clone(current.sourceFiles ?? [])
     }
     const next = applyFileCollectionChanged(
@@ -1272,7 +1098,6 @@ export class EasyFillService {
     const capturedPathRef = getTaskFilePathRef(this.db, taskId, taskFileId)
     const current = this.loadTaskState(taskId)
     if (current.targetFile?.id === taskFileId) {
-      // 移除目标表：回退占位文案（对齐 mock），版本 +1 并清空结果域。
       const next = applyFileCollectionChanged(
         { ...current, originalFileName: MISSING_TARGET_FILE_NAME },
         nowIso()
@@ -1297,13 +1122,10 @@ export class EasyFillService {
   async prepareTaskFiles(taskId: string): Promise<FillTaskState> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
-    // 完整性门槛按任务类型分叉【阶段 4】：填表任务需要目标表 + 来源；生成任务没有
-    // 目标表概念（不构建 Form Schema 与字段决策），来源 ≥1 即可。
     if (current.taskType === 'generate') {
       // 生成任务提示词必填门禁【用户实测反馈】：草稿建立不再要求提示词（先选文件
-      // 后补提示词合法），但准备/容量检查前必须补齐——real 模式远程登记会把当前
+      // 后补提示词合法），但准备/容量检查前必须补齐——真实后端远程登记会把当前
       // prompt 原文提交后端（后端按 generate 必带 prompt 拒绝空值），在此前置拦截
-      // 避免注定失败的远程调用；mock 模式同口径，引擎生成也需要提示词。
       if (!current.prompt?.trim()) {
         throw taskError('TASK_PROMPT_REQUIRED', '生成任务必须填写任务提示词后才能准备文件', false)
       }
@@ -1316,15 +1138,10 @@ export class EasyFillService {
     if (!['draft', 'failed', 'cancelled', 'preparing_files'].includes(current.status)) {
       throw taskError('TASK_STATE_MISMATCH', '当前任务状态不能准备文件', false)
     }
-    // 韧性门禁【阶段 4】：物理副本缺失（组装态已置 failed + FILE_MISSING，见
-    // decorateResilientState）不允许进入准备——继续推进只会把缺失副本当作可读输入，
-    // 引导用户先移除缺失文件再重新选择。
     if (collectTaskFiles(current).some((file) => file.error?.code === FILE_MISSING_ERROR_CODE)) {
       throw taskError('TASK_FILES_NOT_READY', '存在物理副本缺失的文件，请移除后重新选择', false)
     }
     const now = nowIso()
-    // 基础推进：进入 preparing_files，全部文件置 ready（对齐 mock）。生成任务没有
-    // 目标表（setTargetFile 已拒绝），目标键按存在性条件展开。
     const base: FillTaskState = {
       ...current,
       status: 'preparing_files',
@@ -1341,48 +1158,6 @@ export class EasyFillService {
       })),
       updatedAt: now
     }
-
-    // 一次性读取失败注入：以 task_event 为持久标记（mock 时代是内存集合），
-    // 重启与 retry 后都不会重复注入，下一次 prepare 确定性恢复。
-    // real 模式两类任务都走真实后端【阶段 6 起填表任务接入远程登记与上传】，
-    // 失败注入来自服务端 FILE_* 错误，跳过本地注入。
-    const remoteTask = this.isRealBackend
-    if (
-      !remoteTask &&
-      this.scenario === 'file_read_failed' &&
-      !listTaskEvents(this.db, taskId).some((event) => event.eventType === FILE_READ_FAILURE_EVENT)
-    ) {
-      const sourceFiles = [...(base.sourceFiles ?? [])]
-      const failedIndex = Math.max(0, sourceFiles.length - 1)
-      sourceFiles[failedIndex] = {
-        ...sourceFiles[failedIndex],
-        status: 'failed',
-        error: taskError('TASK_FILE_READ_FAILED', '无法读取来源文件，请移除后重试', true)
-      }
-      const failed: FillTaskState = {
-        ...base,
-        sourceFiles,
-        status: 'failed',
-        progress: 18,
-        // 步骤条按类型分叉：生成任务定位到"适配来源材料"（四步序列首步），
-        // 填表任务保持既有"准备任务文件"。
-        steps:
-          current.taskType === 'generate'
-            ? generationStepsAt('adapt-inputs', 'failed')
-            : stepsAt('prepare-files', 'failed'),
-        error: taskError('TASK_FILE_READ_FAILED', '至少一个来源文件读取失败', true),
-        updatedAt: now
-      }
-      this.saveTaskState(failed)
-      appendTaskEvent(this.db, {
-        taskId,
-        eventType: FILE_READ_FAILURE_EVENT,
-        status: 'failed',
-        errorCode: 'TASK_FILE_READ_FAILED'
-      })
-      return clone(failed)
-    }
-
     const prepared: FillTaskState = {
       ...base,
       // 容量复核已移除【2026-09】：准备完成即回到 draft（文件全部就绪），
@@ -1395,34 +1170,35 @@ export class EasyFillService {
           : stepsAt('prepare-files', 'completed'),
       updatedAt: now
     }
-    // real 模式：两类任务都先完成远程登记与整批上传（容量精算已随 capacity-check
-    // 端点退役移除）——生成走既有远程准备，填表为阶段 6 新增（目标表在前整批上传）。
-    if (remoteTask) {
-      return current.taskType === 'generate'
-        ? this.prepareRemoteGenerationTask(current, prepared, now)
-        : this.prepareRemoteFormFillTask(current, prepared, now)
-    }
-    // prepare 完成时登记原件产物（original_excel 只增不改，同版本重复 prepare 幂等跳过；
-    // 生成任务无目标表，登记自然跳过）。
-    const { state, fact } = await this.registerOriginalArtifact(prepared, now)
-    this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
-    return this.loadTaskState(taskId)
+    return current.taskType === 'generate'
+      ? this.prepareRemoteGenerationTask(current, prepared, now)
+      : this.prepareRemoteFormFillTask(current, prepared, now)
   }
 
   /**
-   * real 模式生成任务的准备编排【容量复核已移除，2026-09】：一次 IPC 内完成远程两步——
-   * 1. createTask：client_task_id=本地任务 ID、task_type、file_set_hash=当前文件集
-   *    指纹、prompt 原文；相同指纹幂等命中，指纹变化（重新执行改提示词/文件集）
-   *    由服务端 restart_version 派生新 Analysis Version——与客户端"新版本完整重跑、
-   *    旧版本保留"的聚合语义一一对应。返回 task_id 写入 fill_task.remote_task_id
-   *    （该列由 updateTaskCore 维护，聚合更新路径不触碰）。
-   * 2. uploadTaskFiles：从 task_file 的 path_ref 解析受控副本绝对路径（只在 Main 内）
-   *    读取字节整批上传；服务端允许 created/files_received 重传，同输入重试天然幂等。
-   *    服务端容量精算端点（capacity-check）已按产品决策删除，上传完成即可 generate。
-   * 产出状态与 mock 口径对齐：progress 24、adapt-inputs completed。
-   * 任一远程步骤失败：任务落 failed（错误码经 mapRemoteTaskError 归一、按阶段定位
-   * 步骤条），错误原样抛给调用方。
+   * 服务端"无法原地续跑"状态的幂等命中守卫【重新执行死循环修复】：createTask 以
+   * (clientTaskId, fileSetHash, promptHash) 判定幂等——"重新执行"不改任何输入时
+   * 指纹与既有运行完全一致，服务端原样返回原任务（版本不变）。completed/failed/
+   * cancelled 终态封闭，analyzed（已产出分析结果）也只允许转 completed/cancelled：
+   * 这些状态下继续上传或触发 analyze/generate 都会被状态机以 TASK_INVALID_STATE
+   * 409 拒绝，任务本地落 failed 后再点"重新执行"仍是同输入死循环。此处提前拦截
+   * 并给出可操作指引；非终态幂等命中（created/files_received/analyzing/generating，
+   * 即同一运行的合法重试/幂等受理）不拦。生成任务无 analyzed 态，清单对其仅多防
+   * 一层。清单与 backend ALLOWED_TRANSITIONS 冻结表对齐，服务端新增状态时需同步。
    */
+  private assertRestartableCreated(created: { idempotent: boolean; status: string }): void {
+    if (
+      created.idempotent &&
+      ['completed', 'failed', 'cancelled', 'analyzed'].includes(created.status)
+    ) {
+      throw taskError(
+        'TASK_RERUN_INPUT_UNCHANGED',
+        '本次运行的文件与提示词与已结束或已产出结果的版本完全一致，服务端不会为相同输入创建新版本；请修改任务提示词或调整文件集合后再开始，即可生成新版本重新执行',
+        false
+      )
+    }
+  }
+
   private async prepareRemoteGenerationTask(
     current: FillTaskState,
     checking: FillTaskState,
@@ -1440,6 +1216,7 @@ export class EasyFillService {
         fileSetHash: computeFileSetHash(collectTaskFiles(current)),
         prompt: current.prompt ?? ''
       })
+      this.assertRestartableCreated(created)
       updateTaskCore(this.db, taskId, { remoteTaskId: created.taskId })
       const uploads = sourceFiles.map((file) => {
         const pathRef = getTaskFilePathRef(this.db, taskId, file.id)
@@ -1455,6 +1232,7 @@ export class EasyFillService {
       await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
       const prepared: FillTaskState = {
         ...checking,
+        providerBinding: created.providerBinding,
         progress: 24,
         steps: generationStepsAt('adapt-inputs', 'completed'),
         updatedAt: now
@@ -1463,9 +1241,11 @@ export class EasyFillService {
       return this.loadTaskState(taskId)
     } catch (error) {
       // 失败先落库（failed 可重试：重试会重新走 prepare → 幂等 createTask → 整批重传）。
-      // 文件级错误同步标记（对齐 mock 读取失败口径）：retryTask 走"文件回 pending、
       // 回 draft"分支重新准备，避免落入不可推进态。
       const mapped = mapRemoteTaskError(error)
+      // 输入未变化守卫：不落失败态、不标记元凶文件——任务保持 draft 可编辑，
+      // 用户按提示改输入后重新开始即创建新版本（改输入前重试只会再次被拦）。
+      if (mapped.code === 'TASK_RERUN_INPUT_UNCHANGED') throw mapped
       // 文件级定位【用户实测反馈】：服务端适配/读取失败在 details.file_name 里点名
       // 元凶文件（如图片类 MarkItDown 提不出文本 → FILE_UNREADABLE），只标记该文件
       // 失败、其余保持 pending 等待重试，避免无辜文件陪绑红字；无定位信息（网络、
@@ -1485,20 +1265,6 @@ export class EasyFillService {
     }
   }
 
-  /**
-   * real 模式填表任务的准备编排【阶段 6 步骤 11】：与生成路径同构的远程两步——
-   * 1. createTask：task_type='form_fill'（提示词选填，缺省时不上送 prompt 键，
-   *    服务端允许填表任务无提示词）；幂等键与生成一致（client_task_id +
-   *    file_set_hash + prompt_hash 指纹），改文件集/提示词 → 指纹变化 →
-   *    服务端 restart_version 派生新 Analysis Version，与本地新版本语义对应。
-   * 2. uploadTaskFiles：上传清单 = 目标表在前 + 全部来源（经 path_ref 解析受控
-   *    副本，analyze 阶段以 file_name 引用；与 computeFileSetHash 的规范序无关，
-   *    服务端整批暂存不区分先后）。
-   * 产出状态与 mock 口径对齐：progress 24、prepare-files completed。
-   * 任一远程步骤失败：failed 落库（mapRemoteTaskError 归一 + 元凶文件标记 +
-   * 步骤条定位 prepare-files），错误原样抛给调用方（重试幂等：重新 prepare 即
-   * 幂等 createTask + 整批重传）。
-   */
   private async prepareRemoteFormFillTask(
     current: FillTaskState,
     prepared: FillTaskState,
@@ -1514,6 +1280,7 @@ export class EasyFillService {
         // 填表提示词选填：undefined 时 createTask 不上送 prompt 键
         prompt: current.prompt
       })
+      this.assertRestartableCreated(created)
       updateTaskCore(this.db, taskId, { remoteTaskId: created.taskId })
       // 上传清单：目标表在前 + 来源在后（analyze 声明校验以 file_name 引用整批）
       const uploads = collectTaskFiles(current).map((file) => {
@@ -1528,17 +1295,20 @@ export class EasyFillService {
         }
       })
       await api.uploadTaskFiles({ taskId: created.taskId, files: uploads })
-      // 登记原件产物【阶段 7 步骤 6，mock 对等补齐】：real 填表链路此前缺 original_excel
-      // 产物行（mock prepare 既有登记）——确认写入的字节来源（findOriginalPathRef 按
       // 当前活动版本定位）与结果页产物列表均依赖该行；同版本重复 prepare 幂等跳过
       // （registerOriginalArtifact 内置 alreadyRegistered 门禁）。
-      const { state, fact } = await this.registerOriginalArtifact(prepared, now)
+      const { state, fact } = await this.registerOriginalArtifact(
+        { ...prepared, providerBinding: created.providerBinding },
+        now
+      )
       this.saveTaskState(state, new Map(), fact ? { artifactFacts: [fact] } : undefined)
       return this.loadTaskState(taskId)
     } catch (error) {
       // 失败落库口径与生成路径共用：错误映射 + 元凶文件标记（prepare 侧无点名时
-      // 整批标 failed，对齐 mock 读取失败口径）+ 步骤条定位 prepare-files。
       const mapped = mapRemoteTaskError(error)
+      // 输入未变化守卫：不落失败态、不标记文件——任务保持 draft 供用户修改输入
+      //（与生成路径同口径，理由见 assertRestartableCreated）。
+      if (mapped.code === 'TASK_RERUN_INPUT_UNCHANGED') throw mapped
       const marked = markFilesByCulprit(collectTaskFiles(current), mapped, 'all-failed')
       const markedTarget = marked.find((file) => file.role === 'target_workbook')
       this.saveTaskState({
@@ -1556,14 +1326,6 @@ export class EasyFillService {
     }
   }
 
-  /**
-   * 触发填表分析【阶段 6 步骤 11 改为 async】：
-   * - real：读目标表副本 → 真实构建 Form Schema → 触发 analyze 202 → 本地
-   *   analyzing 快照 → Main 后台分析泵订阅 SSE（status 推进步骤条、done 决策写
-   *   五表），方法触发即返回快照（Renderer 马上可进进度页）；
-   * - mock：保持既有夹具链路零改动（IPC Handler 本就 await action，异步化对
-   *   Renderer 的 invoke 调用零感知）。
-   */
   async analyzeTask(taskId: string): Promise<FillTaskState> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
@@ -1586,58 +1348,10 @@ export class EasyFillService {
       decisions: [],
       updatedAt: now
     }
-    // real 模式分派【阶段 6 步骤 11】：真实读取与远程触发；本地场景注入不参与
-    // real 链路（失败注入来自服务端 FILE_*/PROVIDER_* 错误，与生成路径同口径）。
-    if (this.isRealBackend) {
-      return this.analyzeRemoteFormFillTask(current, started)
-    }
 
-    // 触发条件含来源文件名标记：在 Provider 启动健康时也能复现分析中途失败。
-    const failure = analysisFailureForScenario(
-      this.scenario,
-      (current.sourceFiles ?? []).map((file) => file.fileName)
-    )
-    if (failure) {
-      // 场景失败先落库（失败状态可重试），再把原始错误抛给调用方。
-      this.saveTaskState(applyAnalysisFailure(started, failure, now))
-      throw failure.error
-    }
-
-    // 决策/FormSchema 的字段 id 按版本全新生成（form_field.id 全局主键约束）。
-    // 场景透传【阶段 8 步骤 3】：validation_failure 场景的夹具数据在引擎内注入
-    // 可检出形态（非法电话候选/超长终值/时间倒挂对），供 confirm 时的真实校验器
-    // 检出；其余场景夹具形状与既有完全一致。
-    const version = current.analysisVersion ?? 1
-    const decisions = buildDecisions(current.sourceFiles ?? [], version, this.scenario)
-    // originalFileName 契约放宽后可能缺省（生成任务/未选目标）；Form Schema 构建仅在
-    // 填表链路发生，此处置信目标文件存在，兜底防止 undefined 进入快照。
-    const workbookName = current.originalFileName ?? current.targetFile?.fileName ?? '未命名工作簿'
-    const next: FillTaskState = {
-      ...started,
-      formSchema: buildFormSchema(taskId, workbookName, version, this.scenario),
-      decisions,
-      status: reviewStatusFor(decisions),
-      progress: 82,
-      steps: stepsForReviewPhase(),
-      updatedAt: now
-    }
-    this.saveTaskState(next)
-    return this.loadTaskState(taskId)
+    return this.analyzeRemoteFormFillTask(current, started)
   }
 
-  /**
-   * real 模式填表分析触发路径【阶段 6 步骤 11】：
-   * 1. 读目标表副本字节 → readWorkbook → buildFormSchema（form-schema 模块真实
-   *    构建，写入白名单）。目标表缺陷（副本缺失 TASK_FILES_NOT_READY、损坏/加密
-   *    FILE_UNREADABLE、零字段 FORM_SCHEMA_INVALID）发生在分析开始前：原样抛出并
-   *    落库 failed 态，步骤条定位 prepare-files（不进入 analyzing）。
-   * 2. analyzing 快照（progress 56、direct-analysis running，镜像 mock started）
-   *    先落本地，再 triggerAnalysis 提交 Form Schema 与来源声明；触发失败 → 既有
-   *    失败落库（错误映射 + 元凶标记 + direct-analysis 定位）并抛出。
-   * 3. 202 受理成功 → fire-and-forget 启动分析泵（SSE 订阅在后台推进）→ 返回快照。
-   *    Form Schema 不在触发前单独落库：done 时与决策一起经聚合保存落五表
-   *    （与 mock 决策产出态同构，保持聚合保存单一出口），期间由泵闭包携带。
-   */
   private async analyzeRemoteFormFillTask(
     current: FillTaskState,
     started: FillTaskState
@@ -1870,120 +1584,11 @@ export class EasyFillService {
     if (blocked) {
       throw taskError('TASK_REVIEW_BLOCKED', `“${blocked.label}”尚未完成，不能生成结果`, false)
     }
-    // real 模式真实写入链路【阶段 7 步骤 6，替代阶段 6 的过渡拦断】：门禁复核通过后
-    // 进入 写入 → resume 上送 → 产物登记 → completed 的同步序列；写入与提交失败
-    // 均停留 awaiting_confirmation（用户输入与已写输出保留、可重试），不伪造成功。
-    // mock 模式既有写入演示链路不受影响（下方原路径，错误码已收敛至 spec §4.13）。
-    if (this.isRealBackend) {
-      return this.confirmRemoteFillTask(current)
-    }
-    const now = nowIso()
-    if (this.scenario === 'write_failure') {
-      // 错误码收敛【阶段 7 步骤 6】：场景语义、文案与 retryable 不变，仅码字符串
-      // 对齐 spec §4.13 的 EXCEL_WRITE_FAILED（旧自造码退役）。
-      const error = taskError('EXCEL_WRITE_FAILED', 'Mock 写入失败，原始目标文件未被修改', true)
-      this.saveTaskState({ ...current, status: 'failed', error, updatedAt: now })
-      throw error
-    }
 
-    // 产物版本 = 输出产物序列 + 1（对齐 mock：第二次生成文件名带 _v2 后缀）。
-    const storedArtifacts = listTaskArtifacts(this.db, taskId)
-    const artifactVersion =
-      storedArtifacts.filter((artifact) => artifact.artifactType === 'output_excel').length + 1
-    // 填表完成路径置信目标已选定：originalFileName 缺省时回落目标文件名（契约放宽兜底）。
-    const resultBaseName =
-      current.originalFileName ?? current.targetFile?.fileName ?? '任务结果.xlsx'
-    // 输出与报告命名统一走 excel-writer 的命名模块（与 real 链路同口径，产物名不漂移）。
-    const outputFileName = buildFilledOutputFileName(resultBaseName, artifactVersion)
-    const reportFileName = buildFilledReportFileName(resultBaseName, artifactVersion)
-
-    // 输出 xlsx 占位：复制当前版本原件字节（mock 演示链路保持占位形态；real 模式的
-    // 真实写入已由下方 confirmRemoteFillTask 接线）。原件来源经 locateOriginalRef
-    // 统一入口（产物行优先，存量任务按目标文件副本回查兜底）。
-    const originalRef = this.locateOriginalRef(taskId, current.targetFile)
-    if (!originalRef) {
-      throw taskError('EXCEL_WRITE_FAILED', '找不到可用的原件副本，无法生成结果', true)
-    }
-    const outputCopy = await this.store.copyIntoTask(
-      taskId,
-      this.store.resolve(originalRef),
-      'target_workbook'
-    )
-
-    // 校验与报告管线【阶段 8 步骤 3 双轨归一】：与 real 链路共用同一校验器——
-    // validateConfirmedFill 对 mock 的原件字节副本输出做同样的读回核对（占位字节
-    // 非 xlsx 时按读回失败降级为 warning，见该函数注释）；validation_failure 场景
-    // 的决策数据已在分析期由引擎注入可检出形态（非法电话/超长值/时间倒挂对），
-    // 夹具文案注入（validationIssuesFor）已删除，issues 一律来自真实校验器。
-    const issues = await this.validateConfirmedFill(current, outputCopy.pathRef, undefined, true)
-    const report = deriveFillReport(
-      taskId,
-      current.decisions,
-      issues,
-      this.reportContextFor(current)
-    )
-    const reportCopy = await this.writeTaskTextFile(
-      taskId,
-      JSON.stringify(report, null, 2),
-      '.json'
-    )
-
-    const outputDto = {
-      artifactId: `${taskId}-artifact-${artifactVersion}`,
-      artifactType: 'output_excel' as const,
-      version: artifactVersion,
-      fileName: outputFileName,
-      createdAt: now
-    }
-    const reportDto = {
-      artifactId: `${taskId}-report-${artifactVersion}`,
-      artifactType: 'report' as const,
-      version: artifactVersion,
-      fileName: reportFileName,
-      createdAt: now
-    }
-    let next: FillTaskState = {
-      ...current,
-      status: 'completed',
-      progress: 100,
-      steps: completedAnalysisSteps(),
-      validationIssues: issues,
-      artifacts: [...(current.artifacts ?? []), outputDto, reportDto],
-      updatedAt: now
-    }
-    delete next.error
-    next = appendActivity(
-      next,
-      'result_generated',
-      `已生成结果文件 v${artifactVersion}`,
-      undefined,
-      now
-    )
-    this.saveTaskState(next, new Map(), {
-      artifactFacts: [
-        {
-          artifactId: outputDto.artifactId,
-          pathRef: outputCopy.pathRef,
-          artifactType: 'output_excel',
-          contentHash: outputCopy.contentHash
-        },
-        {
-          artifactId: reportDto.artifactId,
-          pathRef: reportCopy.pathRef,
-          artifactType: 'report',
-          contentHash: reportCopy.contentHash
-        }
-      ]
-    })
-    // 覆盖留痕与 real 链路对齐（审查 L9 + 修复轮 R2）：mock 演示链路同样按既有值
-    // 覆盖字段落 overwrite_confirmed 审计行。调用位置与 real 分支一致——completed
-    // 落库之后（先落库后审计：saveTaskState 失败的窗口内不产生孤儿审计行，重试
-    // 不重复登记；审计自身尽力而为，失败降级 task_event 不阻断确认）。
-    this.recordOverwriteConfirmation(next, now)
-    return this.loadTaskState(taskId)
+    return this.confirmRemoteFillTask(current)
   }
 
-  // ===== 内部：real 模式填表确认真实写入链路【阶段 7 步骤 6 / 阶段 8 步骤 3 校验接入】 =====
+  // ===== 内部：真实后端填表确认真实写入链路【阶段 7 步骤 6 / 阶段 8 步骤 3 校验接入】 =====
   //
   // 时序（单次 confirm IPC 内同步完成，无中间态落库——落库 filling/validating 会引入
   // 崩溃后"填写中/校验中"卡死的恢复洞，两枚举均保留给未来异步阶段，裁决与 filling
@@ -2019,7 +1624,6 @@ export class EasyFillService {
     }
     // 原件副本：输出字节的唯一来源，经 locateOriginalRef 统一入口——优先当前活动
     // 版本的 original_excel 产物行；缺行时按目标文件行回查任务目录副本（兼容阶段 7
-    // 波次 3 之前 prepare 的存量 real 任务，mock 分支同款口径）。两条路径均只读
     // 字节，不影响原件不可变约束（OUT-002）。
     const originalRef = this.locateOriginalRef(taskId, current.targetFile)
     if (!originalRef) {
@@ -2093,7 +1697,6 @@ export class EasyFillService {
 
     // 服务端已收口：本地一次性落 completed（此前任何失败都不产生产物行）。
     const now = nowIso()
-    // 报告命名统一走 excel-writer 的命名模块（与 mock 链路同口径，产物名不漂移）。
     const reportFileName = buildFilledReportFileName(resultBaseName, outputVersion)
     // issues 来自上方真实校验序列（validateFill + validateWriteConsistency 读回核对），
     // 随报告 JSON 落盘并经 saveTaskState 的先删后插通道写 validation_issue 表。
@@ -2225,43 +1828,16 @@ export class EasyFillService {
       return { fieldId: decision.fieldId, action: 'accept', finalValue, userModified: false }
     })
   }
-
-  /**
-   * confirm 链路的统一校验序列【阶段 8 步骤 3，mock/real 双轨归一】：
-   * 1. validateFill——四类值规则（required/format/length/logic），输入当前
-   *    FormSchema 字段与冻结决策终值，纯同步、不触碰文件；
-   * 2. validateWriteConsistency——写入一致性核对：从磁盘真读回输出产物字节
-   *    （非内存字节——只有真读回才能捕获"物化丢失/落盘损坏"形态），与
-   *    assembleFilledFields 同一白名单清单逐格比对（compareCellValue 语义等价）。
-   *
-   * mock 演示链路（mockPlaceholderOutput=true）不进入读回核对：产物为原件
-   * 副本占位，值核对不适用，收敛为单条解释性 warning（审查 B1，见
-   * MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE 注释）。
-   *
-   * 读回失败（物理读取失败或字节非 xlsx 解析失败）的裁决：按 FILE_UNREADABLE
-   * 语义处理但不上抛——此时写入已成功（real 链路）或产物即占位副本（mock 演示
-   * 链路，原件字节副本本就不是写入器产物），如实降级为一条任务级 warning
-   * （WRITE_CONSISTENCY_UNREADABLE_ISSUE，不虚构核对通过），不阻断完成、不丢
-   * 任务状态；validateWriteConsistency 内部对"工作表缺失/值不等价"产出的
-   * write_consistency error 原样透传（那是真实可复核的核对结论）。
-   */
+  /** 写入后执行值规则与真实产物读回核对；无法读回时如实报告警告。 */
   private async validateConfirmedFill(
     current: FillTaskState,
     outputPathRef: string,
-    fields: readonly FilledFieldWrite[] = this.assembleFilledFields(current),
-    mockPlaceholderOutput = false
+    fields: readonly FilledFieldWrite[] = this.assembleFilledFields(current)
   ): Promise<ValidationIssue[]> {
-    // 值规则四类：Form Schema 缺失（防御分支，awaiting_confirmation 恒有 Schema）
-    // 时仅剩决策自带信息可校验，不虚构字段元数据。
     const valueIssues = validateFill({
       fields: current.formSchema?.fields ?? [],
       decisions: current.decisions
     })
-    if (mockPlaceholderOutput) {
-      // mock 演示链路（审查 B1）：产物为原件副本占位，值核对整体不适用——
-      // 单条解释性 warning 如实说明口径，不产出无修复路径的逐字段 error。
-      return [...valueIssues, MOCK_WRITE_CONSISTENCY_PLACEHOLDER_ISSUE]
-    }
     let writeIssues: ValidationIssue[]
     try {
       const outputBytes = await readFile(this.store.resolve(outputPathRef))
@@ -2410,10 +1986,9 @@ export class EasyFillService {
     if (current.status !== 'completed') {
       throw taskError('TASK_STATE_MISMATCH', '只有已完成任务可以返回审核', false)
     }
-    // real 模式对齐【阶段 7 步骤 6】：completed → awaiting_confirmation 后改值再确认，
+    // 真实后端对齐【阶段 7 步骤 6】：completed → awaiting_confirmation 后改值再确认，
     // confirmRemoteFillTask 的 outputVersion 按 output_excel 产物行数 +1 自然递增
     // （vN+1 确定性路径），resume 上送由服务端幂等 append 语义收口（completed 再确认
-    // 不需要本地额外分支，与 mock 链路同一编排）。
     const now = nowIso()
     const next = appendActivity(
       { ...current, status: 'awaiting_confirmation', progress: 88, updatedAt: now },
@@ -2526,64 +2101,18 @@ export class EasyFillService {
     return this.loadTaskState(id)
   }
 
-  /**
-   * 生成任务执行路径【阶段 4 建立 / SSE 流式改造批次·步骤 8 重构】：文件就绪后的
-   * "开始生成"（confirmTask 按 taskType 分叉进入；容量门禁已移除，2026-09）。
-   *
-   * 流式编排（real 与 mock 同一出口，UI 代码路径唯一）：
-   * 1. 触发（real：POST /generate 202 受理；mock：等价的本地触发）后立即置本地
-   *    analyzing 快照并返回——Renderer 马上可导航进度页，15s 默认超时不再作用于
-   *    生成本体（改造前同步阻塞的核心隐患顺带修复）；
-   * 2. Main 后台持有事件流（real：SSE 订阅；mock：本地泵），delta 累积入内存
-   *    StreamSession 并推 tasks:generation-stream；
-   * 3. done → 复用既有写盘/指纹对账/产物登记/completed 落库路径；error/cancelled
-   *    → 复用既有失败/取消映射。
-   * 失败注入（mock）沿用既有机制（generationFailureForScenario），改为在流内以
-   * error 事件呈现（与真实服务端失败同形态），不再从 confirmTask 同步抛出。
-   */
   private async confirmGenerationTask(current: FillTaskState): Promise<FillTaskState> {
-    const taskId = current.taskId
     if (current.status !== 'draft') {
       throw taskError('TASK_STATE_MISMATCH', '生成任务需先完成文件准备', false)
     }
     this.assertFilesReady(current)
     const now = nowIso()
-    // real 模式分派【阶段 5 步骤 10 → SSE 批次改为触发 + 流式订阅】。
-    if (this.isRealBackend) {
-      return this.confirmRemoteGenerationTask(current, now)
-    }
-    // mock 对等：触发产物与失败判定在入口同步确定（确定性夹具），推送与终态
-    // 对账走与 real 完全相同的 StreamSession + 后台泵路径。
-    const artifactVersion =
-      listTaskArtifacts(this.db, taskId).filter((artifact) => artifact.artifactType === 'markdown')
-        .length + 1
-    const markdown = buildGenerationMarkdown(
-      current.sourceFiles ?? [],
-      current.prompt ?? '',
-      artifactVersion
-    )
-    const failure = generationFailureForScenario(
-      this.scenario,
-      (current.sourceFiles ?? []).map((file) => file.fileName)
-    )
-    const analyzing = generationAnalyzingState(current, now)
-    this.generationStreams.begin(taskId, now)
-    this.saveTaskState(analyzing)
-    this.generationPumps.run(taskId, (controller) =>
-      this.pumpMockGenerationStream(
-        taskId,
-        markdown,
-        failure ? failure.error : null,
-        current.analysisVersion ?? 1,
-        artifactVersion,
-        controller
-      )
-    )
-    return this.loadTaskState(taskId)
+
+    return this.confirmRemoteGenerationTask(current, now)
   }
 
   /**
-   * real 模式生成触发路径【SSE 流式改造批次·步骤 8】：POST /generate 202 受理
+   * 真实后端生成触发路径【SSE 流式改造批次·步骤 8】：POST /generate 202 受理
    * （prompt 原文重提交，服务端按创建时指纹比对一致性）→ 立即置本地 analyzing
    * 快照 + 登记 StreamSession → 后台持有 SSE 订阅 → 返回快照。
    * 触发失败（受理前）：与旧同步路径同口径落库并抛出（failed 定位 generate-output
@@ -2678,7 +2207,7 @@ export class EasyFillService {
   }
 
   /**
-   * real 模式 SSE 消费循环：openEventStream 独立于 request() 的 15s 超时体系
+   * 真实后端 SSE 消费循环：openEventStream 独立于 request() 的 15s 超时体系
    * （30s 心跳空闲超时 + Last-Event-ID 自动重连由传输层负责）；每个事件先经契约
    * 校验入会（坏事件在登记表内丢弃，不崩流），终态识别后主动 abort 订阅
    * （未到终态的断开由传输层自动重连续传）。
@@ -2693,9 +2222,11 @@ export class EasyFillService {
     artifactVersion: number,
     controller: AbortController
   ): Promise<void> {
+    const epoch = this.connectionEpoch
     // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=会话入表、终态 defer+abort、
     // 致命失败按失败映射落库——行为与抽取前逐事件一致。
     await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      isCurrent: () => epoch === this.connectionEpoch && !this.changingConnection,
       apply: (raw) => this.generationStreams.apply(taskId, raw),
       onApplied: (applied, { defer, abort }) => {
         if (applied.event === 'done') {
@@ -2725,100 +2256,6 @@ export class EasyFillService {
   }
 
   /**
-   * mock 模式生成流泵：与 real 共用 StreamSession 登记表、推送出口与终态对账路径。
-   * 事件序对齐服务端冻结契约：meta → status×4（四节点）→ delta×N（确定性 Markdown
-   * 按行切块，拼接与产物全文逐字符一致）→ done；场景失败在 generate_output 节点转
-   * error 事件（不产 delta）。事件间隔默认 30ms（生产演示节奏），间隔等待可被取消
-   * （页面离场清理即中止泵）。事件同样先经 generationStreamEventSchema 校验再入会。
-   */
-  private async pumpMockGenerationStream(
-    taskId: string,
-    markdown: string,
-    failure: EasyFillError | null,
-    analysisVersion: number,
-    artifactVersion: number,
-    controller: AbortController
-  ): Promise<void> {
-    // seq 即事件 id（单调递增），delta 载荷内的 seq 与事件 id 同值（对齐服务端口径）。
-    let seq = 0
-    let first = true
-    const event = (type: string, data: (seq: number) => unknown): RawGenerationStreamEvent => {
-      seq += 1
-      return { event: type, id: seq, data: data(seq) }
-    }
-    const emit = async (raw: RawGenerationStreamEvent): Promise<boolean> => {
-      // 间隔只作用于事件之间（首个事件立即推送）；abort 后立即停止泵。
-      if (controller.signal.aborted) return false
-      if (!first) await sleepCancellable(this.mockStreamIntervalMs, controller.signal)
-      first = false
-      if (controller.signal.aborted) return false
-      this.generationStreams.apply(taskId, raw)
-      return true
-    }
-    const binding = defaultProviderBinding()
-    if (
-      !(await emit(
-        event('meta', () => ({
-          request_id: `mock-${taskId}-v${artifactVersion}`,
-          task_id: taskId,
-          analysis_version: analysisVersion,
-          provider: { provider_id: binding.providerId, model_id: binding.modelId },
-          replayed: false
-        }))
-      ))
-    ) {
-      return
-    }
-    // 节点状态只在工作流真实到达时发布（进度不撒谎）：失败场景终止于 generate_output；
-    // validate 节点在真实工作流位于模型调用之后（backend test_generation_stream 契约
-    // 锁定的时序），因此 Mock 对等路径也必须在 delta 全部发完后再发 validate——
-    // 成功路径事件序为 meta→status×3→delta×N→status(validate)→done，与真实后端一致。
-    const phases = ['verify_files', 'adapt_inputs', 'generate_output'] as const
-    for (const phase of phases) {
-      if (!(await emit(event('status', () => ({ phase, started_at: nowIso() }))))) {
-        return
-      }
-    }
-    if (failure) {
-      if (
-        await emit(
-          event('error', () => ({
-            error: { code: failure.code, message: failure.message, retryable: failure.retryable },
-            last_seq: seq
-          }))
-        )
-      ) {
-        this.failGenerationIfActive(taskId, failure)
-      }
-      return
-    }
-    for (const chunk of chunkMarkdownByLine(markdown)) {
-      if (!(await emit(event('delta', (current) => ({ seq: current, text: chunk }))))) {
-        return
-      }
-    }
-    if (!(await emit(event('status', () => ({ phase: 'validate', started_at: nowIso() }))))) {
-      return
-    }
-    // done 载荷与旧同步响应同构：全文 + 指纹（本地计算的 content_hash 与写盘路径
-    // 的 sha256 同源，终态对账必然一致——对账逻辑本身零改动，real/mock 共用）。
-    const result: GenerationResultData = {
-      task_id: taskId,
-      status: 'completed',
-      analysis_version: analysisVersion,
-      markdown,
-      artifact_meta: {
-        artifact_type: 'markdown',
-        content_hash: createHash('sha256').update(markdown, 'utf8').digest('hex'),
-        character_count: markdown.length
-      }
-    }
-    if (await emit(event('done', () => ({ result })))) {
-      await this.finalizeGenerationRun(taskId, result, artifactVersion)
-    }
-  }
-
-  /**
    * 生成成功终态对账【从旧同步路径原样迁移，写盘/指纹对账/产物登记/completed 落库
    * 零改动，仅调用来源改为流式 done】。产物正文按服务端 artifact_meta 指纹对账，
    * 不一致按生成产物无效失败（不登记半可信产物）；登记失败回收物理文件（孤儿补偿）。
@@ -2829,10 +2266,15 @@ export class EasyFillService {
     result: GenerationResultData,
     artifactVersion: number
   ): Promise<void> {
+    const epoch = this.connectionEpoch
     const current = this.loadTaskState(taskId)
     if (current.status !== 'analyzing') return
     const now = nowIso()
     const write = await this.writeTaskTextFile(taskId, result.markdown, '.md')
+    if (epoch !== this.connectionEpoch) {
+      await this.store.removeFile(write.pathRef)
+      return
+    }
     const artifactId = `${taskId}-markdown-${artifactVersion}`
     const artifactDto = {
       artifactId,
@@ -2937,7 +2379,7 @@ export class EasyFillService {
   //   与本地构建的 Form Schema 一起经聚合保存落五表。
 
   /**
-   * real 模式填表 SSE 消费循环：每个事件先经 analysisStreamEventSchema 校验
+   * 真实后端填表 SSE 消费循环：每个事件先经 analysisStreamEventSchema 校验
    * （坏事件丢弃记日志，不崩流）；status 事件按映射表推进本地 presentation
    * （步骤不回退，重连重放天然吸收）；done → 决策写五表；error → 既有失败映射；
    * cancelled → 既有取消落库；重连预算耗尽 → 先恢复对账再按失败落库。
@@ -2948,10 +2390,12 @@ export class EasyFillService {
     formSchema: NonNullable<FillTaskState['formSchema']>,
     controller: AbortController
   ): Promise<void> {
+    const epoch = this.connectionEpoch
     // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=analysisStreamEventSchema 校验
     // （坏事件丢弃记日志）、status 即时推进 presentation、终态 defer+abort、
     // 致命失败先恢复对账——行为与抽取前逐事件一致。
     await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      isCurrent: () => epoch === this.connectionEpoch && !this.changingConnection,
       apply: (raw) => {
         const parsed = analysisStreamEventSchema.safeParse({
           event: raw.event,
@@ -3025,16 +2469,6 @@ export class EasyFillService {
     this.emitTaskStateChanged(taskId, 'analyzing')
   }
 
-  /**
-   * 分析成功终态对账：入参为已映射的客户端 FieldDecision[]（done 路径经
-   * mapAnalysisResult 转换——映射器内逐条 fieldDecisionSchema.parse 防御；恢复
-   * 对账路径直接取 GET analysis_result 的已映射 fields），与本地构建的 Form
-   * Schema 一起组装审核态（任一 requiresReview → awaiting_user_input，否则
-   * awaiting_confirmation）经聚合保存落五表（form_schema/form_field/
-   * field_decision/field_candidate/source_reference）——与 mock 决策产出态
-   * （progress 82、stepsForReviewPhase）同构。
-   * 终态门禁：落库前重读当前行，非 analyzing 不复活（本地取消/失败优先）。
-   */
   private finalizeAnalysisRun(
     taskId: string,
     formSchema: NonNullable<FillTaskState['formSchema']>,
@@ -3112,16 +2546,22 @@ export class EasyFillService {
     if (current.status !== 'analyzing') return
     const remoteTaskId = getTaskById(this.db, taskId).remoteTaskId
     if (remoteTaskId) {
+      // 对账请求是唯一 await 窗口（镜像 finalizeGenerationRun 的复核）：期间切服时
+      // 旧服务器的恢复结果/失败映射都不得写入切换后的本地状态，任务保持 analyzing
+      //（与切服中止任务的既有口径一致，由用户手动取消或重试）。
+      const epoch = this.connectionEpoch
       try {
         const status = await createTaskApi({ client: this.backendClient() }).getTaskStatus(
           remoteTaskId
         )
+        if (epoch !== this.connectionEpoch) return
         if (status.analysisResult) {
           // 远端已 analyzed：以 GET 恢复通道的已映射决策补写（fields 已是客户端形状）
           this.finalizeAnalysisRun(taskId, formSchema, status.analysisResult.fields)
           return
         }
       } catch {
+        if (epoch !== this.connectionEpoch) return
         // 对账通道失败：按原失败映射落库（不因对账故障掩盖原始错误）
       }
     }
@@ -3135,24 +2575,6 @@ export class EasyFillService {
   //   FillTaskState、不落库——终值仍需人工 submitReview 才成为决策；
   // - 重连预算耗尽不做恢复对账（草稿无服务端可查状态），按可重试失败收束。
 
-  /**
-   * 触发风险字段的 AI 草稿流式生成【风险字段 AI 草稿批次·步骤 4】。
-   *
-   * 本地守卫（与后端仲裁双保险）：
-   * - 仅 awaiting_user_input（风险处理页所在态）可触发，且 fieldId 必须命中
-   *   检查点决策（与服务端"字段存在于检查点"守卫同口径）；
-   * - 同任务已有在跑草稿会话时本地直接拒绝（TASK_INVALID_STATE +
-   *   details.reason=field_draft_in_progress，与服务端 409 仲裁同码同义）。
-   *
-   * 分支：
-   * - real：本地 formSchema 推导声明约束（缺失时约束缺省）→ task_file 副本
-   *   （path_ref → store.resolve）重读全部来源字节 → triggerFieldDraft
-   *   （multipart，材料过境即弃）→ fire-and-forget 草稿泵；返回触发回执；
-   * - mock：本地确定性泵（buildFieldDraft 夹具 + mockStreamIntervalMs 节奏），
-   *   回执无远端字段。
-   * 触发失败（real 受理前）：错误经 mapRemoteTaskError 归一后原样抛出，不登记
-   * 会话、不推送任何事件（草稿无任务级副作用，失败如实直达、可重试）。
-   */
   async generateFieldDraft(taskId: string, fieldId: string): Promise<FieldDraftTriggerAck> {
     this.assertSession()
     // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过冻结输入契约。
@@ -3188,27 +2610,7 @@ export class EasyFillService {
     }
     const now = nowIso()
 
-    if (!this.isRealBackend) {
-      // mock 对等链路：本地确定性泵（无远端流与回执远端字段），事件序与 real
-      // 完全一致（meta→status×2→delta×N→done），共用会话登记表与推送出口。
-      const draftText = buildFieldDraft(
-        current.sourceFiles ?? [],
-        field ? { id: field.id, label: field.label, maxLength: field.maxLength } : undefined
-      )
-      this.fieldDraftStreams.begin(id, targetFieldId, now)
-      this.fieldDraftPumps.run(id, (controller) =>
-        this.pumpMockFieldDraftStream(
-          id,
-          targetFieldId,
-          draftText,
-          current.analysisVersion ?? 1,
-          controller
-        )
-      )
-      return { fieldId: targetFieldId }
-    }
-
-    // real 分支：远程登记是 multipart 触发的前置（与 analyze 同口径）。
+    // 远程流程：远程登记是 multipart 触发的前置（与 analyze 同口径）。
     const remoteTaskId = getTaskById(this.db, id).remoteTaskId
     if (!remoteTaskId) {
       throw taskError(
@@ -3288,7 +2690,7 @@ export class EasyFillService {
   }
 
   /**
-   * real 模式草稿 SSE 消费循环：每个事件先经会话登记表契约校验（坏事件丢弃
+   * 真实后端草稿 SSE 消费循环：每个事件先经会话登记表契约校验（坏事件丢弃
    * 记日志，不崩流）；终态事件（done/error/cancelled）识别后主动 abort 订阅。
    *
    * request_id 防错接防御（计划 §10 风险项）：首条 meta 的 request_id 必须与
@@ -3307,11 +2709,13 @@ export class EasyFillService {
     streamPath: string,
     controller: AbortController
   ): Promise<void> {
+    const epoch = this.connectionEpoch
     // 消费骨架见 stream-pump.ts（审查修复 L2）：apply=会话入表、首条 meta 做
     // request_id 错接流防御、终态 abort（会话已在 apply 内封口）、致命失败按
     // 可重试失败收束——行为与抽取前逐事件一致。
     let metaSeen = false
     await consumeSseStream(this.openEventStream(), streamPath, controller, {
+      isCurrent: () => epoch === this.connectionEpoch && !this.changingConnection,
       apply: (raw) => this.fieldDraftStreams.apply(taskId, raw),
       onApplied: (applied, { abort }) => {
         if (applied.event === 'meta') {
@@ -3354,70 +2758,6 @@ export class EasyFillService {
     })
   }
 
-  /**
-   * mock 模式草稿泵：与 real 共用会话登记表、推送出口与终态封口路径。事件序
-   * 对齐服务端冻结契约（草稿工作流只发布 adapt_inputs/generate_output 两个
-   * 节点——进度不撒谎，无 verify_files/validate）：meta → status×2 →
-   * delta×N（确定性草稿文本按 12 字符切段，拼接与终值逐字符一致）→ done
-   * （result.draft_text 为权威终值）。事件间隔走 mockStreamIntervalMs（生产
-   * 默认 30ms 演示节奏，单测注入 0 消除等待），事件先过契约校验再入会。
-   */
-  private async pumpMockFieldDraftStream(
-    taskId: string,
-    fieldId: string,
-    draftText: string,
-    analysisVersion: number,
-    controller: AbortController
-  ): Promise<void> {
-    // seq 即事件 id（单调递增），delta 载荷内的 seq 与事件 id 同值（对齐服务端口径）。
-    let seq = 0
-    let first = true
-    const event = (type: string, data: (seq: number) => unknown): RawFieldDraftStreamEvent => {
-      seq += 1
-      return { event: type, id: seq, data: data(seq) }
-    }
-    const emit = async (raw: RawFieldDraftStreamEvent): Promise<boolean> => {
-      // 间隔只作用于事件之间（首个事件立即推送）；abort 后立即停止泵。
-      if (controller.signal.aborted) return false
-      if (!first) await sleepCancellable(this.mockStreamIntervalMs, controller.signal)
-      first = false
-      if (controller.signal.aborted) return false
-      this.fieldDraftStreams.apply(taskId, raw)
-      return true
-    }
-    const binding = defaultProviderBinding()
-    if (
-      !(await emit(
-        event('meta', () => ({
-          request_id: `mock-${taskId}-${fieldId}`,
-          task_id: taskId,
-          analysis_version: analysisVersion,
-          provider: { provider_id: binding.providerId, model_id: binding.modelId },
-          replayed: false
-        }))
-      ))
-    ) {
-      return
-    }
-    for (const phase of ['adapt_inputs', 'generate_output'] as const) {
-      if (!(await emit(event('status', () => ({ phase, started_at: nowIso() }))))) {
-        return
-      }
-    }
-    for (const chunk of chunkFieldDraftText(draftText)) {
-      if (!(await emit(event('delta', (current) => ({ seq: current, text: chunk }))))) {
-        return
-      }
-    }
-    // done 载荷与 backend FieldDraftResultData 同构（终态权威文本）；终态封口
-    // 在 apply 内完成，无落库动作（草稿不写 SQLite）。
-    await emit(
-      event('done', () => ({
-        result: { task_id: taskId, field_id: fieldId, draft_text: draftText }
-      }))
-    )
-  }
-
   async exportTask(taskId: string, artifactId: string): Promise<string> {
     this.assertSession()
     const current = this.loadTaskState(taskId)
@@ -3427,10 +2767,6 @@ export class EasyFillService {
     // 只允许导出当前任务已登记的产物，防止跨任务或伪造产物 ID。
     const artifact = current.artifacts.find((item) => item.artifactId === artifactId)
     if (!artifact) throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
-    // 场景注入必须晚于状态与归属校验（对齐 mock）：非法产物不会被"文件被占用"掩盖。
-    if (this.scenario === 'export_failure') {
-      throw taskError('EXPORT_FILE_BUSY', '目标文件正在被占用，请关闭 Excel 后重试', true)
-    }
     const pathRef = getArtifactPathRef(this.db, taskId, artifactId)
     if (!pathRef) throw taskError('TASK_ARTIFACT_NOT_FOUND', '产物不存在或不属于当前任务', false)
 
@@ -3498,11 +2834,6 @@ export class EasyFillService {
     return truncateUtf8Text(text, ARTIFACT_CONTENT_MAX_BYTES)
   }
 
-  /**
-   * 报告上下文（阶段 8 契约核对第 1 条）：confirm 链路组装报告时补充任务级
-   * 版本/来源清单/Provider 信息，与仓储 loadAggregate 读回派生共用同一口径。
-   * 版本缺省回落 1 与 mock 场景注入的既有防御语义一致（confirm 时版本恒已设置）。
-   */
   private reportContextFor(state: FillTaskState): {
     analysisVersion: number
     sourceFiles: { sourceId: string; fileName: string; contentHash: string }[]
@@ -3565,23 +2896,13 @@ export class EasyFillService {
     return { fileName: artifact.fileName, ...matrix }
   }
 
-  /**
-   * 删除前清理范围摘要【阶段 8 步骤 3 实现】：
-   * - 本地计数恒可得：该任务的 task_file 行数（目标 + 来源副本）与 task_artifact
-   *   行数（跨版本全量产物）直接查库聚合；
-   * - remoteFiles 仅 real 模式且远端登记存在时经 GET /tasks/{id} 的
-   *   temporary_files 摘要映射（camelCase 契约形状）；无登记行时服务端省略该键，
-   *   映射为空数组（远端确无临时文件，与"查不到"区分）；
-   * - mock 模式 / 任务尚未远程登记 / 远端查询失败 → remoteFiles: null（如实降级，
-   *   调用方呈现"无法获取"文案，绝不伪造"已清理"状态）。
-   */
   async getCleanupSummary(taskId: string): Promise<CleanupSummary> {
     this.assertSession()
     const record = getTaskById(this.db, taskId)
     const localFileCount = getTaskFiles(this.db, taskId).length
     const localArtifactCount = listTaskArtifacts(this.db, taskId).length
     const localCounts = { localFileCount, localArtifactCount }
-    if (!this.isRealBackend || !record.remoteTaskId) {
+    if (!record.remoteTaskId) {
       return { ...localCounts, remoteFiles: null }
     }
     try {
@@ -3690,48 +3011,92 @@ export class EasyFillService {
     // 内存态仅保留两项可编辑设置，Renderer 无法通过任何途径改写路径。
     return { ...this.settings, localDataPath: this.dataRootDir }
   }
-
-  updateSettings(input: AppSettingsUpdateInput): void {
+  /**
+   * 保存公开设置；地址变化时先落 KV 再清理旧会话：KV 写失败则零副作用直接上抛
+   * （会话与地址都未变）；写成功后 clearSession 同步先行递增 epoch 并置空会话，
+   * 整个过程以 changingConnection 封锁认证入口，旧 Token 不存在发往新地址的窗口。
+   */
+  async updateSettings(input: AppSettingsUpdateInput): Promise<void> {
     this.assertSession()
-    // 纵深防御：绕过 IPC 边界直接调用（单测）时同样过更新输入契约，
-    // 严格模式拒绝 localDataPath 与任何未知字段。
-    this.settings = appSettingsUpdateInputSchema.parse(input)
+    const next = appSettingsUpdateInputSchema.parse(input)
+    const changed = next.flaskBaseUrl !== this.settings.flaskBaseUrl
+    if (changed) {
+      this.changingConnection = true
+      try {
+        this.settings = writeClientSettings(this.db, next)
+        await this.clearSession()
+      } finally {
+        this.changingConnection = false
+      }
+    } else {
+      this.settings = writeClientSettings(this.db, next)
+    }
+    this.configurationError = undefined
   }
 
-  /**
-   * Provider 状态按连接模式分派【阶段 5 步骤 9】：
-   * - real：经 provider-api 拉取真实脱敏 Descriptor（strict 契约校验），任何失败原样
-   *   抛出结构化错误——不吞错、不回落 Mock 夹具（数据诚实原则）；
-   * - mock：维持既有夹具 + 场景注入口径（阶段 5 期间填表链路仍走 Mock）。
-   * 方法改为 async（real 模式 HTTP 拉取是异步 I/O）：IPC Handler 本就 await action。
-   */
+  /** 当前 Provider 身份只取自服务器脱敏响应，失败直接返回结构化错误。 */
   async getProviderStatus(): Promise<ProviderDescriptor> {
     this.assertOpen()
-    if (this.settings.backendConnection === 'real') {
-      return createProviderApi({ client: this.backendClient() }).getStatus()
-    }
-    const provider = clone(mockProvider)
-    if (['ai_timeout', 'provider_rejected'].includes(this.scenario)) provider.health = 'degraded'
-    if (this.scenario === 'token_expired') provider.authStatus = 'expired'
-    return provider
+    return createProviderApi({ client: this.backendClient() }).getStatus()
   }
 
-  /** 当前是否为真实后端连接模式（real）：各域分派点统一消费该谓词。 */
-  private get isRealBackend(): boolean {
-    return this.settings.backendConnection === 'real'
-  }
-
-  /**
-   * 构造后端 HTTP 客户端【阶段 5 步骤 9 建立 / 步骤 10 接入鉴权头】：每次 real 模式
-   * 调用按当前 settings 现建——设置页修改 flaskBaseUrl 或切换连接模式后立即生效，
-   * 无需重启应用。鉴权头来源为 credential-store（register/login 成功后写入的 Token）。
-   */
+  /** 每个客户端冻结连接代次，旧请求不能读取新凭据或在切服后完成业务写回。 */
   private backendClient(): BackendClient {
+    const epoch = this.connectionEpoch
+    const transport = this.injectedFetch ?? globalThis.fetch
+    const assertConnection = (): void => {
+      if (this.changingConnection || epoch !== this.connectionEpoch)
+        throw taskError('AUTH_REQUIRED', '连接已变化，请重新登录', false)
+    }
+    assertConnection()
     return new BackendClient({
       baseUrl: this.settings.flaskBaseUrl,
-      fetch: this.injectedFetch,
-      getToken: () => this.credentialStore.loadToken()
+      fetch: async (input, init) => {
+        assertConnection()
+        const response = await transport(input, init)
+        assertConnection()
+        return response
+      },
+      getToken: async () => {
+        assertConnection()
+        await this.credentialMutations
+        assertConnection()
+        return this.credentialStore.loadToken()
+      }
     })
+  }
+
+  /** 所有凭据变更串行执行；某次失败不会阻塞后续退出或重试。 */
+  private mutateCredentials(action: () => Promise<void>): Promise<void> {
+    const mutation = this.credentialMutations.then(action)
+    this.credentialMutations = mutation.catch(() => undefined)
+    return mutation
+  }
+
+  /** 认证 API 使用连接级存储，切服后迟到的登录不能保存旧令牌。 */
+  private connectionCredentialStore(): CredentialStore {
+    const epoch = this.connectionEpoch
+    const check = (): void => {
+      if (this.changingConnection || epoch !== this.connectionEpoch)
+        throw taskError('AUTH_REQUIRED', '连接已变化，请重新登录', false)
+    }
+    return {
+      isEncryptionAvailable: () => this.credentialStore.isEncryptionAvailable(),
+      loadToken: async () => {
+        check()
+        return this.credentialStore.loadToken()
+      },
+      saveToken: (token) =>
+        this.mutateCredentials(async () => {
+          check()
+          await this.credentialStore.saveToken(token)
+        }),
+      clearToken: () =>
+        this.mutateCredentials(async () => {
+          check()
+          await this.credentialStore.clearToken()
+        })
+    }
   }
 
   // 安装标识缓存：app_meta 首读落库后终身不变（库文件随数据目录存亡），
@@ -3763,21 +3128,18 @@ export class EasyFillService {
 
   /**
    * 读取任务状态：行不存在抛 TASK_NOT_FOUND；已保存过聚合的任务走 loadAggregate
-   * 完整重组；纯草稿（无版本行）由行数据 + 文件行 + 引擎默认值派生 draft 态。
+   * 完整重组；无版本记录时报告数据错误，不能补造 Provider 绑定。
    */
   private loadTaskState(taskId: string): FillTaskState {
     const record = getTaskById(this.db, taskId)
     return this.assembleTaskState(record)
   }
-
+  /** 历史事实只能从版本记录重组；缺失版本不能用当前模型补造绑定。 */
   private assembleTaskState(record: TaskRecord): FillTaskState {
     const state = loadAggregate(this.db, record.id)
-    if (state) return this.decorateResilientState(repairStateFidelity(state))
-    // 任务类型来自 fill_task 行的真实 task_type 列（002 起常驻），无版本行的
-    // 纯草稿（历史数据）同样由行数据 + 文件行 + 引擎默认值派生 draft 态。
-    return this.decorateResilientState(
-      deriveDraftTaskState(record, getTaskFiles(this.db, record.id))
-    )
+    if (!state)
+      throw taskError('TASK_STATE_MISMATCH', '任务缺少历史版本记录，请重新创建任务', false)
+    return this.decorateResilientState(repairStateFidelity(state))
   }
 
   /**
@@ -4070,12 +3432,6 @@ export class EasyFillService {
     return original ? getArtifactPathRef(this.db, taskId, original.artifactId) : null
   }
 
-  /**
-   * 原件字节来源的统一入口（mock 与 real 确认链路共用，修复轮 R1 收敛）：
-   * 优先取当前活动版本的 original_excel 产物行；缺行时按目标文件行回查任务目录
-   * 副本——兼容阶段 7 波次 3 之前 prepare 的存量 real 任务（当时链路未登记产物
-   * 行，修复只对之后的 prepare 生效）。两条路径都只读字节，不影响原件不可变。
-   */
   private locateOriginalRef(
     taskId: string,
     targetFile: FillTaskState['targetFile']

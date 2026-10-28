@@ -842,3 +842,13 @@ School Provider 委托令牌过期时返回 `PROVIDER_AUTH_EXPIRED`。客户端�
 - [后端项目骨架](./architecture/backend-structure.md)
 - [数据库说明](./architecture/database-design.md)
 - [开发阶段计划](./development/development-stages.md)
+
+## 当前客户端连接契约补充（2026-10-28）
+
+本节取代历史阶段客户端 Mock/real 双轨说明：AppSettings 输出只含 `flaskBaseUrl`、`autoCheckUpdates` 和只读 `localDataPath`；更新输入只含前两项，删除 `BackendConnection` 类型与 `backendConnection` 字段。客户端只连接真实 Flask，无本地模拟身份、答案、事件泵或失败回退。
+
+URL 优先级为显式环境变量 > app_meta 公开配置 > 正式默认地址；保存立即生效并保留至重启。地址复制只复制当前表单可见文字，经固定 `system.copyText` 实现，不保存、不登出。切服先停旧流、清旧凭据，再启用新目标；前端使用现有清会话流程跳转登录。
+
+设置页不再呈现运行模式、阶段提示或“直接分析能力”网格；保留 Provider / 模型 / 服务状态及刷新。身份事实来自 `/api/provider/status`，新任务绑定来自真实服务，历史绑定不可覆盖。新草稿获取有效 Descriptor 后原子创建本地任务和初始版本。
+
+本阶段目标模型为用户指定的百炼 `qwen3.8-flash`；环境配置、激活行、状态接口、新任务与设置页须一致，不能用前端常量掩盖服务未同步。仅进行已有 Registry 检查 / 激活运维，不修改 HTTP 契约；测试替身与服务端确定性测试 Provider 仅用于自动化。

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { loginInputSchema } from '@shared/contracts/auth'
+import { StubBackend, fakeSafeStorage } from '../../../tests/support/http-backend'
 import { IPC_CHANNELS } from '@shared/ipc-channels'
 import { EasyFillService } from '../services/easyfill-service'
 import { LibraryService } from '../services/library-service'
@@ -57,6 +58,8 @@ describe('Main IPC 严格边界', () => {
       // 从资料库加入来源材料（2.5）需要资料库副本根；与 library 服务指向同
       // 一临时根下的 library 目录，保持与生产装配一致。
       libraryRootDir: join(rootDir, 'library'),
+      fetch: new StubBackend().fetch,
+      safeStorage: fakeSafeStorage,
       dialogs: {
         showOpenDialog: vi.fn(),
         showSaveDialog: vi.fn()
@@ -79,8 +82,10 @@ describe('Main IPC 严格边界', () => {
     await rm(rootDir, { recursive: true, force: true })
   })
 
-  function login(): void {
-    core.login(loginInputSchema.parse({ account: 'demo@easyfill.local', password: 'password123' }))
+  async function login(): Promise<void> {
+    await core.login(
+      loginInputSchema.parse({ account: 'demo@easyfill.local', password: 'password123' })
+    )
   }
 
   it('全部固定 Channel 与 Handler 一一对应，且清理函数移除全部注册', () => {
@@ -199,8 +204,8 @@ describe('Main IPC 严格边界', () => {
   })
 
   it('输入 Schema 拒绝任意路径和额外字段，且校验失败不执行 Service', async () => {
-    login()
-    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '边界测试任务' })
+    await login()
+    const draft = await core.createTaskDraft({ taskType: 'form_fill', name: '边界测试任务' })
     const setTargetSpy = vi.spyOn(core, 'setTargetFile')
     registerIpcHandlers(services)
 
@@ -215,7 +220,7 @@ describe('Main IPC 严格边界', () => {
   })
 
   it('阶段 4 三个新 Channel 完成边界校验并接线到服务层', async () => {
-    login()
+    await login()
     registerIpcHandlers(services)
 
     // 提示词超长在 IPC 边界被拒（Zod 上限 4000），不进入服务层
@@ -240,8 +245,8 @@ describe('Main IPC 严格边界', () => {
   })
 
   it('未完成任务导出在 Service 层被拒，错误统一信封', async () => {
-    login()
-    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '导出边界任务' })
+    await login()
+    const draft = await core.createTaskDraft({ taskType: 'form_fill', name: '导出边界任务' })
     registerIpcHandlers(services)
     const handler = electronMocks.handlers.get(IPC_CHANNELS.tasks.export)
     const result = await handler?.(
@@ -283,7 +288,7 @@ describe('Main IPC 严格边界', () => {
     const denied = await listHandler?.({}, undefined)
     expect(denied).toMatchObject({ ok: false, error: { code: 'AUTH_REQUIRED', retryable: false } })
 
-    login()
+    await login()
     const getHandler = electronMocks.handlers.get(IPC_CHANNELS.library.get)
     const missing = await getHandler?.({}, { entryId: 'library-entry-missing' })
     expect(missing).toMatchObject({
@@ -304,9 +309,9 @@ describe('Main IPC 严格边界', () => {
   })
 
   it('任务 list 接受筛选分页入参返回分页信封，非法分页在边界被拒', async () => {
-    login()
+    await login()
     for (let index = 0; index < 3; index += 1) {
-      core.createTaskDraft({ taskType: 'form_fill', name: `分页边界任务 ${index + 1}` })
+      await core.createTaskDraft({ taskType: 'form_fill', name: `分页边界任务 ${index + 1}` })
     }
     registerIpcHandlers(services)
 
@@ -345,8 +350,8 @@ describe('Main IPC 严格边界', () => {
 
   // 阶段 2.5 步骤 3：资料库来源 Channel 与 Handler 对应、双向 Zod 在边界生效。
   it('从资料库加入来源材料：空 entryIds 在边界被拒，合法入参转发 Service', async () => {
-    login()
-    const draft = core.createTaskDraft({ taskType: 'form_fill', name: '资料库边界任务' })
+    await login()
+    const draft = await core.createTaskDraft({ taskType: 'form_fill', name: '资料库边界任务' })
     const addFromLibrarySpy = vi.spyOn(core, 'addSourceFilesFromLibrary')
     registerIpcHandlers(services)
 
@@ -391,9 +396,9 @@ describe('Main IPC 严格边界', () => {
   })
 
   // 契约拆分（阶段 2 步骤 9，阶段 5 步骤 9 增连接模式）：settings.update 输入只允许
-  // 三项可编辑设置，路径字段在边界被拒。
-  it('settings.update 只接受三项可编辑设置，localDataPath 在边界被拒且 get 输出真实数据根', async () => {
-    login()
+  // 两项可编辑设置，路径字段在边界被拒。
+  it('settings.update 只接受两项可编辑设置，localDataPath 在边界被拒且 get 输出真实数据根', async () => {
+    await login()
     registerIpcHandlers(services)
     const updateSpy = vi.spyOn(core, 'updateSettings')
 
@@ -402,7 +407,6 @@ describe('Main IPC 严格边界', () => {
       {},
       {
         flaskBaseUrl: 'http://127.0.0.1:5000',
-        backendConnection: 'mock',
         autoCheckUpdates: true,
         localDataPath: '/private/other-path'
       }
@@ -417,18 +421,17 @@ describe('Main IPC 严格边界', () => {
       {},
       {
         flaskBaseUrl: 'http://127.0.0.1:6000',
-        backendConnection: 'mock',
         autoCheckUpdates: false
       }
     )
     expect(updateSpy).toHaveBeenCalledWith({
       flaskBaseUrl: 'http://127.0.0.1:6000',
-      backendConnection: 'mock',
       autoCheckUpdates: false
     })
     expect(accepted).toMatchObject({ ok: true })
 
     // settings.get 输出携带 Main 派生的真实数据根（库文件所在目录，测试中即临时根）。
+    await login()
     const getHandler = electronMocks.handlers.get(IPC_CHANNELS.settings.get)
     const settingsResult = await getHandler?.({}, undefined)
     expect(settingsResult).toMatchObject({ ok: true })

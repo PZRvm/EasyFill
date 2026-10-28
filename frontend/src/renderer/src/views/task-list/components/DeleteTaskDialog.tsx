@@ -1,6 +1,5 @@
 import { Trash2 } from 'lucide-react'
 import styled from 'styled-components'
-import type { BackendConnection } from '@shared/contracts/settings'
 import type { CleanupSummary, FillTaskState } from '@shared/contracts/task'
 import { Button } from '../../../components/Button/Button'
 import { Dialog } from '../../../components/Dialog/Dialog'
@@ -8,8 +7,6 @@ import { Dialog } from '../../../components/Dialog/Dialog'
 interface DeleteTaskDialogProps {
   // 待删除任务（null 即关闭）；删除动作只消费 taskId，语义与阶段 2 的 tasks.delete 零变更。
   task: FillTaskState | null
-  // 连接模式：remoteFiles=null 时区分「Mock 模式说明」与「real 不可达降级」两态。
-  backendConnection: BackendConnection
   // 清理范围摘要（null = 读取中）；本地计数与服务端临时文件状态同源一次取齐。
   summary: CleanupSummary | null
   // 摘要读取失败：本地计数也不可得时如实标注，不伪造任何清理状态。
@@ -28,12 +25,9 @@ const cleanupStatusMeta = {
   failed: { label: '清理失败', tone: 'danger' }
 } as const
 
-// 删除确认对话框【阶段 8 步骤 7】：在既有删除动作（tasks.delete，零变更）之前
-// 展示清理范围——本地副本/产物计数 + 服务端临时文件状态三态（有行 / real 降级 /
-// mock 说明）。数据经页面层调 getCleanupSummary 汇总，组件只负责呈现。
+// 删除前展示本地清理范围与服务端返回的临时文件状态；未知状态不推断为已清理。
 export function DeleteTaskDialog({
   task,
-  backendConnection,
   summary,
   summaryFailed,
   deleting,
@@ -108,11 +102,8 @@ export function DeleteTaskDialog({
                 ) : (
                   <p className="delete-task-dialog__note">服务端当前没有登记中的临时文件。</p>
                 )
-              ) : backendConnection === 'mock' ? (
-                // mock 链路没有服务端登记（引擎不产生远端临时文件），固定说明。
-                <p className="delete-task-dialog__note">Mock 模式不产生服务端临时文件。</p>
               ) : (
-                // real 模式但远端查询失败：remoteFiles=null 是降级信号，如实呈现。
+                // 远端查询失败时只展示未知状态，不推断服务端文件已经清理。
                 <p className="delete-task-dialog__note delete-task-dialog__note--degraded">
                   无法获取服务端清理状态。
                 </p>

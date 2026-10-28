@@ -1,28 +1,16 @@
-import {
-  Check,
-  CircleAlert,
-  CircleHelp,
-  Cpu,
-  RefreshCw,
-  ShieldCheck,
-  X,
-  type LucideIcon
-} from 'lucide-react'
+import { CircleAlert, CircleHelp, Cpu, RefreshCw, ShieldCheck, type LucideIcon } from 'lucide-react'
 import styled from 'styled-components'
 import type { ProviderDescriptor } from '@shared/contracts/provider'
+import type { EasyFillError } from '@shared/errors'
 import { Button } from '../../../components/Button/Button'
+import { ErrorPanel } from '../../../components/ErrorPanel/ErrorPanel'
 import { formatBytes } from '../../../features/format'
 
 interface ProviderStatusPanelProps {
-  provider: ProviderDescriptor
+  provider: ProviderDescriptor | null
+  error?: EasyFillError | null
   checking: boolean
   onCheck: () => Promise<void>
-}
-
-interface CapabilityFlag {
-  id: string
-  label: string
-  supported: boolean
 }
 
 const healthPresentation: Record<
@@ -31,13 +19,13 @@ const healthPresentation: Record<
 > = {
   healthy: {
     label: '服务可用',
-    note: '可进行阶段 1 Mock 流程',
+    note: '可以提交分析任务',
     tone: 'success',
     icon: ShieldCheck
   },
   degraded: { label: '服务受限', note: '部分能力暂不可用', tone: 'warning', icon: CircleAlert },
   unavailable: { label: '服务不可用', note: '请稍后重新检查', tone: 'danger', icon: CircleAlert },
-  unknown: { label: '尚未确认', note: '等待 Main 完成检查', tone: 'neutral', icon: CircleHelp }
+  unknown: { label: '尚未确认', note: '请重新检查服务状态', tone: 'neutral', icon: CircleHelp }
 }
 
 const authStatusLabels: Record<ProviderDescriptor['authStatus'], string> = {
@@ -57,6 +45,7 @@ const mimeTypeLabels: Readonly<Record<string, string>> = {
 }
 
 const Wrapper = styled.div`
+  min-width: 0;
   height: 100%;
 
   .provider-status-panel__card {
@@ -69,8 +58,7 @@ const Wrapper = styled.div`
 
   .provider-status-panel__header,
   .provider-status-panel__health,
-  .provider-status-panel__row,
-  .provider-status-panel__flag {
+  .provider-status-panel__row {
     display: flex;
     align-items: center;
   }
@@ -89,9 +77,7 @@ const Wrapper = styled.div`
   .provider-status-panel__row-label,
   .provider-status-panel__row-value,
   .provider-status-panel__section-title,
-  .provider-status-panel__flag-label,
-  .provider-status-panel__mock-title,
-  .provider-status-panel__mock-copy {
+  .provider-status-panel__stale-note {
     margin: 0;
   }
 
@@ -102,14 +88,13 @@ const Wrapper = styled.div`
   .provider-status-panel__note,
   .provider-status-panel__health-note,
   .provider-status-panel__row-label,
-  .provider-status-panel__mock-copy {
+  .provider-status-panel__stale-note {
     color: ${({ theme }) => theme.colors.text.secondary};
     font-size: ${({ theme }) => theme.typography.sizeXs};
   }
 
   .provider-status-panel__note,
-  .provider-status-panel__health-note,
-  .provider-status-panel__mock-copy {
+  .provider-status-panel__health-note {
     margin-top: ${({ theme }) => theme.spacing.xs};
   }
 
@@ -169,8 +154,7 @@ const Wrapper = styled.div`
   }
 
   .provider-status-panel__health-label,
-  .provider-status-panel__section-title,
-  .provider-status-panel__mock-title {
+  .provider-status-panel__section-title {
     font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
   }
@@ -181,6 +165,7 @@ const Wrapper = styled.div`
   }
 
   .provider-status-panel__row {
+    min-width: 0;
     min-height: 36px;
     justify-content: space-between;
     gap: ${({ theme }) => theme.spacing.lg};
@@ -192,58 +177,17 @@ const Wrapper = styled.div`
   }
 
   .provider-status-panel__row-value {
-    max-width: 230px;
-    overflow: hidden;
+    min-width: 0;
+    max-width: 65%;
+    padding: ${({ theme }) => theme.spacing.xs} 0;
+    overflow-wrap: anywhere;
     font-size: ${({ theme }) => theme.typography.sizeSm};
     font-weight: ${({ theme }) => theme.typography.weightMedium};
     text-align: right;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .provider-status-panel__section-title {
     margin-bottom: ${({ theme }) => theme.spacing.sm};
-  }
-
-  .provider-status-panel__flag-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: ${({ theme }) => theme.spacing.sm};
-  }
-
-  .provider-status-panel__flag {
-    min-height: 38px;
-    gap: ${({ theme }) => theme.spacing.sm};
-    padding: 0 ${({ theme }) => theme.spacing.sm};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.sm};
-  }
-
-  .provider-status-panel__flag-mark {
-    width: 22px;
-    height: 22px;
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    color: ${({ theme }) => theme.colors.fileStatus.parsed};
-    border-radius: ${({ theme }) => theme.radii.sm};
-    background: ${({ theme }) => theme.colors.fileStatus.parsedSurface};
-  }
-
-  .provider-status-panel__flag-mark--disabled {
-    color: ${({ theme }) => theme.colors.text.secondary};
-    background: ${({ theme }) => theme.colors.surface.default};
-  }
-
-  .provider-status-panel__flag-label {
-    font-size: ${({ theme }) => theme.typography.sizeXs};
-  }
-
-  .provider-status-panel__mock {
-    padding: ${({ theme }) => theme.spacing.md};
-    border: 1px solid ${({ theme }) => theme.colors.border.subtle};
-    border-radius: ${({ theme }) => theme.radii.md};
-    background: ${({ theme }) => theme.colors.statusSurface.confirmed};
   }
 `
 
@@ -263,37 +207,16 @@ function formatMimeTypes(values: string[] | undefined): string {
   return values.map((value) => mimeTypeLabels[value] ?? value).join(' / ')
 }
 
-// Provider 区域只展示 Main 返回的脱敏直连能力，不提供 URL 或认证凭据编辑入口。
+// 模型身份与请求边界以服务器响应为准；状态未返回时不补造默认模型。
 export function ProviderStatusPanel({
   provider,
+  error,
   checking,
   onCheck
 }: ProviderStatusPanelProps): React.JSX.Element {
-  const health = healthPresentation[provider.health]
+  const health = healthPresentation[provider?.health ?? 'unknown']
   const HealthIcon = health.icon
-  const capabilities = provider.capabilities
-  const flags: CapabilityFlag[] = [
-    {
-      id: 'native-file-input',
-      label: '原生文件输入',
-      supported: capabilities.nativeFileInput ?? false
-    },
-    {
-      id: 'structured-output',
-      label: '结构化输出',
-      supported: capabilities.structuredOutput
-    },
-    {
-      id: 'cancellation',
-      label: '任务取消',
-      supported: capabilities.supportsCancellation ?? false
-    },
-    {
-      id: 'temporary-file-delete',
-      label: '临时文件清理',
-      supported: capabilities.supportsTemporaryFileDelete ?? false
-    }
-  ]
+  const capabilities = provider?.capabilities
 
   return (
     <Wrapper>
@@ -301,9 +224,9 @@ export function ProviderStatusPanel({
         <header className="provider-status-panel__header">
           <div>
             <h2 id="provider-title" className="provider-status-panel__title">
-              模型能力
+              模型服务
             </h2>
-            <p className="provider-status-panel__note">来自 Main 的脱敏能力快照。</p>
+            <p className="provider-status-panel__note">查看当前服务器返回的模型与服务状态。</p>
           </div>
           <Cpu size={20} strokeWidth={1.9} aria-hidden="true" />
         </header>
@@ -316,9 +239,13 @@ export function ProviderStatusPanel({
                 <HealthIcon size={16} strokeWidth={2} />
               </span>
               <div>
-                <p className="provider-status-panel__health-label">{health.label}</p>
+                <p className="provider-status-panel__health-label">
+                  {provider ? health.label : checking ? '正在检查服务' : '尚未获取服务状态'}
+                </p>
                 <p className="provider-status-panel__health-note">
-                  {health.note} · {authStatusLabels[provider.authStatus]}
+                  {provider
+                    ? `${health.note} · ${authStatusLabels[provider.authStatus]}`
+                    : '请确认服务器地址后重新检查'}
                 </p>
               </div>
             </div>
@@ -333,91 +260,82 @@ export function ProviderStatusPanel({
             </Button>
           </div>
 
-          <div className="provider-status-panel__mock" role="note">
-            <p className="provider-status-panel__mock-title">当前为阶段 1 Mock Provider</p>
-            <p className="provider-status-panel__mock-copy">
-              用于验证直接上下文流程与界面状态；真实模型连接尚未接入。
+          {error ? <ErrorPanel error={error} /> : null}
+          {error && provider ? (
+            <p className="provider-status-panel__stale-note" role="status">
+              刷新失败，以下为上次检查结果。
             </p>
-          </div>
+          ) : null}
 
-          <div className="provider-status-panel__identity">
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">Provider</p>
-              <p className="provider-status-panel__row-value">{provider.displayName}</p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">模型</p>
-              <p className="provider-status-panel__row-value">{provider.modelId}</p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">能力版本</p>
-              <p className="provider-status-panel__row-value">
-                {provider.capabilityVersion ?? '未提供'}
-              </p>
-            </div>
-          </div>
-
-          <div>
-            <h3 className="provider-status-panel__section-title">直接分析能力</h3>
-            <div className="provider-status-panel__flag-grid" aria-label="直接分析能力开关">
-              {flags.map((flag) => (
-                <div className="provider-status-panel__flag" key={flag.id}>
-                  <span
-                    className={`provider-status-panel__flag-mark${
-                      flag.supported ? '' : ' provider-status-panel__flag-mark--disabled'
-                    }`}
-                    aria-hidden="true"
-                  >
-                    {flag.supported ? (
-                      <Check size={14} strokeWidth={2.2} />
-                    ) : (
-                      <X size={14} strokeWidth={2.2} />
-                    )}
-                  </span>
-                  <p className="provider-status-panel__flag-label">
-                    {flag.label} · {flag.supported ? '支持' : '不支持'}
+          {provider && capabilities ? (
+            <>
+              <div className="provider-status-panel__identity">
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">服务商</p>
+                  <p className="provider-status-panel__row-value" title={provider.displayName}>
+                    {provider.displayName}
                   </p>
                 </div>
-              ))}
-            </div>
-          </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">模型</p>
+                  <p className="provider-status-panel__row-value" title={provider.modelId}>
+                    {provider.modelId}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">能力版本</p>
+                  <p className="provider-status-panel__row-value">
+                    {provider.capabilityVersion ?? '未提供'}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">最近检查</p>
+                  <p className="provider-status-panel__row-value">
+                    {provider.checkedAt
+                      ? new Date(provider.checkedAt).toLocaleString('zh-CN')
+                      : '尚未检查'}
+                  </p>
+                </div>
+              </div>
 
-          <div className="provider-status-panel__capacity">
-            <h3 className="provider-status-panel__section-title">请求边界</h3>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">支持格式</p>
-              <p
-                className="provider-status-panel__row-value"
-                title={formatMimeTypes(capabilities.supportedMimeTypes)}
-              >
-                {formatMimeTypes(capabilities.supportedMimeTypes)}
-              </p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">单次文件数</p>
-              <p className="provider-status-panel__row-value">
-                {capabilities.maxFilesPerRequest ?? '未提供'}
-              </p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">单文件上限</p>
-              <p className="provider-status-panel__row-value">
-                {formatMaxFileBytes(capabilities.maxFileBytes)}
-              </p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">上下文上限</p>
-              <p className="provider-status-panel__row-value">
-                {formatCapacity(capabilities.maxContext, capabilities.contextUnit)}
-              </p>
-            </div>
-            <div className="provider-status-panel__row">
-              <p className="provider-status-panel__row-label">输出预留上限</p>
-              <p className="provider-status-panel__row-value">
-                {formatCapacity(capabilities.maxOutput, capabilities.contextUnit)}
-              </p>
-            </div>
-          </div>
+              <div className="provider-status-panel__capacity">
+                <h3 className="provider-status-panel__section-title">请求边界</h3>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">支持格式</p>
+                  <p
+                    className="provider-status-panel__row-value"
+                    title={formatMimeTypes(capabilities.supportedMimeTypes)}
+                  >
+                    {formatMimeTypes(capabilities.supportedMimeTypes)}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">单次文件数</p>
+                  <p className="provider-status-panel__row-value">
+                    {capabilities.maxFilesPerRequest ?? '未提供'}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">单文件上限</p>
+                  <p className="provider-status-panel__row-value">
+                    {formatMaxFileBytes(capabilities.maxFileBytes)}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">上下文上限</p>
+                  <p className="provider-status-panel__row-value">
+                    {formatCapacity(capabilities.maxContext, capabilities.contextUnit)}
+                  </p>
+                </div>
+                <div className="provider-status-panel__row">
+                  <p className="provider-status-panel__row-label">输出预留上限</p>
+                  <p className="provider-status-panel__row-value">
+                    {formatCapacity(capabilities.maxOutput, capabilities.contextUnit)}
+                  </p>
+                </div>
+              </div>
+            </>
+          ) : null}
         </div>
       </section>
     </Wrapper>

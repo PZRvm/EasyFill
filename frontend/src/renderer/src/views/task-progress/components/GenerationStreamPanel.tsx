@@ -18,7 +18,7 @@ interface GenerationStreamPanelProps {
   flushIntervalMs?: number
 }
 
-// 增量推送默认节流间隔：Mock 流 30ms 一块，合并渲染避免逐块 setState 抖动。
+// 增量推送按固定间隔合并渲染，避免高频文本分块逐次触发 setState 抖动。
 const GENERATION_STREAM_FLUSH_MS = 200
 
 // 工作流节点的中文阶段标签（与 AnalysisProgressPanel 的步骤文案口径独立：

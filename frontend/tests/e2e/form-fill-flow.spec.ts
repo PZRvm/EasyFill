@@ -1,13 +1,7 @@
-import {
-  _electron as electron,
-  expect,
-  test,
-  type ElectronApplication,
-  type Page
-} from '@playwright/test'
+import { launchElectronApp, type LaunchResult } from './helpers/electron-app'
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import ExcelJS from 'exceljs'
 import {
@@ -29,7 +23,7 @@ import {
 // 4. 重新执行新版本（completed 起点，阶段 6 偏离⑪收口）：完整闭环到 completed →
 //    结果页"重新执行"入口 → 改提示词 → 完整重跑新版本（旧版本产物保留由 service
 //    单测锁定，此处断言版本推进与重跑语义）。
-// mock 模式回归由 core-flow 承担（场景注入链路不变），本文件全部 real 模式。
+// core-flow 与本文件均连接同一真实 Flask 测试入口，错误由服务端测试依赖注入。
 
 const fixturesDir = join(__dirname, 'fixtures')
 const fixture = (name: string): string => join(fixturesDir, name)
@@ -56,27 +50,8 @@ test.afterAll(async () => {
   backend = null
 })
 
-interface LaunchResult {
-  app: ElectronApplication
-  page: Page
-  dataDir: string
-}
-
 async function launchApp(options: { dataDir?: string } = {}): Promise<LaunchResult> {
-  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'easyfill-e2e-fill-'))
-  const app = await electron.launch({
-    args: ['.'],
-    env: {
-      ...process.env,
-      EASYFILL_MOCK_SCENARIO: 'success',
-      EASYFILL_DATA_DIR: dataDir,
-      EASYFILL_BACKEND_CONNECTION: 'real',
-      EASYFILL_FLASK_BASE_URL: FLASK_TEST_BASE_URL
-    }
-  })
-  const page = await app.firstWindow()
-  await page.waitForLoadState('domcontentloaded')
-  return { app, page, dataDir }
+  return launchElectronApp(FLASK_TEST_BASE_URL, options.dataDir)
 }
 
 async function stubDialogs(
@@ -188,16 +163,17 @@ test('填表真实链路闭环：五类来源、风险字段与来源定位、�
     )
     await login(page)
 
-    // real 模式防伪断言：连接模式确为 real（退回 mock 则本用例失去真实链路意义）。
-    const connectionMode = await page.evaluate(async () => {
+    // 真实链路防伪断言：模式契约已退役，唯一后端语义由实际连接地址证明——
+    // 客户端设置必须指向本轮真实 Flask 测试服务（回落本地模拟则地址不符）。
+    const connectionBaseUrl = await page.evaluate(async () => {
       const api = (
         window as unknown as {
-          easyfill: { settings: { get: () => Promise<{ backendConnection: string }> } }
+          easyfill: { settings: { get: () => Promise<{ flaskBaseUrl: string }> } }
         }
       ).easyfill
-      return (await api.settings.get()).backendConnection
+      return (await api.settings.get()).flaskBaseUrl
     })
-    expect(connectionMode).toBe('real')
+    expect(connectionBaseUrl).toBe(FLASK_TEST_BASE_URL)
 
     await page.getByRole('button', { name: '新建填表任务' }).click()
     await page.getByRole('textbox', { name: '任务名称' }).fill('E2E 填表真实链路')

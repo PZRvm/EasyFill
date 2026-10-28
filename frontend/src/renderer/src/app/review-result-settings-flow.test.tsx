@@ -31,11 +31,9 @@ const apiMocks = vi.hoisted(() => ({
     exportDiagnostics: vi.fn(),
     copyText: vi.fn()
   },
-  // settings.get 默认返回 mock 连接：结果页挂载即读取连接模式（real 口径下
-  // 不渲染 Mock 说明文案），设置页用例经 mockResolvedValueOnce 覆写。
+  // 设置数据仅供设置页消费，结果页不额外读取当前配置。
   settings: {
     get: vi.fn().mockResolvedValue({
-      backendConnection: 'mock',
       localDataPath: '/mock/EasyFill',
       flaskBaseUrl: '',
       autoCheckUpdates: false
@@ -272,7 +270,6 @@ describe('审核、结果与设置流程', () => {
   // 设置页三个数据源（诊断 / 设置 / Provider）的统一 Mock，供展示与保存流程用例共用。
   const settingsFixture = {
     flaskBaseUrl: 'http://127.0.0.1:5000',
-    backendConnection: 'mock' as const,
     localDataPath: '/Users/demo/Library/Application Support/EasyFill',
     autoCheckUpdates: true
   }
@@ -340,7 +337,7 @@ describe('审核、结果与设置流程', () => {
     mockSettingsPageApis()
 
     renderView(<SettingsView />, '/settings', '/settings')
-    // 连接配置保持加载基线（mock 模式 + 原服务地址），只切换自动检查更新。
+    // 服务器地址保持加载基线，只切换自动检查更新。
     const autoCheckToggle = await screen.findByRole('checkbox', { name: /自动检查应用更新/ })
     await user.click(autoCheckToggle)
     await user.click(screen.getByRole('button', { name: '保存设置' }))
@@ -348,7 +345,6 @@ describe('审核、结果与设置流程', () => {
     // 自动更新开关随表单持久，连接配置与基线一致。
     expect(apiMocks.settings.update).toHaveBeenCalledWith({
       flaskBaseUrl: 'http://127.0.0.1:5000',
-      backendConnection: 'mock',
       autoCheckUpdates: false
     })
     // 连接配置未变化：不清除会话、不跳登录页，仍停留在设置页并给出页内成功反馈。
@@ -358,28 +354,26 @@ describe('审核、结果与设置流程', () => {
     expect(screen.queryByText('登录页')).not.toBeInTheDocument()
   })
 
-  it('后端连接并入客户端配置卡片，保存后清除会话并跳转登录页', async () => {
+  it('保存新服务器地址后仅清本地会话并跳转登录页', async () => {
     const user = userEvent.setup()
     mockSettingsPageApis()
+    apiMocks.settings.update.mockResolvedValue({
+      ...settingsFixture,
+      flaskBaseUrl: 'http://127.0.0.1:5100'
+    })
 
     renderView(<SettingsView />, '/settings', '/settings')
-    // 后端连接与客户端配置共用同一张卡片：单选组出现在表单内，而非独立板块。
-    // Mock 选项的说明文字也含“真实后端”，用行首锚定只匹配真实模式单选框。
-    const realModeRadio = await screen.findByRole('radio', { name: /^真实后端/ })
-    expect(realModeRadio).toBeVisible()
-    await user.click(realModeRadio)
+    const address = await screen.findByRole('textbox', { name: '服务器地址' })
+    await user.clear(address)
+    await user.type(address, 'http://127.0.0.1:5100')
     await user.click(screen.getByRole('button', { name: '保存设置' }))
 
-    // 连接模式随同一次"保存设置"提交持久。
     expect(apiMocks.settings.update).toHaveBeenCalledWith({
-      flaskBaseUrl: 'http://127.0.0.1:5000',
-      backendConnection: 'real',
+      flaskBaseUrl: 'http://127.0.0.1:5100',
       autoCheckUpdates: true
     })
-    // 连接配置实际变化后当前会话对新后端不再可靠：清除会话并自动跳转登录页。
-    // notice 是 Renderer 会话状态（不经过 IPC），由登录页占位组件回读断言。
-    expect(apiMocks.auth.logout).toHaveBeenCalledTimes(1)
-    expect(await screen.findByText('设置已保存，请重新登录。')).toBeInTheDocument()
-    expect(screen.getByText('登录页')).toBeInTheDocument()
+    expect(apiMocks.auth.clearSession).toHaveBeenCalledTimes(1)
+    expect(apiMocks.auth.logout).not.toHaveBeenCalled()
+    expect(await screen.findByText('登录页')).toBeInTheDocument()
   })
 })

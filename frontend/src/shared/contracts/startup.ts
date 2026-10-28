@@ -6,8 +6,8 @@ export const startupServiceStatusSchema = z.enum(['ready', 'degraded', 'failed']
 // 服务 ID 语义（阶段 2 步骤 9 与实现同步冻结）：
 // - app-data：应用数据目录（可写探针）；
 // - task-storage：任务存储（SQLite 打开与迁移结果）；
-// - client-capability：本地客户端能力自检（分析引擎能力清单）；
-// - remote-provider：远程 Flask / Provider 服务（阶段 4 前为脱敏 Mock 口径）。
+// - client-capability：本地客户端能力自检（目标表读取、校验及安全写入）；
+// - remote-provider：远程 Flask / Provider 服务（真实健康探针）。
 // 旧知识库检索与过渡期命名已随契约双轨清零退役（负向断言见 contracts.test.ts）。
 export const startupServiceIdSchema = z.enum([
   'app-data',

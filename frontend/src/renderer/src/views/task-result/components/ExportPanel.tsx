@@ -1,7 +1,6 @@
 import { FileDown, FileSpreadsheet, FileText } from 'lucide-react'
 import styled from 'styled-components'
 import type { TaskArtifact } from '@shared/contracts/task'
-import type { BackendConnection } from '@shared/contracts/settings'
 
 interface ExportPanelProps {
   artifacts: TaskArtifact[]
@@ -11,14 +10,6 @@ interface ExportPanelProps {
   onSelect: (artifactId: string) => void
   // 导出形态【阶段 4】：excel 沿用既有文案与图标；markdown 为生成任务的 .md 产物形态。
   kind?: 'excel' | 'markdown'
-  /** 本任务是否由 Mock Provider 生成【用户实测反馈 2026-09-06】：非 Mock 生成时
-   * markdown 形态不显示 Mock 演示说明（正文来自真实模型输出）；缺省按 mock
-   * 保持既有文案。 */
-  mockProvider?: boolean
-  /** 应用连接模式【阶段 7 步骤 7】：excel 形态的说明条按 backendConnection 分叉——
-   * real 模式如实说明导出的是真实已填写文件；mock 模式保留 Mock 演示说明。
-   * 缺省按 mock（安全默认：不宣称真实写入能力，与审核页预告条同口径）。 */
-  backendConnection?: BackendConnection
 }
 
 const Wrapper = styled.div`
@@ -42,7 +33,7 @@ const Wrapper = styled.div`
 
   .export-panel__title,
   .export-panel__note,
-  .export-panel__mock-note,
+  .export-panel__file-note,
   .export-panel__version-file,
   .export-panel__version-time,
   .export-panel__empty {
@@ -130,7 +121,7 @@ const Wrapper = styled.div`
     padding: 0 ${({ theme }) => theme.spacing.lg} ${({ theme }) => theme.spacing.lg};
   }
 
-  .export-panel__mock-note {
+  .export-panel__file-note {
     display: flex;
     align-items: flex-start;
     gap: ${({ theme }) => theme.spacing.sm};
@@ -162,28 +153,16 @@ export function ExportPanel({
   originalFileName,
   selectedArtifactId,
   onSelect,
-  kind = 'excel',
-  mockProvider = true,
-  backendConnection = 'mock'
+  kind = 'excel'
 }: ExportPanelProps): React.JSX.Element {
   const isMarkdown = kind === 'markdown'
-  // 说明条显示口径【阶段 7 步骤 7】：markdown 形态仅在 Mock Provider 生成时展示
-  // 演示说明；excel 形态恒有说明条——real 模式为真实填写导出的如实文案，mock
-  // 模式保留 Mock 演示说明（演示产物是原件的未填写副本占位）。
-  const showMockNote = !isMarkdown || mockProvider
   const VersionIcon = isMarkdown ? FileText : FileSpreadsheet
+  // 当前与历史产物都只导出已保存的文件，避免将旧记录解释为本次新写入。
   const noteText = isMarkdown
-    ? 'Mock 说明：导出的正文由 Mock Provider 确定性生成，用于演示生成任务链路，不代表真实模型输出。'
-    : backendConnection === 'real'
-      ? // real 模式【阶段 7】：确认链路已真实写入 Excel，导出经系统保存对话框落盘
-        // 真实已填写文件副本（原始模板不可变），如实描述不再挂"后续阶段接入"过渡语。
-        `导出说明：导出经系统保存对话框写入真实已填写文件副本；原始模板 ${
-          originalFileName ?? '未命名工作簿'
-        } 始终保持不变。`
-      : // mock 模式：产物是原始模板的未填写字节副本占位（演示链路），导出仍会真实
-        // 写盘该副本——旧文案声称"只登记导出记录、不写本地文件"，与阶段 2 起的
-        // 保存对话框真实写盘行为相悖，按如实口径改写。
-        'Mock 说明：演示链路生成的结果是原始模板的未填写副本，导出会写入该副本文件，不代表真实填写效果。'
+    ? '导出所选版本已保存的 Markdown 文件副本，内容以该版本的预览为准。'
+    : `导出所选版本已保存的文件副本；请结合预览和校验报告核对填写内容。原始模板 ${
+        originalFileName ?? '未命名工作簿'
+      } 保持不变。`
 
   return (
     <Wrapper>
@@ -239,9 +218,9 @@ export function ExportPanel({
             })
           )}
         </div>
-        {showMockNote ? (
+        {artifacts.length > 0 ? (
           <div className="export-panel__footer">
-            <p className="export-panel__mock-note">
+            <p className="export-panel__file-note">
               <FileDown size={14} strokeWidth={2} aria-hidden="true" />
               <span>{noteText}</span>
             </p>

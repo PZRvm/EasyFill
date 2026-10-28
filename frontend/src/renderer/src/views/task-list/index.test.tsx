@@ -344,8 +344,7 @@ describe('任务列表服务端分页', () => {
 })
 
 // ===== 删除确认清理范围【阶段 8 步骤 7】 =====
-// 三态（real 有行 / real 降级 null / mock 说明）经页面全链路验证：
-// 卡片删除入口 → getCleanupSummary + settings 并发拉取 → 对话框呈现 → 取消/确认。
+// 卡片删除入口 → getCleanupSummary 拉取 → 对话框呈现 → 取消/确认。
 describe('删除确认清理范围', () => {
   beforeAll(() => {
     // jsdom 未实现原生 dialog 的模态 API，测试用 open 属性模拟打开与关闭
@@ -360,8 +359,6 @@ describe('删除确认清理范围', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    // 页面加载即并发读取连接模式（打开对话框前置信息），默认回 mock 口径。
-    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'mock' })
   })
 
   afterEach(() => {
@@ -386,7 +383,6 @@ describe('删除确认清理范围', () => {
   it('打开确认即按 taskId 拉取清理摘要，real 有行时列出文件名与四态清理状态', async () => {
     const user = userEvent.setup()
     mockTaskServer(() => [createTask('completed', 'task-del')])
-    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'real' })
     apiMocks.getCleanupSummary.mockResolvedValue({
       localFileCount: 3,
       localArtifactCount: 2,
@@ -438,7 +434,6 @@ describe('删除确认清理范围', () => {
   })
 
   it('real 模式远端不可达（remoteFiles=null）显示降级说明，不伪造清理状态', async () => {
-    apiMocks.settingsGet.mockResolvedValue({ backendConnection: 'real' })
     const dialog = await openDeleteDialog()
 
     expect(within(dialog).getByText('本地副本 3 个文件，产物 2 个。')).toBeInTheDocument()
@@ -446,11 +441,12 @@ describe('删除确认清理范围', () => {
     expect(within(dialog).queryByText('Mock 模式不产生服务端临时文件。')).not.toBeInTheDocument()
   })
 
-  it('mock 模式（remoteFiles=null）显示固定说明，不出现降级文案', async () => {
+  it('删除摘要不依赖设置请求，远端未知时不声称已清理', async () => {
     const dialog = await openDeleteDialog()
 
-    expect(within(dialog).getByText('Mock 模式不产生服务端临时文件。')).toBeInTheDocument()
-    expect(within(dialog).queryByText('无法获取服务端清理状态。')).not.toBeInTheDocument()
+    expect(within(dialog).getByText('无法获取服务端清理状态。')).toBeInTheDocument()
+    expect(within(dialog).queryByText('已清理')).not.toBeInTheDocument()
+    expect(apiMocks.settingsGet).not.toHaveBeenCalled()
   })
 
   it('取消关闭对话框且不触发删除；再次确认时 deleteTask 语义零变更（固定 taskId 一次调用）并重拉列表', async () => {

@@ -118,7 +118,7 @@ export function SystemDiagnosticsPanel({
               本地任务与诊断
             </h2>
             <p className="system-diagnostics__note">
-              只展示客户端运行摘要；导出包由 Main 受控生成，不包含认证凭据。
+              查看本地任务和存储摘要；导出的诊断包不包含认证凭据。
             </p>
           </div>
           <Activity size={20} strokeWidth={1.9} aria-hidden="true" />

@@ -516,7 +516,7 @@ export function LibrarySourcePicker({
             title={libraryIsEmpty ? '资料库还是空的' : '没有符合筛选的资料'}
             description={
               libraryIsEmpty
-                ? '先到资料库上传常用材料，再回到这里选择加入任务；上传只保存副本，不会读取文件内容。'
+                ? '先到资料库上传常用材料，再回到这里选择加入任务；添加时只保存本地副本，不解析材料内容；执行任务时会上传所选材料。'
                 : '换一个标签或搜索关键词，或清除筛选恢复全量列表。'
             }
             action={

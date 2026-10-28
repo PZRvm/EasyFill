@@ -16,8 +16,9 @@ const Wrapper = styled.div`
   }
 
   .register-view__password-grid {
+    /* 【用户反馈】两次密码各占一整行，避免并排双列在窄窗下挤压输入。 */
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr;
     gap: ${({ theme }) => theme.spacing.md};
   }
 
@@ -50,7 +51,7 @@ const Wrapper = styled.div`
   }
 `
 
-// index.tsx 直接承载注册页，成功后由 Mock Main 直接建立会话。
+// 注册由 Main 调用当前服务器；数据使用确认仍须通过两侧校验。
 export function RegisterView(): React.JSX.Element {
   const navigate = useNavigate()
   const { register, handleApiError } = useSession()
@@ -71,7 +72,7 @@ export function RegisterView(): React.JSX.Element {
     setSubmitError(null)
     if (Object.keys(nextErrors).length > 0 || !acceptedTerms) {
       if (!acceptedTerms) {
-        setFieldErrors((current) => ({ ...current, acceptedTerms: '请先确认本地数据使用说明' }))
+        setFieldErrors((current) => ({ ...current, acceptedTerms: '请先确认数据使用与服务说明' }))
       }
       return
     }
@@ -90,8 +91,8 @@ export function RegisterView(): React.JSX.Element {
   return (
     <AuthLayout
       eyebrow="创建账号"
-      title="建立本地演示身份"
-      description="阶段 1 只创建 Mock 会话，不保存真实密码或签发真实 Token。"
+      title="创建易填通账号"
+      description="账号由当前服务器管理。开始任务后，所选材料会上传至服务器，并发送给配置的 AI 服务处理。"
       footer={
         <span>
           已有账号？ <Link to="/login">返回登录</Link>
@@ -150,7 +151,7 @@ export function RegisterView(): React.JSX.Element {
               onChange={(event) => setAcceptedTerms(event.target.checked)}
               aria-describedby={fieldErrors.acceptedTerms ? 'register-terms-error' : undefined}
             />
-            <span>我了解当前为 Mock 环境，原始资料将在后续阶段仅保存于本地安全目录。</span>
+            <span>我了解账号由服务器管理，任务材料会上传至服务器及配置的 AI 服务处理。</span>
             {fieldErrors.acceptedTerms ? (
               <span id="register-terms-error" className="register-view__terms-error" role="alert">
                 {fieldErrors.acceptedTerms}

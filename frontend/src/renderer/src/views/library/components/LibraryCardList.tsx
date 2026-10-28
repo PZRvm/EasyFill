@@ -234,7 +234,7 @@ export function LibraryCardList({
         title={libraryIsEmpty ? '资料库还是空的' : '没有符合筛选的资料'}
         description={
           libraryIsEmpty
-            ? '把常用材料上传到资料库，统一维护名称、备注和标签。当前为演示环境，上传不会读取真实文件。'
+            ? '把常用材料添加到本地资料库，统一维护名称、备注和标签。用于任务时，所选材料会上传至服务器处理。'
             : '换一个标签或搜索关键词，或使用工具栏的清除筛选按钮恢复全量列表。'
         }
         action={
