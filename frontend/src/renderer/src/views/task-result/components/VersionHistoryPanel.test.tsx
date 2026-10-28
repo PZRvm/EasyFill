@@ -15,6 +15,7 @@ const versions: TaskVersionSummary[] = [
     analysisVersion: 2,
     createdAt: '2026-09-02T02:00:00.000Z',
     artifactCount: 2,
+    reason: '修改任务提示词',
     promptSnippet: '第二版提示词：突出实习经历与课程成绩，并保持语气…'
   },
   { analysisVersion: 1, createdAt: '2026-09-01T01:00:00.000Z', artifactCount: 1 }
@@ -56,6 +57,15 @@ describe('VersionHistoryPanel（分析版本选择器与对比入口）', () => 
     expect(screen.getByText(/提示词：第二版提示词：突出实习经历/)).toBeInTheDocument()
     expect(screen.queryByText(/^提示词：.*第二版$/)).not.toBeInTheDocument()
     expect(screen.getAllByText(/提示词：/)).toHaveLength(1)
+  })
+
+  it('版本说明行：携带 reason 的版本渲染说明；004 前旧行（无 reason）省略', () => {
+    renderPanel()
+
+    // v2 说明随版本行读回原样渲染。
+    expect(screen.getByText('修改任务提示词')).toBeInTheDocument()
+    // v1 无 reason 键：不渲染说明行，也不出现"说明："占位。
+    expect(screen.queryByText(/^创建任务草稿$/)).not.toBeInTheDocument()
   })
 
   it('当前版本行不提供查看/对比动作，历史版本行提供两个只读入口', () => {

@@ -550,6 +550,9 @@ export const taskVersionSummarySchema = z
     analysisVersion: z.number().int().positive(),
     createdAt: z.string().datetime({ offset: true }),
     artifactCount: z.number().int().nonnegative(),
+    // 版本说明（004 起）：产生该版本的输入变化描述（建草稿/增删文件/改提示词），
+    // 由服务层生成、随版本行不可变；004 前的旧行无说明，省略键。
+    reason: z.string().min(1).optional(),
     promptSnippet: z.string().optional()
   })
   .strict()

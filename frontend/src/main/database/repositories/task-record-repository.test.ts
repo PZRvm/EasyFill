@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nowStoredTime, toStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
 import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
+import { appMetaMigration } from '../migrations/003-app-meta'
+import { versionReasonMigration } from '../migrations/004-version-reason'
 import { runMigrations } from '../migrations/migrator'
 import { insertAnalysisVersion } from './analysis-version-repository'
 import {
@@ -31,7 +33,12 @@ beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
   // 版本行经 insertAnalysisVersion 写入（002 起含 prompt 列），测试库迁移到最新 Schema。
-  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
+  runMigrations(db, [
+    initialSchemaMigration,
+    taskTypePromptMigration,
+    appMetaMigration,
+    versionReasonMigration
+  ])
 })
 
 afterEach(() => {

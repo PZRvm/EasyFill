@@ -158,6 +158,9 @@ export interface ArtifactStorageFact {
 export interface SaveAggregateOptions {
   /** 新建版本行必需（版本行已存在时不使用）：文件集合哈希由调用方（文件存储层）计算。 */
   fileSetHash?: string
+  /** 新建版本行的说明文字（版本行已存在时不使用）：产生该版本的输入变化描述，
+   *  由服务层各编辑入口生成（建草稿/增删文件/改提示词），随版本行不可变落库。 */
+  versionReason?: string
   /** 新建版本行的输出 Schema 版本，缺省 AGGREGATE_OUTPUT_SCHEMA_VERSION。 */
   outputSchemaVersion?: string
   /** 新增产物的存储事实；集合中出现库内尚不存在的 artifactId 时必须提供。 */
@@ -517,7 +520,8 @@ function toPromptSnippet(prompt: string): string {
 /**
  * 版本列表摘要【阶段 8 步骤 6，只读】：每版本一行 TaskVersionSummary——
  * 版本号 / 创建时间 / 该版本产物数（task_artifact 按 analysis_version_id 计数）/
- * 提示词前 N 字符摘要（未填写提示词时省略键，契约 optional 语义）。
+ * 版本说明（004 起，无说明时省略键）/ 提示词前 N 字符摘要（未填写提示词时省略
+ * 键，契约 optional 语义）。
  *
  * 排序：最新版本在前（版本号降序）——版本选择器的呈现序，当前版本置顶便于标记。
  * 任务不存在抛 TASK_NOT_FOUND（与行级读取统一语义）。
@@ -537,6 +541,8 @@ export function listTaskVersionSummaries(
         artifactCount: artifacts.filter((artifact) => artifact.analysisVersionId === row.id).length
       }
       if (row.prompt !== null) summary.promptSnippet = toPromptSnippet(row.prompt)
+      // 版本说明（004 起）：旧行或未携带说明的版本省略键，契约 optional 语义。
+      if (row.reason !== null) summary.reason = row.reason
       return summary
     })
     .sort((left, right) => right.analysisVersion - left.analysisVersion)
@@ -785,6 +791,9 @@ export function saveAggregate(
         capabilityVersion: state.providerBinding.capabilityVersion ?? '',
         // 提示词随版本行落库（§2.4：修改即新版本，版本行存在时此处不再触碰）。
         prompt: state.prompt,
+        // 版本说明随版本行落库（004 起）：调用方未携带时为 undefined → NULL，
+        // 读回由摘要层省略展示；版本行已存在时本字段不会被使用。
+        reason: options?.versionReason,
         // 容量事实列已退役【2026-09 容量门禁移除】：列保留（历史迁移兼容）但
         // 固定写 0/unknown，不再承载任何语义；budget_context_json 恒为 NULL。
         contextLimit: 0,

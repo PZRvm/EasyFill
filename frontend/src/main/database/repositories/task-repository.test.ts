@@ -2,6 +2,8 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
 import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
+import { appMetaMigration } from '../migrations/003-app-meta'
+import { versionReasonMigration } from '../migrations/004-version-reason'
 import { runMigrations } from '../migrations/migrator'
 import { getActiveAnalysisVersion, listAnalysisVersions } from './analysis-version-repository'
 import { getFieldDecisions } from './field-decision-repository'
@@ -42,8 +44,13 @@ let db: Database.Database
 beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
-  // 聚合读写覆盖 task_type/prompt（002 列），测试库迁移到现行最新 Schema。
-  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
+  // 聚合读写覆盖 task_type/prompt（002 列）与 reason（004 列），测试库迁移到现行最新 Schema。
+  runMigrations(db, [
+    initialSchemaMigration,
+    taskTypePromptMigration,
+    appMetaMigration,
+    versionReasonMigration
+  ])
 })
 
 afterEach(() => {
@@ -1042,6 +1049,52 @@ describe('版本查询（阶段 8 步骤 6，只读）', () => {
     const [summary] = listTaskVersionSummaries(db, TASK_ID)
     expect(summary.analysisVersion).toBe(1)
     expect('promptSnippet' in summary).toBe(false)
+  })
+
+  it('版本说明（004）：新建版本行携带 versionReason 落库进摘要；未携带与既有版本行省略键', () => {
+    // v1 带 versionReason：随版本行落库，摘要读回原样。
+    const v1Artifact = makeOutputArtifact(TASK_ID, 1)
+    const first = buildCompleteState(TASK_ID, { analysisVersion: 1, artifacts: [v1Artifact] })
+    saveAggregate(db, first.state, first.files, {
+      fileSetHash: 'fileset-v1',
+      versionReason: '创建任务草稿',
+      artifactFacts: factsFor([v1Artifact])
+    })
+    // v2 不带 versionReason：版本行照常创建，reason 落 NULL、摘要省略键。
+    const v2Artifact = makeOutputArtifact(TASK_ID, 2)
+    const second = buildCompleteState(TASK_ID, {
+      analysisVersion: 2,
+      artifacts: [v1Artifact, v2Artifact]
+    })
+    saveAggregate(db, second.state, second.files, {
+      fileSetHash: 'fileset-v2',
+      artifactFacts: factsFor([v2Artifact])
+    })
+
+    const summaries = listTaskVersionSummaries(db, TASK_ID)
+    expect(summaries.map((row) => row.analysisVersion)).toEqual([2, 1])
+    expect(summaries[1].reason).toBe('创建任务草稿')
+    expect('reason' in summaries[0]).toBe(false)
+  })
+
+  it('版本行已存在时 versionReason 不被使用（insert-if-absent：同版本重存不触碰身份事实）', () => {
+    const artifact = makeOutputArtifact(TASK_ID, 1)
+    const fixture = buildCompleteState(TASK_ID, { analysisVersion: 1, artifacts: [artifact] })
+    saveAggregate(db, fixture.state, fixture.files, {
+      fileSetHash: 'fileset-v1',
+      versionReason: '创建任务草稿',
+      artifactFacts: factsFor([artifact])
+    })
+    // 同版本二次保存（如准备/受理阶段的聚合刷新）：携带不同说明也不改写既有行。
+    saveAggregate(db, fixture.state, fixture.files, {
+      fileSetHash: 'fileset-v1',
+      versionReason: '修改任务提示词',
+      artifactFacts: factsFor([artifact])
+    })
+
+    const versions = listAnalysisVersions(db, TASK_ID)
+    expect(versions).toHaveLength(1)
+    expect(versions[0].reason).toBe('创建任务草稿')
   })
 
   it('按版本详情：v1/v2 决策与产物分离，prompt 快照随版本行冻结，报告按该版本重算', () => {

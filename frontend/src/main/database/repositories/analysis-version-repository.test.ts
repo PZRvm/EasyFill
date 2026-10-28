@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { nowStoredTime } from '../index'
 import { initialSchemaMigration } from '../migrations/001-initial-schema'
 import { taskTypePromptMigration } from '../migrations/002-task-type-prompt'
+import { appMetaMigration } from '../migrations/003-app-meta'
+import { versionReasonMigration } from '../migrations/004-version-reason'
 import { runMigrations } from '../migrations/migrator'
 import {
   getActiveAnalysisVersion,
@@ -21,7 +23,12 @@ beforeEach(() => {
   db = new Database(':memory:')
   db.pragma('foreign_keys = ON')
   // prompt 列自 002 起存在，测试库必须迁移到现行最新 Schema。
-  runMigrations(db, [initialSchemaMigration, taskTypePromptMigration])
+  runMigrations(db, [
+    initialSchemaMigration,
+    taskTypePromptMigration,
+    appMetaMigration,
+    versionReasonMigration
+  ])
 })
 
 afterEach(() => {
@@ -77,12 +84,27 @@ describe('insertAnalysisVersion / listAnalysisVersions', () => {
       {
         ...input,
         prompt: null,
+        reason: null,
         requestId: null,
         startedAt: null,
         finishedAt: null,
         createdAt: expect.any(String)
       }
     ])
+  })
+
+  it('reason 可空列（004）：携带时原样读回，未携带读回 null', () => {
+    insertTaskRow('task-1')
+    insertAnalysisVersion(db, makeVersionInput('task-1', 1, 'version-1', 'fileset-aaa'))
+
+    insertAnalysisVersion(db, {
+      ...makeVersionInput('task-1', 2, 'version-2', 'fileset-bbb'),
+      reason: '添加来源材料（2 份）'
+    })
+
+    const versions = listAnalysisVersions(db, 'task-1')
+    expect(versions[0].reason).toBeNull()
+    expect(versions[1].reason).toBe('添加来源材料（2 份）')
   })
 
   it('prompt 可空列：携带时原样读回，未携带读回 null（§2.4 修改即新版本）', () => {

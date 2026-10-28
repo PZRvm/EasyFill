@@ -794,7 +794,10 @@ export class EasyFillService {
         adapterVersion: provider.adapterVersion,
         capabilityVersion: provider.capabilityVersion
       })
-      this.saveTaskState(prompt ? { ...draft, prompt } : draft)
+      // 初始提示词（若携带）随首个版本行落库；说明文字标注版本的产生原因。
+      this.saveTaskState(prompt ? { ...draft, prompt } : draft, undefined, {
+        versionReason: '创建任务草稿'
+      })
     })()
     return clone(this.loadTaskState(taskId))
   }
@@ -881,7 +884,10 @@ export class EasyFillService {
     const replacedTargetPathRef = current.targetFile
       ? getTaskFilePathRef(this.db, taskId, current.targetFile.id)
       : null
-    this.saveTaskState(next, new Map([[file.id, copy.pathRef]]))
+    this.saveTaskState(next, new Map([[file.id, copy.pathRef]]), {
+      // 版本说明区分首次选择与替换：两者都是文件集合变化，但用户语境不同。
+      versionReason: current.targetFile ? '更换目标工作簿' : '选择目标工作簿'
+    })
     // 被替换的旧目标副本不再被任何行引用，尽力清理（失败仅记录事件）。
     if (replacedTargetPathRef) await this.removePhysicalCopies(taskId, [replacedTargetPathRef])
     return clone(file)
@@ -1085,7 +1091,13 @@ export class EasyFillService {
         })
       }
     }
-    this.saveTaskState(next, newFileRefs, { taskEvents: linkageEvents })
+    // 版本说明按来源渠道区分（系统对话框 / 资料库选择器），并标注本批份数；
+    // additions 为空时上方已提前返回，不会走到版本推进与说明落库。
+    const versionReason =
+      additionOrigins.size > 0
+        ? `从资料库添加来源材料（${additions.length} 份）`
+        : `添加来源材料（${additions.length} 份）`
+    this.saveTaskState(next, newFileRefs, { taskEvents: linkageEvents, versionReason })
     return clone(next.sourceFiles ?? [])
   }
 
@@ -1103,17 +1115,21 @@ export class EasyFillService {
         nowIso()
       )
       delete next.targetFile
-      this.saveTaskState(next)
+      this.saveTaskState(next, undefined, { versionReason: '移除目标工作簿' })
       if (capturedPathRef) await this.removePhysicalCopies(taskId, [capturedPathRef])
       return
     }
     const before = current.sourceFiles?.length ?? 0
+    const removedSource = (current.sourceFiles ?? []).find((file) => file.id === taskFileId)
     const kept = (current.sourceFiles ?? []).filter((file) => file.id !== taskFileId)
     if (kept.length === before) {
       throw taskError('TASK_FILE_NOT_FOUND', '未找到要移除的任务文件', false)
     }
     const next = applyFileCollectionChanged({ ...current, sourceFiles: kept }, nowIso())
-    this.saveTaskState(next)
+    // 版本说明带上被移除材料的文件名快照（行删除前已捕获），便于回溯是哪次移除产生的版本。
+    this.saveTaskState(next, undefined, {
+      versionReason: `移除来源材料「${removedSource?.fileName ?? taskFileId}」`
+    })
     if (capturedPathRef) await this.removePhysicalCopies(taskId, [capturedPathRef])
   }
 
@@ -2076,7 +2092,7 @@ export class EasyFillService {
       merged.prompt = normalized
     }
     const next = applyPromptChanged(merged, now)
-    this.saveTaskState(next)
+    this.saveTaskState(next, undefined, { versionReason: '修改任务提示词' })
     return this.loadTaskState(id)
   }
 

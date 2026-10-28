@@ -3,7 +3,8 @@ import styled from 'styled-components'
 import type { TaskVersionSummary } from '@shared/contracts/task'
 
 // 版本查询面板【阶段 8 步骤 6】：消费 tasks.listVersions 的版本摘要，呈现任务的
-// 分析版本选择器——每行标注版本号 / 创建时间 / 该版本产物数 / 提示词摘要，当前
+// 分析版本选择器——每行标注版本号 / 版本说明（004 起，产生该版本的输入变化；
+// 旧数据无说明时省略）/ 创建时间 / 该版本产物数 / 提示词摘要，当前
 // 活动版本带"当前版本"标记且不提供动作（页面主区已呈现其完整结果）；历史版本行
 // 提供"查看该版本"（只读详情）与"与当前版本对比"（两版本对比）两个只读入口。
 // 填表与生成任务共用本面板（对比形态由页面按 taskType 分叉）。
@@ -48,6 +49,7 @@ const Wrapper = styled.div`
   .version-history__title,
   .version-history__note,
   .version-history__row-title,
+  .version-history__row-reason,
   .version-history__row-meta,
   .version-history__row-prompt,
   .version-history__current,
@@ -142,6 +144,12 @@ const Wrapper = styled.div`
     font-variant-numeric: tabular-nums;
   }
 
+  /* 版本说明：比标题弱一档的主体色，与提示词摘要同字号但颜色更实，区分"原因"与"内容"。 */
+  .version-history__row-reason {
+    color: ${({ theme }) => theme.colors.text.secondary};
+    font-size: ${({ theme }) => theme.typography.sizeXs};
+  }
+
   .version-history__row-prompt {
     overflow: hidden;
     max-width: 72ch;
@@ -223,6 +231,10 @@ export function VersionHistoryPanel({
                     {isCurrent ? <span className="version-history__current">当前版本</span> : null}
                     {isViewing ? <span className="version-history__viewing">正在查看</span> : null}
                   </p>
+                  {/* 版本说明（004 起）：标注产生该版本的输入变化；旧数据无说明时省略。 */}
+                  {version.reason ? (
+                    <p className="version-history__row-reason">{version.reason}</p>
+                  ) : null}
                   <p className="version-history__row-meta">
                     创建于 {new Date(version.createdAt).toLocaleString('zh-CN')} · 产物{' '}
                     {version.artifactCount} 个

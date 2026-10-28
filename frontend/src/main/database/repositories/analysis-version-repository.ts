@@ -14,6 +14,8 @@ import { fromStoredTime, nowStoredTime, toStoredTime } from '../index'
 // - started_at/finished_at/request_id 为可空事实列，调用方可选传入，读回为 null 或 ISO 串；
 // - prompt（002 起可空列）为版本身份的一部分：插入时可选携带、读回 null 表示
 //   该版本未填写提示词，调用方（聚合层）据此映射为契约的可选键；
+// - reason（004 起可空列）为版本的产生原因说明：插入时可选携带、读回 null 表示
+//   无说明（004 前的旧行），调用方（聚合层）据此映射为契约的可选键；
 // - fill_task.active_analysis_version 存的是版本号而非版本行 id，
 //   getActiveAnalysisVersion 据此 JOIN 定位当前版本行。
 
@@ -38,6 +40,8 @@ export type NewAnalysisVersion = {
   budgetStatus: string
   /** 任务提示词（002 起可空列）：生成任务必填、填表任务选填，修改即新版本。 */
   prompt?: string
+  /** 版本说明（004 起可空列）：产生该版本的输入变化描述（服务层生成口径），缺省 NULL。 */
+  reason?: string
   outputSchemaVersion: string
   requestId?: string
   startedAt?: string
@@ -63,6 +67,8 @@ export type AnalysisVersionRecord = {
   budgetStatus: string
   /** 任务提示词：未填写时为 null（版本行创建时落库，之后随版本不可变）。 */
   prompt: string | null
+  /** 版本说明：迁移 004 前的旧行或未携带时为 null（随版本不可变）。 */
+  reason: string | null
   outputSchemaVersion: string
   requestId: string | null
   startedAt: string | null
@@ -87,6 +93,7 @@ interface AnalysisVersionRow {
   safety_margin: number
   budget_status: string
   prompt: string | null
+  reason: string | null
   output_schema_version: string
   request_id: string | null
   started_at: number | null
@@ -98,7 +105,7 @@ interface AnalysisVersionRow {
 /** 查询列清单：显式列出，保证列漂移在类型层暴露。 */
 const ANALYSIS_VERSION_COLUMNS = `id, task_id, version, file_set_hash, provider_id, model_id,
   adapter_version, capability_version, context_limit, estimated_input, reserved_output,
-  safety_margin, budget_status, prompt, output_schema_version, request_id, started_at,
+  safety_margin, budget_status, prompt, reason, output_schema_version, request_id, started_at,
   finished_at, status, created_at`
 
 /** 行 → 版本记录；时间列经 fromStoredTime 还原为 UTC ISO 字符串。 */
@@ -118,6 +125,7 @@ function toAnalysisVersionRecord(row: AnalysisVersionRow): AnalysisVersionRecord
     safetyMargin: row.safety_margin,
     budgetStatus: row.budget_status,
     prompt: row.prompt,
+    reason: row.reason,
     outputSchemaVersion: row.output_schema_version,
     requestId: row.request_id,
     startedAt: fromStoredTime(row.started_at),
@@ -136,9 +144,9 @@ export function insertAnalysisVersion(db: Database.Database, input: NewAnalysisV
     `INSERT INTO analysis_version (
        id, task_id, version, file_set_hash, provider_id, model_id, adapter_version,
        capability_version, context_limit, estimated_input, reserved_output, safety_margin,
-       budget_status, prompt, output_schema_version, request_id, started_at, finished_at,
+       budget_status, prompt, reason, output_schema_version, request_id, started_at, finished_at,
        status, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     input.id,
     input.taskId,
@@ -155,6 +163,8 @@ export function insertAnalysisVersion(db: Database.Database, input: NewAnalysisV
     input.budgetStatus,
     // 提示词未携带时落 NULL（列可空），读回 null 由聚合层映射为省略键。
     input.prompt ?? null,
+    // 版本说明未携带时落 NULL（004 起可空列），读回 null 由摘要层省略展示。
+    input.reason ?? null,
     input.outputSchemaVersion,
     input.requestId ?? null,
     input.startedAt !== undefined ? toStoredTime(input.startedAt) : null,

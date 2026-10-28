@@ -97,6 +97,7 @@ erDiagram
         text budget_status "checking/fits/exceeded/unknown"
         text budget_context_json "仅 { checkedAt, blockingReasons }"
         text prompt "可空，任务提示词（生成必填/填表选填）"
+        text reason "可空，版本说明（004 起，产生该版本的输入变化）"
         text output_schema_version "模型输出 Schema 版本"
         text request_id "可空，Provider 请求 ID"
         integer started_at "可空，执行开始（Unix 毫秒）"
@@ -334,6 +335,7 @@ cancelled
 | `budget_status` | checking/fits/exceeded/unknown |
 | `budget_context_json` | 【退役】原容量检查表现快照，现恒 NULL |
 | `prompt` | **任务提示词（生成任务必填、填表任务选填【3.8 修订】）**：生成任务的生成指令/问题、填表任务的填写口径与特殊约定；本质是提供给 AI 的提示词，填写后随版本进入模型上下文；修改即新版本【3.6/3.7 追加，已随阶段 4 v2 迁移落地】 |
+| `reason` | **版本说明（可空，2026-10 追加，已随 `004-version-reason` 迁移落地）**：产生该版本的输入变化描述（创建草稿/选择与更换目标表/添加与移除来源材料/修改提示词），由服务层各编辑入口随版本行一次性写入，之后随版本不可变；004 前的旧行为 NULL，界面按"无说明"省略展示，不伪造历史事实 |
 | `output_schema_version` | 模型输出 Schema 版本 |
 | `request_id` | 可空，Provider 请求 ID |
 | `started_at` / `finished_at` | 执行时间 |

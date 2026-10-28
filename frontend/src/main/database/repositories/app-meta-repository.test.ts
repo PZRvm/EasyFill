@@ -111,7 +111,8 @@ describe('客户端公开设置', () => {
     expect(db.prepare('SELECT version FROM schema_version ORDER BY version').all()).toEqual([
       { version: 1 },
       { version: 2 },
-      { version: 3 }
+      { version: 3 },
+      { version: 4 }
     ])
   })
 })

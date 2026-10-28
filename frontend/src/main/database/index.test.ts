@@ -44,7 +44,7 @@ function businessTableNames(connection: Database.Database): string[] {
 }
 
 describe('openDatabase 连接与迁移入口', () => {
-  it('全新路径建库：迁移到 v3、WAL 与外键就绪', () => {
+  it('全新路径建库：迁移到 v4、WAL 与外键就绪', () => {
     db = openDatabase(dbPath)
 
     expect(businessTableNames(db)).toHaveLength(16)
@@ -53,8 +53,8 @@ describe('openDatabase 连接与迁移入口', () => {
     const version = db.prepare('SELECT MAX(version) AS version FROM schema_version').get() as {
       version: number
     }
-    // MIGRATIONS 当前为 001+002+003：全新库链式迁移到最新版本 3。
-    expect(version.version).toBe(3)
+    // MIGRATIONS 当前为 001+002+003+004：全新库链式迁移到最新版本 4。
+    expect(version.version).toBe(4)
   })
 
   it('重复打开幂等：不重复迁移也不产生备份文件', () => {
@@ -67,8 +67,8 @@ describe('openDatabase 连接与迁移入口', () => {
     const version = db.prepare('SELECT COUNT(*) AS count FROM schema_version').get() as {
       count: number
     }
-    // 每个已发布迁移恰登记一行：001 + 002 + 003 共三行，重复打开不再增加。
-    expect(version.count).toBe(3)
+    // 每个已发布迁移恰登记一行：001 + 002 + 003 + 004 共四行，重复打开不再增加。
+    expect(version.count).toBe(4)
     closeDatabase(db)
     expect(readdirSync(tempDir).filter((name) => name.endsWith('.bak'))).toEqual([])
     db = openDatabase(dbPath)

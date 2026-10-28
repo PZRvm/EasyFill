@@ -345,8 +345,8 @@ describe('EasyFillService 诊断与设置真实化', () => {
     const diagnostics = ws.service.getDiagnostics()
     expect(diagnostics.taskCount).toBe(1)
     expect(diagnostics.libraryEntryCount).toBe(1)
-    // schemaVersion 来自迁移链末位版本（001+002+003 → v3）。
-    expect(diagnostics.schemaVersion).toBe('sqlite-v3')
+    // schemaVersion 来自迁移链末位版本（001+002+003+004 → v4）。
+    expect(diagnostics.schemaVersion).toBe('sqlite-v4')
     // 任务副本目录非空：storageBytes 必大于纯库文件大小。
     expect(diagnostics.databaseSizeBytes).toBeGreaterThan(0)
     expect(diagnostics.storageBytes).toBeGreaterThan(diagnostics.databaseSizeBytes)
@@ -443,6 +443,14 @@ describe('EasyFillService 从资料库加入来源材料', () => {
       '获奖证书.pdf'
     ])
     expect(task.analysisVersion).toBe(2)
+
+    // 版本说明（004）：v1 为建草稿、v2 为资料库批量加入（一份说明覆盖整批份数）。
+    const versions = await ws.service.listVersions(draft.taskId)
+    expect(versions.map((row) => row.analysisVersion)).toEqual([2, 1])
+    expect(versions.map((row) => row.reason)).toEqual([
+      '从资料库添加来源材料（2 份）',
+      '创建任务草稿'
+    ])
   })
 
   it('任一条目不存在抛 LIBRARY_ENTRY_NOT_FOUND，且零复制零写入无半写', async () => {
@@ -809,6 +817,12 @@ describe('EasyFillService 任务提示词（updateTaskPrompt）', () => {
     expect(changed).toMatchObject({ status: 'draft', analysisVersion: 2, prompt: '第二版提示词' })
     expect(service.getTask(draft.taskId).prompt).toBe('第二版提示词')
 
+    // 版本说明（004）：提示词变化派生的 v2 标注"修改任务提示词"；建草稿的 v1
+    // 说明不随后续编辑改写（版本行不可变）。
+    const versions = await service.listVersions(draft.taskId)
+    expect(versions.map((row) => row.analysisVersion)).toEqual([2, 1])
+    expect(versions.map((row) => row.reason)).toEqual(['修改任务提示词', '创建任务草稿'])
+
     // 填表任务提示词选填：可清空（prompt 缺省 = 清空语义，读回省略键）。
     const fill = await service.createTaskDraft({
       taskType: 'form_fill',
@@ -819,6 +833,27 @@ describe('EasyFillService 任务提示词（updateTaskPrompt）', () => {
     const cleared = service.updateTaskPrompt(fill.taskId, undefined)
     expect(cleared.analysisVersion).toBe(2)
     expect(cleared.prompt).toBeUndefined()
+  })
+
+  it('系统对话框路径的版本说明：选目标表/加来源/移除来源各自标注产生原因', async () => {
+    const ws = await setup()
+    // 默认对话框脚本：目标表一批 + 系统来源两份（个人信息.xlsx / 个人简历.docx）。
+    const draft = await ws.service.createTaskDraft({ taskType: 'form_fill', name: '说明口径任务' })
+    await ws.service.setTargetFile(draft.taskId)
+    await ws.service.addSourceFiles(draft.taskId)
+
+    // 移除一条来源：说明携带被移除材料的文件名快照（行删除前捕获）。
+    const sources = ws.service.getTask(draft.taskId).sourceFiles ?? []
+    await ws.service.removeTaskFile(draft.taskId, sources[0].id)
+
+    const versions = await ws.service.listVersions(draft.taskId)
+    expect(versions.map((row) => row.analysisVersion)).toEqual([4, 3, 2, 1])
+    expect(versions.map((row) => row.reason)).toEqual([
+      `移除来源材料「${sources[0].fileName}」`,
+      '添加来源材料（2 份）',
+      '选择目标工作簿',
+      '创建任务草稿'
+    ])
   })
 
   it('generate 清空提示词拒绝；文件集合锁定状态拒绝修改', async () => {

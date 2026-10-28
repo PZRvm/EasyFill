@@ -1101,15 +1101,17 @@ describe('阶段 8 报告与新 IPC 契约', () => {
     expect(outputPreviewSchema.safeParse({ ...preview, rows: [['序号', 1]] }).success).toBe(false)
   })
 
-  it('版本摘要与版本输入：版本号为正整数，promptSnippet 可缺省', () => {
+  it('版本摘要与版本输入：版本号为正整数，promptSnippet/reason 可缺省', () => {
     expect(
       taskVersionSummarySchema.safeParse({
         analysisVersion: 2,
         createdAt: '2026-09-07T10:00:00+08:00',
         artifactCount: 3,
+        reason: '添加来源材料（2 份）',
         promptSnippet: '请按最新模板填写'
       }).success
     ).toBe(true)
+    // reason/promptSnippet 均为 optional：004 前的旧行（无说明、无提示词）合法。
     expect(
       taskVersionSummarySchema.safeParse({
         analysisVersion: 2,
@@ -1117,6 +1119,15 @@ describe('阶段 8 报告与新 IPC 契约', () => {
         artifactCount: 0
       }).success
     ).toBe(true)
+    // reason 省略键合法，但显式空串不合法（与 promptSnippet 同一 min(1) 口径）。
+    expect(
+      taskVersionSummarySchema.safeParse({
+        analysisVersion: 2,
+        createdAt: '2026-09-07T10:00:00+08:00',
+        artifactCount: 0,
+        reason: ''
+      }).success
+    ).toBe(false)
     expect(taskVersionInputSchema.safeParse({ taskId: 'task-1', analysisVersion: 2 }).success).toBe(
       true
     )

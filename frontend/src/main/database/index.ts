@@ -3,6 +3,7 @@ import { createEasyFillError, isEasyFillError } from '@shared/errors'
 import { initialSchemaMigration } from './migrations/001-initial-schema'
 import { taskTypePromptMigration } from './migrations/002-task-type-prompt'
 import { appMetaMigration } from './migrations/003-app-meta'
+import { versionReasonMigration } from './migrations/004-version-reason'
 import { prepareDatabaseFile, runMigrations } from './migrations/migrator'
 import type { Migration } from './migrations/migrator'
 
@@ -22,7 +23,8 @@ import type { Migration } from './migrations/migrator'
 export const MIGRATIONS: readonly Migration[] = [
   initialSchemaMigration,
   taskTypePromptMigration,
-  appMetaMigration
+  appMetaMigration,
+  versionReasonMigration
 ]
 
 /** 配置单条连接的运行参数：外键强制、WAL 日志与桌面单进程下的稳妥默认值。 */
