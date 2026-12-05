@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white" alt="MySQL" />
   <img src="https://img.shields.io/badge/LangGraph-1C3C3C" alt="LangGraph" />
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker" />
+  <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT" />
 </p>
 
 </div>
@@ -251,3 +252,7 @@ cd backend  && ruff check . && ruff format --check . && pytest
 ```
 
 提交包含 `frontend/` 改动时，`pre-commit` Hook 会自动执行 `npm run lint`。目录约定、编码风格与安全规则见 [`AGENTS.md`](AGENTS.md)。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源，可自由使用、修改与分发，请保留版权声明与许可声明。
