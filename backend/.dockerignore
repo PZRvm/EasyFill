@@ -1,0 +1,20 @@
+# 本机解释器、测试与缓存均不属于服务镜像。
+venv/
+.venv/
+tests/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 配置与任务文件禁止进入构建上下文，包括本机备份的环境文件。
+.env
+.env.*
+*.env
+*.env.*
+data/
+.git/
+.DS_Store

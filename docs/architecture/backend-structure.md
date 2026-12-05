@@ -420,3 +420,14 @@ Renderer 不得解析供应商错误文本。
 - 任务取消和删除能够触发临时文件清理。
 - 后端数据库不出现个人知识库、FTS、向量或 Fact 表。
 - 接口日志不包含正文和凭据。
+
+
+## 14. Docker 部署契约（2026-10-29）
+
+- 开发入口继续使用 5000，客户端默认地址仍为 `http://127.0.0.1:5000`。Docker Compose 只发布后端 `${BACKEND_HOST_PORT:-5555}:8000` 与 MySQL `${MYSQL_HOST_PORT:-3406}:3306`；默认仅绑定 127.0.0.1，避免本机演示数据库暴露给局域网。容器之间通过 `db:3306` 连接。
+- 独立 MySQL 8.4 数据卷，首次空卷建库后执行既有 `alembic upgrade head`。不读取/迁入宿主 3306 旧库；旧账号、任务不会自动复制。默认 `down` 不删除卷。
+- `backend/.env` 作为 JWT Secret、百炼 Key、模型与日志配置来源，仅通过 required env_file 注入运行环境；镜像构建排除 .env/venv/data。Compose 固定容器 DSN 覆盖开发 DSN。专用 MySQL 账号/初始化 root 密码为本机隔离演示配置，禁止用于公开生产部署。
+- 入口先以 BaseConfig 显式校验 SECRET_KEY/DSN，再用专用应用账号重试连接（有总时限）→迁移→幂等激活→`exec waitress-serve --threads=8 --port=8000 src.app:app`。密钥/数据库/迁移失败阻断启动，模型激活失败仅记录脱敏告警，HTTP 健康不代表模型可用。
+- 激活工具只组合 Registry、配置和持久层工厂，不导入 src.app，避免手动运维触发启动恢复。Provider/模型/适配器/能力一致时跳过；`--force` 强制重验（含换 Key 后）；状态接口返回最后激活检查快照，真实模型可用性另用任务验证。修改 .env 后需 recreate 容器，restart 不更新环境。
+- `/api/health` 只检验数据库连通；首次完整验收另核对 Alembic head、Provider 与真实生成。compose config 使用 --quiet 或只输出脱敏必要字段，禁止完整渲染凭据到记录中。
+- 实施与逐波验收见 `notes/plans/20261028223550-后端Docker化部署开发计划.md`；Apifox 仍使用 EasyFill / 8789115 / main 的现有接口创建部署验收场景，无新增 HTTP 契约。

@@ -1,0 +1,66 @@
+# 仅供本机隔离部署：开发后端仍使用 5000，宿主原 MySQL 仍使用 3306。
+# 卷名称由 Compose 项目加前缀，禁止挂载既有 MySQL 数据目录。
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: easyfill
+      MYSQL_USER: easyfill
+      # 以下为本机演示初始化凭据，不是真实环境密码，禁止用于公开生产部署。
+      MYSQL_PASSWORD: easyfill
+      MYSQL_ROOT_PASSWORD: easyfill-local-root-only
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - '127.0.0.1:${MYSQL_HOST_PORT:-3406}:3306'
+    volumes:
+      - easyfill-mysql-data:/var/lib/mysql
+    healthcheck:
+      # ping 负责进程探活；后端入口另以应用账号连接并等待数据库真正可用。
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysqladmin ping --protocol=TCP
+          --host=127.0.0.1 --user="$${MYSQL_USER}" --silent
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Secret 与百炼 Key 只进入容器运行环境，不复制进镜像或写入 Compose。
+    env_file:
+      - path: ./backend/.env
+        required: true
+    environment:
+      # 显式覆盖 .env 中开发 DSN，容器绝不连接宿主 3306 上的旧库。
+      EASYFILL_DATABASE_URL: mysql+pymysql://easyfill:easyfill@db:3306/easyfill?charset=utf8mb4
+    ports:
+      - '127.0.0.1:${BACKEND_HOST_PORT:-5555}:8000'
+    volumes:
+      - easyfill-backend-tmp:/app/data
+    healthcheck:
+      # slim 镜像使用 Python 标准库；健康仅代表数据库连通，不代表模型可用。
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).close()
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # 首次迁移与模型激活可能需要出网，留出初始化时间。
+      start_period: 180s
+
+volumes:
+  easyfill-mysql-data:
+  easyfill-backend-tmp:

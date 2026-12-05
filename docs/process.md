@@ -181,3 +181,12 @@ ZCode 收尾（2026-10-29 00:20）：本子任务全部 10 步完成。步骤 9�
 ### 2026-10-29 场景1真实链路 Bug 修复：重新执行未改输入撞终态 409 死循环
 
 上一问题修复走通后，用户点"重新执行"再次报错"任务当前状态不允许该操作"（后端 TASK_INVALID_STATE 409）。根因：服务端 createTask 以 (client_task_id, file_set_hash, prompt_hash) 判定幂等——"重新执行"不改任何输入时指纹与已结束版本完全一致，服务端原样返回 completed 终态任务且版本不变；后续 analyze/generate 触发被终态封闭状态机 409 拒绝，本地落 failed 后再点"重新执行"重复同一循环（设计上重开新版本必须指纹变化）。修复（客户端三处）：task-api createTask 映射补回 `status` 字段；服务层新增 `assertRestartableCreated` 守卫——幂等命中终态（completed/failed/cancelled）即抛可操作错误 `TASK_RERUN_INPUT_UNCHANGED`（"请修改任务提示词或调整文件集合后再开始"），非终态幂等命中（同运行合法重试）不拦；守卫错误不落 failed、不标记文件，任务保持 draft 供用户就地改输入。验证：新增服务层回归用例（拦截 createTask 回放真实终态幂等载荷）+ task-api 映射断言更新，全量 921/921、E2E 25/25。遗留：服务端同输入重跑（如希望不改输入也强制新版本）属产品裁决——当前口径为"改输入才开新版本"。
+
+
+## Docker 部署执行断点（2026-10-29）
+
+计划：`notes/plans/20261028223550-后端Docker化部署开发计划.md`。步骤 8 / 8：Docker 部署子任务已完成，独立审查与文档复查闭环。开发 5000；Docker 后端 5555 / MySQL 3406；独立空卷，不自动导入旧库。阶段 9 发布其余门禁仍单独跟踪。
+
+验收摘要：Compose 镜像构建、非root/无.env/缺密钥拒绝、真实百炼生成与SSE、backend restart及down/up的Token/任务持久、客户端地址切换与无环境覆盖重启持久均通过。后端ruff与751测试（含9部署脚本测试，另4 subtests）、前端typecheck/lint/929测试/E2E25/build与preload检查通过。前端测试使用本机已有Node25.3.0；Node22.20.0的better-sqlite3直接初始化会崩溃，已在验收记录注明，未改版本声明或依赖。Apifox EasyFill/8789115/main场景8907197（环境50003755）8请求19断言全过。审查高0中0低2（均为文档），已修复；复查0问题。
+
+Docker 服务保持运行于本机回环5555/3406，不影响开发5000/原MySQL3306，不自动搬迁旧数据。证据：`notes/accept/20261028223550-后端Docker化部署开发计划/`；审查：`notes/review-todo/20261029021307-Docker部署审查.md`、`notes/review-todo/20261029021532-Docker部署文档修复复查.md`。本次未提交Git，未处理用户预存目录/文档删除。
